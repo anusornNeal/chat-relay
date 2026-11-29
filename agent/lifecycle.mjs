@@ -57,6 +57,7 @@ export function summarizeAgentWork({ terminal = {}, scheduler = {}, desktop = {}
     0,
   );
   const desktopControl = desktop.controlQueue || {};
+  const fullResources=scheduler.fullResources;
   return {
     activeSessions: Array.isArray(terminal.sessions)
       ? terminal.sessions.filter((item) => item?.status === "running").length
@@ -69,6 +70,7 @@ export function summarizeAgentWork({ terminal = {}, scheduler = {}, desktop = {}
     queuedOtherJobs,
     activeDesktopControls: Math.max(0, Number(desktopControl.active) || 0),
     queuedDesktopControls: Math.max(0, Number(desktopControl.queued) || 0),
+    ...(fullResources?{activeFullReservations:Math.max(0,Number(fullResources.active)||0),queuedFullReservations:Math.max(0,Number(fullResources.pending)||0),fullRecoveryBlocked:fullResources.recoveryBlocked?1:0}:{}),
   };
 }
 
@@ -84,6 +86,7 @@ function normalizeWork(value = {}) {
     queuedOtherJobs: count("queuedOtherJobs"),
     activeDesktopControls: count("activeDesktopControls"),
     queuedDesktopControls: count("queuedDesktopControls"),
+    ...("activeFullReservations" in value?{activeFullReservations:count("activeFullReservations"),queuedFullReservations:count("queuedFullReservations"),fullRecoveryBlocked:count("fullRecoveryBlocked")}:{}),
   };
   work.total = Object.values(work).reduce((sum, item) => sum + item, 0);
   return work;

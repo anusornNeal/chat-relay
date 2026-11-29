@@ -1,3 +1,5 @@
+import { FullResourceAdmission } from "./full-resources.mjs";
+
 const DEFAULT_QUEUE_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_QUEUED = 64;
 
@@ -21,13 +23,14 @@ export class BoundedLane {
     this.queueTimeoutMs = boundedInteger(options.queueTimeoutMs, DEFAULT_QUEUE_TIMEOUT_MS, 100, 120_000);
     this.active = 0;
     this.queue = [];
+    this.fullAdmission = options.fullAdmission ?? null;
   }
 
   run(work) {
     if (typeof work !== "function") return Promise.reject(queueError("invalid_work"));
     return new Promise((resolve, reject) => {
       const job = { work, resolve, reject, timer: null, enqueuedAt: Date.now() };
-      if (this.active < this.concurrency) {
+      if (this.active < this.concurrency && (!this.fullAdmission || !this.queue.length)) {
         this.#start(job);
         return;
       }
@@ -42,7 +45,44 @@ export class BoundedLane {
         reject(queueError("queue_timeout"));
       }, this.queueTimeoutMs);
       this.queue.push(job);
+      if(this.fullAdmission)this.#drain();
     });
+  }
+
+  runAdmitted(work, options) {
+    if(!this.fullAdmission)return Promise.reject(queueError("full_unavailable"));
+    if(typeof work!=="function")return Promise.reject(queueError("invalid_work"));
+    if(options?.dependenciesReady!==true)return Promise.reject(queueError("full_dependency_not_ready"));
+    if(options.signal?.aborted)return Promise.reject(queueError("full_cancelled_before_start"));
+    return new Promise((resolve,reject)=>{
+      if(this.queue.length>=this.maxQueued)return reject(queueError("queue_full"));
+      const job={work,resolve,reject,timer:null,enqueuedAt:this.fullAdmission.now(),signal:options.signal};
+      try{
+        job.ticket=this.fullAdmission.register({...options,ready:()=>this.active<this.concurrency});
+      }catch(error){reject(error);return;}
+      const cancel=code=>{
+        const index=this.queue.indexOf(job);
+        if(index<0)return;
+        this.queue.splice(index,1);
+        this.fullAdmission.withdraw(job.ticket);
+        this.#clearWait(job);
+        reject(queueError(code));
+        this.#drain();
+      };
+      job.abort=()=>cancel("full_cancelled_before_start");
+      job.timer=setTimeout(()=>cancel("queue_timeout"),
+        boundedInteger(options.queueTimeoutMs,this.queueTimeoutMs,100,this.queueTimeoutMs));
+      job.signal?.addEventListener("abort",job.abort,{once:true});
+      this.queue.push(job);
+      this.#drain();
+    });
+  }
+
+  wake(){if(this.fullAdmission)this.#drain();}
+
+  #clearWait(job){
+    if(job.timer)clearTimeout(job.timer);
+    if(job.abort)job.signal?.removeEventListener("abort",job.abort);
   }
 
   snapshot() {
@@ -57,6 +97,7 @@ export class BoundedLane {
 
   #start(job) {
     if (job.timer) clearTimeout(job.timer);
+    if (job.abort) job.signal?.removeEventListener("abort",job.abort);
     this.active += 1;
     const queueWaitMs = Math.max(0, Date.now() - job.enqueuedAt);
     const metadata = {
@@ -65,18 +106,41 @@ export class BoundedLane {
       queueDepthAtStart: this.queue.length,
       activeAtStart: this.active,
     };
+    if(job.lease){
+      Promise.resolve()
+        .then(()=>{if(job.signal?.aborted)throw queueError("full_cancelled_before_start");return job.work(metadata,job.lease);})
+        .then(value=>{job.lease.finishRequest(false);job.resolve(value);},
+          error=>{job.lease.finishRequest(true);job.reject(error);})
+        .finally(()=>{this.active-=1;this.#drain();this.fullAdmission.changed();});
+      return;
+    }
     Promise.resolve()
       .then(() => job.work(metadata))
       .then(job.resolve, job.reject)
       .finally(() => {
         this.active -= 1;
         this.#drain();
+        this.fullAdmission?.changed();
       });
   }
 
   #drain() {
-    while (this.active < this.concurrency && this.queue.length > 0) {
-      this.#start(this.queue.shift());
+    if(!this.fullAdmission){
+      while(this.active<this.concurrency&&this.queue.length>0)this.#start(this.queue.shift());
+      return;
+    }
+    const rank=job=>job.ticket?this.fullAdmission.rank(job.ticket):2;
+    while(this.active<this.concurrency&&this.queue.length>0){
+      const ordered=[...this.queue].sort((a,b)=>rank(b)-rank(a)||a.enqueuedAt-b.enqueuedAt);
+      let next=null;
+      for(const job of ordered){
+        if(!job.ticket){next=job;break;}
+        const lease=this.fullAdmission.tryGrant(job.ticket);
+        if(lease){job.lease=lease;next=job;break;}
+      }
+      if(!next)break;
+      this.queue.splice(this.queue.indexOf(next),1);
+      this.#start(next);
     }
   }
 }
@@ -85,7 +149,8 @@ export class CapabilityScheduler {
   constructor(options = {}) {
     const maxQueued = boundedInteger(options.maxQueued, DEFAULT_MAX_QUEUED, 1, 512);
     const queueTimeoutMs = boundedInteger(options.queueTimeoutMs, DEFAULT_QUEUE_TIMEOUT_MS, 100, 120_000);
-    const lane = (name, concurrency) => new BoundedLane({ name, concurrency, maxQueued, queueTimeoutMs });
+    this.fullAdmission = options.full === true ? new FullResourceAdmission(options.fullResourceOptions) : null;
+    const lane = (name, concurrency) => new BoundedLane({ name, concurrency, maxQueued, queueTimeoutMs, fullAdmission:this.fullAdmission });
 
     this.lanes = new Map([
       ["agent", lane("agent", options.agentConcurrency ?? 4)],
@@ -98,9 +163,11 @@ export class CapabilityScheduler {
         concurrency: options.terminalWaitConcurrency ?? 2,
         maxQueued: 2,
         queueTimeoutMs: 1000,
+        fullAdmission:this.fullAdmission,
       })],
       ["desktopRead", lane("desktopRead", options.desktopReadConcurrency ?? 2)],
     ]);
+    if(this.fullAdmission)this.fullAdmission.subscribe(()=>{for(const lane of this.lanes.values())lane.wake();});
   }
 
   run(action, work) {
@@ -108,8 +175,18 @@ export class CapabilityScheduler {
     return lane ? lane.run(work) : Promise.resolve().then(work);
   }
 
+  // Trusted Core broker only. Dependencies must already be ready; this method
+  // never waits for child work while occupying a parent lane or reservation.
+  runFull(action,work,options){
+    if(!this.fullAdmission)return Promise.reject(queueError("full_unavailable"));
+    const lane=this.#laneFor(action)??this.lanes.get("agent");
+    return lane.runAdmitted(work,options);
+  }
+
   snapshot() {
-    return Object.fromEntries([...this.lanes.entries()].map(([name, lane]) => [name, lane.snapshot()]));
+    const lanes=Object.fromEntries([...this.lanes.entries()].map(([name,lane])=>[name,lane.snapshot()]));
+    if(this.fullAdmission)lanes.fullResources=this.fullAdmission.snapshot();
+    return lanes;
   }
 
   #laneFor(action) {
