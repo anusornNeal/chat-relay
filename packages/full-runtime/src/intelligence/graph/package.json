@@ -1,0 +1,9 @@
+{
+  "name": "chat-relay-full-symbol-graph",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "typescript": "5.9.3"
+  }
+}
