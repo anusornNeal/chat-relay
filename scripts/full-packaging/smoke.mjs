@@ -1,0 +1,20 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import {generateKeyPairSync,sign} from "node:crypto";
+import {installArtifact} from "../../cli/mod-cache.mjs";
+import {checkInstalledClosure} from "./pack.mjs";
+
+const dir=path.resolve(process.argv[2]||"");
+const raw=JSON.parse(await fs.readFile(path.join(dir,"manifest.unsigned.json"),"utf8"));
+const artifact=await fs.readFile(path.join(dir,"artifact.tar"));
+const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+const payload=Buffer.from(JSON.stringify(raw));
+// Disposable test trust, not release signing. Private key never leaves memory.
+const envelope={keyId:"candidate-test",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")};
+const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-full-closure-"));
+try {
+  const installed=await installArtifact(root,envelope,artifact,{trustedKeys:new Map([["candidate-test",publicKey.export({type:"spki",format:"pem"})]]),requestedVersion:raw.version,schemaVersion:0,coreVersion:raw.coreVersions[0],platform:process.platform,arch:process.arch,supportedCapabilities:[]});
+  await checkInstalledClosure(installed.directory);
+  console.log(JSON.stringify({ok:true,fixtureTrust:true,installedArtifactId:installed.artifactId,version:raw.version,mode:raw.metadata.mode,bytes:artifact.length}));
+}finally{await fs.rm(root,{recursive:true,force:true});}

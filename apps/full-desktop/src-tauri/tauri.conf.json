@@ -1,0 +1,31 @@
+{
+  "productName": "Chat Relay Full",
+  "version": "0.0.0",
+  "identifier": "com.chatrelay.full",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Chat Relay Full",
+        "width": 420,
+        "height": 620,
+        "minWidth": 320,
+        "minHeight": 420,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}
