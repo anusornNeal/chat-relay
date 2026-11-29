@@ -10,6 +10,7 @@
         "bin/",
         "cli/",
         "agent/",
+        "packages/full-contracts/",
         "README.md"
     ],
     "engines": {

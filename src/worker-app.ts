@@ -24,6 +24,7 @@ import { LearnPreflightGuard, attachLearnPrepareAdvisory, attachLearnReflectionA
 import { LearnGateCache, preflightIdentity, preflightScope, preflightPreparationScopes, isPreflightExempt, preflightRequired } from "./learn-preflight-gate.mjs";
 import type { AuthUser, Env } from "./env";
 import packageMetadata from "../package.json";
+import { fullUnavailable, hasFullSessionRequest } from "../packages/full-contracts/index.mjs";
 
 const SERVICE_VERSION = String(packageMetadata.version || "0.0.0");
 
@@ -406,6 +407,8 @@ type ToolActivityContext = {
   toolCallId: string;
   activityId?: string;
   reliableIdentity?: boolean;
+  fullSessionRequested?: boolean;
+  fullObserve?: boolean;
   startedAt: string;
   executionCtx?: ExecutionContext;
 };
@@ -677,10 +680,14 @@ async function activityIdForSource(source: string | undefined): Promise<string |
 
 async function activityContextForRequest(request: Request): Promise<ToolActivityContext> {
   let meta: Record<string, unknown> | undefined;
+  let fullSessionRequested = false;
   if (request.method === "POST" && request.headers.get("content-type")?.includes("application/json")) {
     try {
-      const body = await request.clone().json() as { method?: string; params?: { _meta?: Record<string, unknown> } };
-      if (body.method === "tools/call") meta = body.params?._meta;
+      const body = await request.clone().json() as { method?: string; params?: { _meta?: Record<string, unknown>; arguments?: unknown } };
+      if (body.method === "tools/call") {
+        meta = body.params?._meta;
+        fullSessionRequested = hasFullSessionRequest(meta) || hasFullSessionRequest(body.params?.arguments);
+      }
     } catch {}
   }
   const identity = preflightIdentity(meta, request.headers);
@@ -690,6 +697,8 @@ async function activityContextForRequest(request: Request): Promise<ToolActivity
     toolCallId: "tc_" + crypto.randomUUID().replace(/-/g, ""),
     ...(activityId ? { activityId } : {}),
     reliableIdentity: identity.reliable,
+    ...(fullSessionRequested ? { fullSessionRequested: true } : {}),
+    ...(meta?.["chat-relay/full-observe"] === true ? { fullObserve: true } : {}),
     startedAt: new Date().toISOString(),
   };
 }
@@ -1323,6 +1332,19 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   // Each invocation still gets a fresh server and request-scoped user/env.
   const registerTool = ((name: string, config: any, callback: any) => {
     if (requestedTool && name !== requestedTool) return;
+    // A raw taskSessionId can otherwise be stripped by input-schema validation.
+    // Until the live broker is wired, reject before any legacy tool side effect.
+    const unavailable = () => toolResult({ ok: false, body: JSON.stringify(fullUnavailable()) });
+    if (toolActivityContexts.get(user)?.fullSessionRequested) {
+      return server.registerTool(name, config, async () => unavailable());
+    }
+    // Also protect in-memory MCP servers and callers without HTTP metadata.
+    // The additive optional field does not make Full available.
+    if (config.inputSchema && Object.hasOwn(config.inputSchema, "agentId")) {
+      return server.registerTool(name, {
+        ...config, inputSchema: { ...config.inputSchema, taskSessionId: z.string().min(1).max(128).optional() },
+      }, async (args: any, extra: any) => args?.taskSessionId !== undefined ? unavailable() : callback(args, extra));
+    }
     return server.registerTool(name, config, callback);
   }) as McpServer["registerTool"];
 
@@ -1556,12 +1578,15 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
       async (args: any) => instrumentTool(env, user, name, args, async () => {
         const agentPayload = payload(args) as any;
         const activity = toolActivityContexts.get(user);
-        if (agentPayload && ["terminal.start", "terminal.shell.start", "terminal.batch.start"].includes(agentPayload.action)) {
-          agentPayload.observability = {
-            userId: user.id,
-            ...(activity?.activityId ? { activityId: activity.activityId } : {}),
-            ...(activity?.toolCallId ? { toolCallId: activity.toolCallId } : {}),
-          };
+        if (agentPayload) {
+          const legacyJob = ["terminal.start", "terminal.shell.start", "terminal.batch.start"].includes(agentPayload.action);
+          if (legacyJob || activity?.fullObserve) {
+            agentPayload.observability = {
+              ...(legacyJob ? { userId: user.id } : {}),
+              ...(activity?.activityId ? { activityId: activity.activityId } : {}),
+              ...(activity?.toolCallId ? { toolCallId: activity.toolCallId } : {}),
+            };
+          }
         }
         const call = await callAgent(env, user, scope, args.agentId, agentPayload);
         return {
@@ -2312,6 +2337,9 @@ async function handleDirectRelay(request: Request, env: Env, user: AuthUser): Pr
   const action = typeof body.payload === "object" && body.payload !== null
     ? String((body.payload as any).action ?? "")
     : "";
+  if (hasFullSessionRequest(body) || hasFullSessionRequest(body.payload) || action.startsWith("full.")) {
+    return Response.json(fullUnavailable(), { status: 409 });
+  }
   const step = (body.payload as any);
   const readsDesktop = action === "desktop.step" && (
     step?.captureAfter === true ||

@@ -14,6 +14,8 @@ function parseOptions(args) {
     else if (arg === "--force") options.force = true;
     else if (arg === "--desktop") options.desktopEnabled = true;
     else if (arg === "--no-desktop") options.desktopEnabled = false;
+    else if (arg === "--full") options.full = true;
+    else if (arg === "--headless") options.headless = true;
     else if (arg === "--plain") options.tuiEnabled = false;
     else if (arg === "--tui") options.tuiEnabled = true;
     else if (arg === "--snapshot") options.snapshot = true;
@@ -56,6 +58,8 @@ Options:
   --agent-id <id>               Stable agent identifier
   --desktop                     Enable Windows desktop screenshot/input access
   --no-desktop                  Disable desktop access (default)
+  --full                        Request the optional Full runtime (requires a supported Mod)
+  --headless                    Use Full without its desktop companion
   --plain                       Use legacy line-by-line logs
   --tui                         Force interactive terminal UI
   --snapshot                    Print demo as plain text and exit

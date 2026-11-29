@@ -8,6 +8,7 @@ import { TerminalManager } from "./terminal-manager.mjs";
 import { CapabilityScheduler } from "./capability-scheduler.mjs";
 import { AgentConnectionState, safeConnectionReason } from "./connection-state.mjs";
 import { buildAgentHello } from "./protocol.mjs";
+import { createCoreEventBridge, fullUnavailable, hasFullSessionRequest } from "./full-bridge.mjs";
 import {
   AgentLifecycle,
   AGENT_RESTART_EXIT_CODE,
@@ -30,6 +31,9 @@ const reconnectMs = Number(process.env.RECONNECT_MS ?? 2000);
 const terminalEnabled = process.env.TERMINAL_ENABLED === "1";
 const desktopEnabled = process.env.DESKTOP_ENABLED === "1";
 const ipcUiEnabled = process.env.CHAT_RELAY_UI === "ipc";
+const fullEvents = process.env.CHAT_RELAY_FULL_EVENTS === "1" && typeof process.send === "function"
+  ? createCoreEventBridge({ enabled: true, send: (message, done) => process.send(message, done) })
+  : null;
 
 function emitUi(event, payload = {}) {
   if (!ipcUiEnabled || typeof process.send !== "function") return;
@@ -162,6 +166,7 @@ function serializeResponse(requestId, payload, meta) {
 async function handlePayload(payload) {
   if (!payload || typeof payload !== "object") return payload;
   const action = String(payload.action ?? "");
+  if (hasFullSessionRequest(payload) || action.startsWith("full.")) return fullUnavailable();
   const lifecycleGate = lifecycle.guard(action);
   if (lifecycleGate) return lifecycleGate;
 
@@ -554,6 +559,7 @@ function connect() {
     const uiActivity = describeToolActivity(message.payload, files.getRoots(), recentToolProjects);
     const requestBytes = Buffer.byteLength(JSON.stringify(message), "utf8");
     emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes });
+    fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);
     let scheduleMeta = { lane: "unknown", queueWaitMs: 0, queueDepthAtStart: 0, activeAtStart: 0 };
     let handlerDurationMs = 0;
     try {
@@ -604,6 +610,9 @@ function connect() {
         responseBytes,
         ...(result && typeof result === "object" && result.ok === false && result.error ? { error: String(result.error) } : {}),
       });
+      fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, {
+        ok: !(result && typeof result === "object" && result.ok === false), durationMs: Date.now() - startedAt,
+      });
       const advised = result && typeof result === "object" && result.ok === false && result.error
         ? { ...result, ...toolErrorGuidance(action, String(result.error), message.payload) }
         : result;
@@ -635,6 +644,7 @@ function connect() {
         responseBytes,
         error: errorPayload.error,
       });
+      fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, { ok: false, durationMs: Date.now() - startedAt });
       sendSocketResponse(socket, message.requestId, { ...errorPayload, ...toolErrorGuidance(action, errorPayload.error, message.payload) });
     }
   });
@@ -723,6 +733,6 @@ function shutdown(reason) {
 
 process.once("SIGINT", () => shutdown("SIGINT"));
 process.once("SIGTERM", () => shutdown("SIGTERM"));
-process.once("exit", () => { usage.close(); terminals.close(); desktop.close(); });
+process.once("exit", () => { fullEvents?.close(); usage.close(); terminals.close(); desktop.close(); });
 
 connect();

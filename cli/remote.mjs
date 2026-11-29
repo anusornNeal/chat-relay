@@ -92,6 +92,16 @@ function spawnAgent(config, { tui = null, onConnectionState = null } = {}) {
 }
 
 export async function remote(options = {}) {
+  // Full resolver/host are wired by the subsequent Mod workstreams. An explicit
+  // request must never silently start an ordinary Core session or sign in.
+  if (options.full === true) {
+    console.error("Full runtime unavailable. No Full session was started. Run remote without --full to use Core.");
+    return 1;
+  }
+  if (options.headless === true) {
+    console.error("--headless requires --full.");
+    return 1;
+  }
   stopping = false;
   let config = loadConfig();
   if (needsRelayLogin(config, options.relayUrl) || !(await validateConfig(config))) {
