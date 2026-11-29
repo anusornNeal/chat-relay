@@ -1,0 +1,3 @@
+# REL-54 impact
+
+Trusted provider supplies authorized binding and explicit immutable base/current file snapshots plus matching graph snapshots. Content fingerprint diff covers observed dirty/untracked entries, not inferred HEAD or arbitrary cwd; partial manifest removal does not prove deletion. Proposed paths/symbol IDs are explicit. Traverse both base and current consumers within limits, keep evidence and unresolved coverage. Candidate declarations do not establish public API/semantic signature changes. Main/shared attribution is workspace-wide; isolated is not automatic session authorship. Required checks remain unchanged; test candidates advisory. Production baseline capture/revision adapters and actual project tests are REL-60 gates.
