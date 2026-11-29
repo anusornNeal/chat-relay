@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 
@@ -83,6 +84,37 @@ export class ProcessManager {
     }
 
     throw new Error("unsupported_platform");
+  }
+
+  // A PID alone is not an identity. This is observation only; no new privilege
+  // or termination authority is created for the Full runtime.
+  async inspectIdentity(pid) {
+    if(!Number.isSafeInteger(pid)||pid<=0)return {state:"unknown"};
+    try {
+      if(this.platform==="win32"){
+        const stdout=await execPowerShell("$ErrorActionPreference='Stop'; $p=Get-CimInstance Win32_Process -Filter 'ProcessId = "+pid+"'; if($p){$p.CreationDate.ToUniversalTime().ToString('o')}");
+        const birth=stdout.trim();
+        return birth?{state:"present",pid,scheme:"windows-creation-time",birth}:{state:"absent",pid};
+      }
+      if(this.platform==="linux"){
+        try{
+          const stat=await fs.readFile("/proc/"+pid+"/stat","utf8");
+          const boot=await fs.readFile("/proc/sys/kernel/random/boot_id","utf8").catch(()=>null);
+          if(!boot)return {state:"unknown",pid};
+          const close=stat.lastIndexOf(")");
+          const birth=stat.slice(close+2).trim().split(/\s+/)[19];
+          if(close<0||!/^\d+$/.test(birth??"")||!boot.trim())return {state:"unknown",pid};
+          return {state:"present",pid,scheme:"linux-boot-start-ticks",birth:boot.trim()+":"+birth};
+        }catch(error){if(error.code==="ENOENT"||error.code==="ESRCH")return {state:"absent",pid};throw error;}
+      }
+      if(this.platform==="darwin"){
+        const birth=(await execCommand("/bin/ps",["-p",String(pid),"-o","lstart="])).trim();
+        // Coarse precision: insufficient by itself for destructive PID-based
+        // operations or a full descendant-tree proof.
+        return birth?{state:"present",pid,scheme:"posix-lstart-coarse",birth}:{state:"unknown",pid};
+      }
+    }catch{}
+    return {state:"unknown",pid};
   }
 
   async kill(pid) {

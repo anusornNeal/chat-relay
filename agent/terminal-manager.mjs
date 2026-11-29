@@ -658,6 +658,35 @@ export class TerminalManager {
     });
   }
 
+  // The trusted Full broker obtains this reservation through CapabilityScheduler
+  // and persists its claim + job attempt before launch. Existing Lite calls do not
+  // change behavior. A root exit is not proof of arbitrary descendants stopping.
+  startOwned(command,cwd,{reservation,jobId,launchOwned,captureIdentity,cancelTree,observability}={}){
+    validateCommand(command);
+    const resolvedCwd=safeCwd(cwd);
+    const args=this.shell.commandArgs(command);
+    if(!reservation||typeof reservation.retain!=="function"||
+      typeof launchOwned!=="function"||typeof captureIdentity!=="function"||typeof cancelTree!=="function")
+      throw new Error("full_owned_job_provider_required");
+    const owned={reservation,jobId,launchOwned,captureIdentity,cancelTree,cancelRequested:false,identity:null};
+    return this.#spawnSession({type:"command",command,cwd:resolvedCwd,args,observability,owned});
+  }
+
+  async cancelOwned(sessionId,{reservation}={}){
+    const session=this.#get(sessionId),owned=session?.owned;
+    if(!owned||owned.reservation!==reservation)throw new Error("full_owned_job_unauthorized");
+    if(session.status!=="running")return this.#summary(session);
+    // Cancellation is merely a request. The containment provider must validate
+    // the actual process identity, not a caller-supplied PID.
+    if(!owned.identity)throw new Error("full_process_identity_unknown");
+    if(!owned.cancelRequested){
+      owned.cancelRequested=true;
+      try{await owned.cancelTree(session.process,owned.identity,{jobId:owned.jobId});}
+      catch(error){owned.reservation.quarantine();throw error;}
+    }
+    return {...this.#summary(session),cancelRequested:true};
+  }
+
   startShell(cwd, observability) {
     return this.#spawnSession({
       type: "shell",
@@ -668,9 +697,9 @@ export class TerminalManager {
     });
   }
 
-  list() {
+  list({reservation}={}) {
     this.#cleanup();
-    return [...this.sessions.values()].map((session) => this.#summary(session));
+    return [...this.sessions.values()].filter(session=>reservation?session.owned?.reservation===reservation:!session.owned).map(session=>this.#summary(session));
   }
 
   getContinuityConfig() {
@@ -683,7 +712,7 @@ export class TerminalManager {
     this.#cleanup();
     return {
       ok: true,
-      sessions: [...this.sessions.values()].map((session) => ({
+      sessions: [...this.sessions.values()].filter(session=>!session.owned).map((session) => ({
         sessionId: session.id,
         processEpoch: session.processEpoch,
         type: session.type,
@@ -719,12 +748,13 @@ export class TerminalManager {
     };
   }
 
-  read(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS) {
+  read(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS, reservation) {
     const replay = this.execOutputs.read(sessionId, afterSeq, maxChars);
     if (replay) return replay;
     this.#cleanup();
     const session = this.#get(sessionId);
     if (!session) return terminalSessionMiss(sessionId, this.processEpoch);
+    if(session.owned&&session.owned.reservation!==reservation)throw new Error("full_owned_job_requires_broker");
     const limit = Math.min(Math.max(Number(maxChars) || MAX_READ_CHARS, 1024), MAX_READ_CHARS);
     const oldestSeq = session.chunks[0]?.seq ?? session.nextSeq;
     const chunks = [];
@@ -746,11 +776,11 @@ export class TerminalManager {
     };
   }
 
-  async readWithWait(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS, waitMs = 0) {
+  async readWithWait(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS, waitMs = 0, reservation) {
     if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_OUTPUT_WAIT_MS) {
       throw new Error("invalid_wait_ms");
     }
-    const initial = this.read(sessionId, afterSeq, maxChars);
+    const initial = this.read(sessionId, afterSeq, maxChars,reservation);
     if (!waitMs || initial.status !== "running" || initial.chunks.length || initial.truncated) {
       return initial;
     }
@@ -765,7 +795,7 @@ export class TerminalManager {
         clearTimeout(timer);
         timer = null;
         session.waiters.delete(finish);
-        resolve(this.read(sessionId, afterSeq, maxChars));
+        resolve(this.read(sessionId, afterSeq, maxChars,reservation));
       };
       session.waiters.add(finish);
       timer = setTimeout(finish, waitMs);
@@ -773,16 +803,17 @@ export class TerminalManager {
   }
 
   async readCompact(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS, waitMs = 0,
-    outputMode = "summary", outputChars) {
+    outputMode = "summary", outputChars, reservation) {
     const mode = validateOutputMode(outputMode);
     const limit = outputLimit(outputChars);
-    const page = await this.readWithWait(sessionId, afterSeq, maxChars, waitMs);
+    const page = await this.readWithWait(sessionId, afterSeq, maxChars, waitMs,reservation);
     return compactTerminalPage(page, mode, limit, afterSeq);
   }
 
   write(sessionId, input, appendNewline = true) {
     const session = this.#get(sessionId);
     if (!session) return terminalSessionMiss(sessionId, this.processEpoch);
+    if (session.owned) throw new Error("full_owned_job_requires_broker");
     if (session.status !== "running") throw new Error("session_not_running");
     if (typeof input !== "string" || input.length === 0 || input.length > MAX_INPUT_CHARS) {
       throw new Error("invalid_input");
@@ -794,6 +825,7 @@ export class TerminalManager {
   async kill(sessionId) {
     const session = this.#get(sessionId);
     if (!session) return terminalSessionMiss(sessionId, this.processEpoch);
+    if(session.owned)throw new Error("full_owned_job_requires_broker");
     if (session.status !== "running") return this.#summary(session);
 
     await terminateProcessTree(this.platform, session.pid);
@@ -951,17 +983,22 @@ export class TerminalManager {
     };
   }
 
-  #spawnSession({ type, command, cwd, args, observability }) {
+  #spawnSession({ type, command, cwd, args, observability, owned = null }) {
     this.#cleanup();
     const running = [...this.sessions.values()].filter((session) => session.status === "running").length;
     if (running >= MAX_SESSIONS) throw new Error("too_many_sessions");
 
-    const child = spawn(this.shell.file, args, {
-      cwd,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: this.platform !== "win32",
-    });
+    const spawnOptions={cwd,windowsHide:true,stdio:["pipe","pipe","pipe"],detached:this.platform!=="win32"};
+    let child;
+    if(owned){
+      owned.reservation.retain(owned.jobId);
+      try{
+        // The trusted containment provider must establish ownership before
+        // allowing arbitrary commands to run; ordinary spawn is not containment.
+        child=owned.launchOwned(this.shell.file,args,spawnOptions,{jobId:owned.jobId});
+        if(!child?.on||!child.stdout||!child.stderr)throw new Error("full_owned_launch_unknown");
+      }catch(error){owned.reservation.quarantine();throw error;}
+    }else child=spawn(this.shell.file,args,spawnOptions);
 
     const session = {
       id: createTerminalSessionId(this.processEpoch, randomUUID()),
@@ -981,17 +1018,39 @@ export class TerminalManager {
       totalChars: 0,
       waiters: new Set(),
       observability: observability ?? null,
+      ...(owned?{owned}:{}),
     };
 
     this.sessions.set(session.id, session);
     child.stdout.on("data", (data) => this.#append(session, "stdout", data));
     child.stderr.on("data", (data) => this.#append(session, "stderr", data));
-    child.on("error", (error) => this.#append(session, "stderr", error.message + os.EOL));
+    child.on("error", (error) => {
+      this.#append(session,"stderr",error.message+os.EOL);
+      if(owned){
+        if(!child.pid){
+          session.status="exited";session.exitCode=null;session.endedAt=new Date().toISOString();
+          owned.reservation.spawnFailed();
+          this.#notifyWaiters(session);
+        }else owned.reservation.quarantine();
+      }
+    });
+    if(owned&&child.pid){
+      // Capture OS birth identity, not a guessed start time from this process.
+      // Failure or a fast exit remains unknown; never clear a claim on that basis.
+      void Promise.resolve().then(()=>owned.captureIdentity(child)).then(identity=>{
+        if(identity?.state!=="present"||identity.pid!==child.pid||session.status!=="running"){
+          owned.reservation.quarantine();return;
+        }
+        owned.reservation.recordProcess(identity);
+        owned.identity=identity;
+      }).catch(()=>{try{owned.reservation.quarantine();}catch{}});
+    }
     child.on("exit", (code, signal) => {
       session.status = "exited";
       session.exitCode = code;
       session.signal = signal;
       session.endedAt = new Date().toISOString();
+      if(owned)owned.reservation.rootExited();
       this.#notifyWaiters(session);
     });
 
@@ -1121,6 +1180,7 @@ export class TerminalManager {
       startedAt: session.startedAt,
       endedAt: session.endedAt,
       nextSeq: session.nextSeq - 1,
+      ...(session.owned?{fullJobId:session.owned.jobId,resourceReconciliationRequired:session.status!=="running"}:{}),
     };
   }
 
