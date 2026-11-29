@@ -34,7 +34,7 @@ function relativePath(value) {
 export const EMPTY_FACTS=Object.freeze({requirements:[],decisions:[],changedFiles:[],outcomes:[],evidence:[],blockers:[],summary:"",nextSteps:[]});
 export function normalizeFacts(value,taskSessionId) {
   requireStore(value&&typeof value==="object"&&!Array.isArray(value),"full_invalid_checkpoint");
-  const allowed=Object.keys(EMPTY_FACTS);
+  const allowed=[...Object.keys(EMPTY_FACTS),"taskRuntime"];
   requireStore(Object.keys(value).every(key=>allowed.includes(key)),"full_invalid_checkpoint_field");
   const f={...EMPTY_FACTS,...value};
   requireStore(Array.isArray(f.changedFiles)&&f.changedFiles.length<=128&&Array.isArray(f.evidence)&&f.evidence.length<=32,"full_invalid_checkpoint");
@@ -46,7 +46,41 @@ export function normalizeFacts(value,taskSessionId) {
       requireStore(v.taskSessionId===taskSessionId,"full_unauthorized");
       return {...v,sourceRef:boundedText(v.sourceRef,2048)};
     })};
+  if(f.taskRuntime!==undefined)result.taskRuntime=normalizeTaskRuntime(f.taskRuntime);
   requireStore(Buffer.byteLength(JSON.stringify(result))<=24*1024,"full_checkpoint_too_large");
+  return result;
+}
+// Versioned task-runtime state is an allowlisted part of the same facts
+// checkpoint, not an independent database or opaque serialized blob.
+export function normalizeTaskRuntime(value) {
+  const phases=["prepare","execute","validate","complete"];
+  const states=["pending","running","completed","failed","blocked","cancel-requested","cancelled","unknown"];
+  requireStore(value&&typeof value==="object"&&!Array.isArray(value)&&value.version===1&&
+    (value.phase===null||phases.includes(value.phase))&&Number.isSafeInteger(value.planRevision)&&value.planRevision>=0&&
+    Array.isArray(value.steps)&&value.steps.length<=32&&Array.isArray(value.changes)&&value.changes.length<=16,"full_invalid_task_runtime");
+  const steps=value.steps.map(step=>{
+    requireStore(step&&identifier(step.stepId)&&states.includes(step.state)&&
+      ["not-observed","observed-job","narrative"].includes(step.outcomeKind),"full_invalid_task_step");
+    const normalized={stepId:step.stepId,title:boundedText(step.title,256),state:step.state,outcomeKind:step.outcomeKind};
+    for(const key of ["jobId","attemptId"])if(step[key]!==undefined)normalized[key]=id(step[key]);
+    if(step.note!==undefined)normalized.note=boundedText(step.note,512);
+    if(step.evidenceIds!==undefined){requireStore(Array.isArray(step.evidenceIds)&&step.evidenceIds.length<=16,"full_invalid_task_step");normalized.evidenceIds=step.evidenceIds.map(id);}
+    requireStore(step.outcomeKind!=="observed-job"||Boolean(normalized.jobId&&normalized.attemptId),"full_invalid_task_step");
+    return normalized;
+  });
+  requireStore(new Set(steps.map(x=>x.stepId)).size===steps.length,"full_duplicate_task_step");
+  const changes=value.changes.map(change=>{
+    requireStore(change&&Number.isSafeInteger(change.revision)&&change.revision>=1&&change.revision<=value.planRevision&&
+      typeof change.at==="string"&&change.at.length<=40&&Number.isFinite(Date.parse(change.at)),"full_invalid_plan_change");
+    return {revision:change.revision,at:change.at,reason:boundedText(change.reason,512)};
+  });
+  const result={version:1,phase:value.phase,planRevision:value.planRevision,steps,changes};
+  if(value.flowly!==undefined){
+    const ref=value.flowly;
+    requireStore(ref&&identifier(ref.cardId)&&["current","stale","offline"].includes(ref.availability)&&
+      typeof ref.observedAt==="string"&&ref.observedAt.length<=40&&Number.isFinite(Date.parse(ref.observedAt)),"full_invalid_flowly_reference");
+    result.flowly={cardId:ref.cardId,revision:boundedText(ref.revision,256),availability:ref.availability,observedAt:ref.observedAt};
+  }
   return result;
 }
 export function normalizeHistory(value,taskSessionId) {

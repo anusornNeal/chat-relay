@@ -1,0 +1,24 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import {openSessionStore} from "../../packages/full-runtime/src/session/store.mjs";
+test("structured runtime and immutable provisioning intent persist together without schema fork",t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),"relay-session-handoff-"));
+  const principal={accountId:"a",agentId:"b",scopes:["read","write","terminal"]};
+  let store=openSessionStore({directory,ownerEpoch:"owner-1"});
+  t.after(()=>{store.close();fs.rmSync(directory,{recursive:true,force:true});});
+  const s=store.ensure({principal,intent:"create",idempotencyKey:"create-1",title:"Workspace intent"}).session;
+  const taskSessionId=s.taskSessionId;
+  const binding={workspaceId:"ws-1",taskSessionId,mode:"isolated",workspaceKind:"git",state:"pending",rootRef:"worktree",primaryRootRef:"primary",branch:"relay-full/ws-1",baseCommit:"a".repeat(40)};
+  store.setWorkspace({principal,taskSessionId,expectedRevision:1,binding});
+  assert.throws(()=>store.setWorkspace({principal,taskSessionId,expectedRevision:2,binding:{...binding,rootRef:"foreign"}}),{code:"full_workspace_conflict"});
+  const runtime={version:1,phase:"execute",planRevision:1,steps:[{stepId:"step-1",title:"Check result",state:"pending",outcomeKind:"not-observed"}],changes:[{revision:1,at:"2026-11-29T16:00:00Z",reason:"Plan"}]};
+  store.checkpoint({principal,taskSessionId,expectedRevision:2,facts:{requirements:["A"],taskRuntime:runtime}});
+  store.close();store=openSessionStore({directory,ownerEpoch:"owner-2"});
+  const view=store.snapshot({principal,taskSessionId,consumerId:"consumer-1"});
+  assert.deepEqual(view.workspace,binding);
+  assert.deepEqual(view.session.facts.taskRuntime,runtime);
+  assert.throws(()=>store.checkpoint({principal,taskSessionId,expectedRevision:3,facts:{taskRuntime:{...runtime,steps:[runtime.steps[0],runtime.steps[0]]}}}),{code:"full_duplicate_task_step"});
+});

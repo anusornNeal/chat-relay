@@ -195,6 +195,15 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     requireStore(value.taskSessionId===taskSessionId,"full_unauthorized");
     if(binding.branch!==undefined)value.branch=boundedText(binding.branch,256);
     if(binding.rootRef!==undefined)value.rootRef=boundedText(binding.rootRef,512);
+    if(binding.primaryRootRef!==undefined)value.primaryRootRef=boundedText(binding.primaryRootRef,512);
+    if(binding.baseCommit!==undefined){
+      requireStore(typeof binding.baseCommit==="string"&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(binding.baseCommit),"full_invalid_workspace_base");
+      value.baseCommit=binding.baseCommit;
+    }
+    if(binding.baselineStatusFingerprint!==undefined){
+      requireStore(typeof binding.baselineStatusFingerprint==="string"&&/^sha256:[a-f0-9]{64}$/.test(binding.baselineStatusFingerprint),"full_invalid_workspace_base");
+      value.baselineStatusFingerprint=binding.baselineStatusFingerprint;
+    }
     return write(()=>{
       const row=owned(principal,taskSessionId,"write");
       requireStore(!closed(row.status)&&row.revision===expectedRevision,"full_revision_conflict");
@@ -202,6 +211,9 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       if(previous){
         const old=parse(previous.value);
         requireStore(old.workspaceId===value.workspaceId&&old.mode===value.mode&&old.workspaceKind===value.workspaceKind,"full_workspace_conflict");
+        for(const key of ["rootRef","branch","primaryRootRef","baseCommit","baselineStatusFingerprint"]){
+          if(old[key]!==undefined)requireStore(old[key]===value[key],"full_workspace_conflict");
+        }
         if(old.state==="ready")requireStore(value.state==="ready"&&old.rootRef===value.rootRef&&old.branch===value.branch,"full_workspace_conflict");
       }
       db.prepare("INSERT INTO workspaces(session_id,value) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET value=excluded.value").run(row.id,json(value));
