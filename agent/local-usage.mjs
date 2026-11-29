@@ -196,6 +196,27 @@ export class LocalUsageHistory {
     return this.page(limit).calls.map(({ seq, ...entry }) => entry);
   }
 
+  // Opt-in Full diagnostics: the existing Lite API and stored counters are
+  // unchanged. Never forward humanized summaries, errors, paths or arguments.
+  diagnosticSnapshot(limit = 50) {
+    const count = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 50)));
+    const rows = [];
+    const oldest = Math.max(this.nextSeq - this.retained, this.nextSeq - count);
+    for (let seq = oldest; seq < this.nextSeq; seq++) {
+      const entry = this.ring[(seq - 1) % RECENT_CALL_CAPACITY];
+      if (!entry) continue;
+      const ms = v => Number.isFinite(v) && v >= 0 ? v : null;
+      const totalMs = ms(entry.durationMs), queueMs = ms(entry.queueWaitMs), handlerMs = ms(entry.handlerDurationMs);
+      const residualMs = totalMs !== null && queueMs !== null && handlerMs !== null && totalMs >= queueMs + handlerMs
+        ? totalMs - queueMs - handlerMs : null;
+      rows.push({ seq, action: actionKey(entry.action), ok: typeof entry.ok === "boolean" ? entry.ok : null,
+        // Existing Core durations use Date.now; do not relabel them as monotonic.
+        timing: { source: "core-wall-clock-reported", totalMs, queueMs, handlerMs, residualMs },
+        requestBytes: ms(entry.requestBytes), responseBytes: ms(entry.responseBytes) });
+    }
+    return { historyEpoch: this.epoch, oldestSeq: oldest, newestSeq: this.nextSeq - 1, rows, omitted: this.retained - rows.length };
+  }
+
   stats(requestedDays = RETENTION_DAYS) {
     const now = this.now();
     this.#prune(now);
