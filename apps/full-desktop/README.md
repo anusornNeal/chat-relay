@@ -1,0 +1,7 @@
+# REL-51 Full desktop companion
+
+Portable Svelte frontend. Start in development with `npm ci` then `npm run dev` and explicitly append `?fixture=1` to inspect synthetic presentation data. Production builds do not expose fixture mode. Run module tests from the repository root with `node --test test/full-desktop/*.test.mjs`.
+
+The UI deliberately uses a read-only presentation adapter, not a generic bridge to Core. REL-59/60 must implement authenticated native commands `presentation_snapshot` and bounded events `presentation-events`, `presentation-disconnected`. The snapshot projection is API version 1, owner epoch, consumer cursor and bounded authorized session rows with optional workspace, job, activity, changes and output. Unknown/omitted values are displayed explicitly. Host authorization and redaction precede transport. The UI never infers execution success from a launch, selects a session by recency or grants cancellation authority. Native shell owns no job process. No frontend polling; coalesced refresh on events and explicit refresh. Closing GUI does not make job state claims.
+
+This is a portable implementation, not a native release or approval. Tauri native integration, live projection mapping/pagination, authorized action capabilities, keyboard/visual QA on real targets, and measured GUI resource budget remain REL-59/60 gates. REL-44's working-set budget remains unresolved.

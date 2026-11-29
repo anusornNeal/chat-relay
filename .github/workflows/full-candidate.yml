@@ -1,0 +1,63 @@
+name: Full candidate matrix
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'apps/full-desktop/**'
+      - 'packages/full-*/**'
+      - 'cli/mod-*.mjs'
+      - 'scripts/full-packaging/**'
+      - 'test/full-*/**'
+      - '.github/workflows/full-candidate.yml'
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, platform: win32, arch: x64}
+          - {os: windows-11-arm, platform: win32, arch: arm64}
+          - {os: macos-15-intel, platform: darwin, arch: x64}
+          - {os: macos-15, platform: darwin, arch: arm64}
+          - {os: ubuntu-24.04, platform: linux, arch: x64}
+          - {os: ubuntu-24.04-arm, platform: linux, arch: arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+      - name: Verify native target (no cross-arch claim)
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: node -e "if(process.platform!==process.env.EXPECTED_PLATFORM||process.arch!==process.env.EXPECTED_ARCH)process.exit(1)"
+      - name: Linux system prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned frontend
+        working-directory: apps/full-desktop
+        run: npm ci --no-audit --no-fund
+      - name: Frontend build
+        working-directory: apps/full-desktop
+        run: npm run build
+      - name: Build native executable
+        run: cargo build --locked --release --manifest-path apps/full-desktop/src-tauri/Cargo.toml
+      - name: Candidate artifact smoke
+        shell: bash
+        run: |
+          binary=apps/full-desktop/src-tauri/target/release/chat-relay-full-desktop
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
+          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs
+          node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode headless
+          node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode gui --binary "$binary"
+          for dir in full-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-full-${{ matrix.platform }}-${{ matrix.arch }}
+          path: full-candidates/
+          if-no-files-found: error

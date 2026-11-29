@@ -1,0 +1,40 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {spawn,execFileSync} from "node:child_process";
+import {randomUUID} from "node:crypto";
+import {createPresentationEndpoint} from "../../packages/full-runtime/src/host/presentation.mjs";
+import {FULL_API_VERSION} from "../../packages/full-contracts/index.mjs";
+
+const binary=path.resolve(process.argv[2]||"");
+const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-gui-"));
+const ownerEpoch=randomUUID();
+let snapshots=0,child,closed,endpoint;
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+async function until(predicate,ms=15000){const deadline=Date.now()+ms;while(!predicate()){if(Date.now()>deadline)throw Error("native_smoke_timeout");await delay(50);}}
+try{
+  endpoint=await createPresentationEndpoint({ownerEpoch,directory,snapshot:async({consumerId,cursor})=>{
+    snapshots++;
+    return {apiVersion:FULL_API_VERSION,ownerEpoch,cursor:{consumerId,producerEpoch:ownerEpoch,sequence:cursor.sequence},sessions:[{taskSessionId:"native-smoke",title:"Native IPC smoke",project:"fixture",status:"running",workspace:{mode:"none",state:"ready"},job:{jobId:"job",state:"running"}}],partial:false};
+  }});
+  const {endpoint:address,token}=endpoint.bootstrap;
+  child=spawn(binary,[],{windowsHide:true,stdio:"ignore",env:{...process.env,RELAY_FULL_PRESENTATION_ENDPOINT:address,RELAY_FULL_PRESENTATION_TOKEN:token,RELAY_FULL_PRESENTATION_EPOCH:ownerEpoch}});
+  child.on("error",()=>{closed={failed:true};});
+  child.on("exit",(code,signal)=>{closed={code,signal};});
+  await until(()=>snapshots>0||closed);if(closed)throw Error("native_exit_before_snapshot");
+  endpoint.publish({type:"job.changed",requestId:"smoke-event",jobId:"job",at:new Date().toISOString(),ok:true});
+  await until(()=>snapshots>=2||closed);if(closed)throw Error("native_exit_before_refresh");
+  let memory=null;
+  if(process.platform==="win32"){
+    const script='$root='+child.pid+'; $all=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId); $ids=@($root); do { $new=@($all|Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids }|ForEach-Object ProcessId); $ids+= $new } while($new.Count -gt 0); $p=@(Get-Process -Id $ids -ErrorAction SilentlyContinue); [pscustomobject]@{processCount=$p.Count;workingSetBytes=($p|Measure-Object WorkingSet64 -Sum).Sum;privateBytes=($p|Measure-Object PrivateMemorySize64 -Sum).Sum}|ConvertTo-Json -Compress';
+    memory=JSON.parse(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command",script],{encoding:"utf8",windowsHide:true,timeout:10000}).trim());
+    execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command","$p=Get-Process -Id "+child.pid+" -ErrorAction Stop; if(-not $p.CloseMainWindow()){exit 1}"],{windowsHide:true,timeout:5000});
+  }else child.kill("SIGTERM");
+  await until(()=>closed,10000);
+  if(process.platform==="win32"&&closed.code!==0)throw Error("native_close_failed");
+  console.log(JSON.stringify({ok:true,authenticatedSnapshotRequests:snapshots,eventTriggeredRefresh:true,guiExit:closed,memory,scope:"Local fixture only; not visual QA or production containment."}));
+}finally{
+  if(child&&!closed){child.kill();await until(()=>closed,3000).catch(()=>{});}
+  await endpoint?.close();
+  await fs.rm(directory,{recursive:true,force:true});
+}
