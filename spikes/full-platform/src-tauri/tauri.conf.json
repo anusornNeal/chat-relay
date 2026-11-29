@@ -1,0 +1,31 @@
+{
+  "productName": "Relay Full Prototype",
+  "version": "0.1.0",
+  "identifier": "com.chatrelay.fullprototype",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Relay Full Prototype",
+        "width": 420,
+        "height": 620,
+        "minWidth": 320,
+        "minHeight": 420,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}
