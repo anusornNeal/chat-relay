@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { createHash } from "node:crypto";
 
 const execFileAsync = promisify(execFile);
 const GIT_MAX_BUFFER = 256 * 1024;
@@ -21,15 +22,19 @@ function parseWorktrees(output) {
   const entries = [];
   let current = null;
 
-  for (const line of String(output || "").split(/\r?\n/)) {
+  const value=String(output||"");
+  for (const line of value.includes("\0")?value.split("\0"):value.split(/\r?\n/)) {
     if (line.startsWith("worktree ")) {
       if (current) entries.push(current);
-      current = { path: line.slice("worktree ".length), branch: null, detached: false };
+      current = { path: line.slice("worktree ".length), branch: null, detached: false, head:null,locked:false,bare:false };
       continue;
     }
     if (!current) continue;
     if (line.startsWith("branch refs/heads/")) current.branch = line.slice("branch refs/heads/".length);
     if (line === "detached") current.detached = true;
+    if(line.startsWith("HEAD "))current.head=line.slice(5);
+    if(line==="locked"||line.startsWith("locked "))current.locked=true;
+    if(line==="bare")current.bare=true;
   }
 
   if (current) entries.push(current);
@@ -42,6 +47,7 @@ async function runGit(cwd, args, options = {}) {
       encoding: "utf8",
       maxBuffer: GIT_MAX_BUFFER,
       windowsHide: true,
+      ...(options.safe?{env:{...process.env,GIT_TERMINAL_PROMPT:"0"},timeout:30000}:{}),
     });
     return {
       ok: true,
@@ -50,7 +56,7 @@ async function runGit(cwd, args, options = {}) {
       exitCode: 0,
     };
   } catch (error) {
-    const exitCode = Number.isInteger(error?.code) ? Number(error.code) : 1;
+    const exitCode = Number.isInteger(error?.code) ? error.code : null;
     if (Array.isArray(options.allowExitCodes) && options.allowExitCodes.includes(exitCode)) {
       return {
         ok: false,
@@ -82,6 +88,152 @@ export class GitWorktreeManager {
       if (within(canonicalRoot, target)) return target;
     }
     throw new Error("path_not_allowed");
+  }
+
+  async #primary(repoPathInput) {
+    const repo=await this.#resolveAllowedExisting(repoPathInput);
+    const listed=await runGit(repo,["worktree","list","--porcelain","-z"],{safe:true});
+    const entries=parseWorktrees(listed.stdout),first=entries[0];
+    if(!first||first.bare||!first.path)throw new Error("full_primary_worktree_not_found");
+    const root=await this.#resolveAllowedExisting(first.path);
+    return {root,entries,first};
+  }
+
+  #ownedTarget(root,workspaceId){
+    if(typeof workspaceId!=="string"||!/^ws-[a-f0-9]{32}$/.test(workspaceId))throw new Error("full_invalid_workspace_id");
+    return {rootRef:path.join(root,".workspace","worktrees","full-"+workspaceId),branch:"relay-full/"+workspaceId};
+  }
+
+  async #parents(root,{create=false}={}){
+    let current=root;
+    for(const name of [".workspace","worktrees"]){
+      current=path.join(current,name);
+      let stat;
+      try{stat=await fs.lstat(current);}
+      catch(error){
+        if(error.code!=="ENOENT")throw error;
+        if(!create)continue;
+        try{await fs.mkdir(current);}catch(cause){if(cause.code!=="EEXIST")throw cause;}
+        stat=await fs.lstat(current);
+      }
+      if(stat&&(!stat.isDirectory()||stat.isSymbolicLink()||comparablePath(await fs.realpath(current),this.platform)!==comparablePath(current,this.platform)))
+        throw new Error("full_workspace_path_alias");
+    }
+  }
+
+  async #exists(target){
+    try{return await fs.lstat(target);}catch(error){if(error.code==="ENOENT")return null;throw error;}
+  }
+
+  async #branch(root,branch){
+    const result=await runGit(root,["rev-parse","--verify","--quiet","refs/heads/"+branch],{safe:true,allowExitCodes:[1]});
+    return result.ok?result.stdout.trim():null;
+  }
+
+  async #status(root){
+    const status=await runGit(root,["status","--porcelain=v1","-z","--untracked-files=all"],{safe:true});
+    return "sha256:"+createHash("sha256").update(status.stdout).digest("hex");
+  }
+
+  async planOwned(repoPath,{workspaceId,baseRef="HEAD"}={}){
+    const {root}=await this.#primary(repoPath);
+    const target=this.#ownedTarget(root,workspaceId);
+    if(typeof baseRef!=="string"||!baseRef||baseRef.length>256||/[\0\r\n]/.test(baseRef))throw new Error("full_invalid_workspace_base");
+    const ref=await runGit(root,["rev-parse","--verify","--end-of-options",baseRef+"^{commit}"],{safe:true});
+    const baseCommit=ref.stdout.trim();
+    if(!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit))throw new Error("full_invalid_workspace_base");
+    // Never edit the caller's ignore file to make isolation possible.
+    const ignored=await runGit(root,["check-ignore","-q","--",path.relative(root,target.rootRef)],{safe:true,allowExitCodes:[1]});
+    if(!ignored.ok)throw new Error("full_workspace_directory_not_ignored");
+    await this.#parents(root);
+    return {...target,primaryRootRef:root,baseCommit};
+  }
+
+  async planShared(repoPath,{mode,sharedPath}={}){
+    if(!["main","shared"].includes(mode))throw new Error("full_explicit_workspace_required");
+    const {root,entries,first}=await this.#primary(repoPath);
+    const selected=mode==="main"?first:entries.find(x=>sharedPath&&comparablePath(x.path,this.platform)===comparablePath(sharedPath,this.platform));
+    if(!selected||selected.bare||selected.detached||!selected.branch)throw new Error("full_shared_worktree_not_registered");
+    if(selected.branch.startsWith("relay-full/"))throw new Error("full_workspace_requires_owner");
+    const rootRef=await this.#resolveAllowedExisting(selected.path);
+    return {rootRef,primaryRootRef:root,branch:selected.branch,baseCommit:selected.head,baselineStatusFingerprint:await this.#status(rootRef)};
+  }
+
+  async #ownedPlan(binding){
+    if(binding?.workspaceKind!=="git"||binding.mode!=="isolated")throw new Error("full_invalid_workspace_binding");
+    const {root,entries}=await this.#primary(binding.primaryRootRef);
+    const planned=this.#ownedTarget(root,binding.workspaceId);
+    if(comparablePath(planned.rootRef,this.platform)!==comparablePath(binding.rootRef,this.platform)||
+       planned.branch!==binding.branch||! /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(binding.baseCommit||""))
+      throw new Error("full_workspace_intent_mismatch");
+    await this.#parents(root);
+    const ignored=await runGit(root,["check-ignore","-q","--",path.relative(root,planned.rootRef)],{safe:true,allowExitCodes:[1]});
+    if(!ignored.ok)throw new Error("full_workspace_directory_not_ignored");
+    const target=entries.find(x=>comparablePath(x.path,this.platform)===comparablePath(planned.rootRef,this.platform));
+    const other=entries.find(x=>x.branch===planned.branch&&x!==target);
+    if(other)throw new Error("full_workspace_branch_in_use");
+    const stat=await this.#exists(planned.rootRef);
+    if(stat&&(!stat.isDirectory()||stat.isSymbolicLink()||comparablePath(await fs.realpath(planned.rootRef),this.platform)!==comparablePath(planned.rootRef,this.platform)))
+      throw new Error("full_workspace_path_alias");
+    return {root,planned,target,stat,branchHead:await this.#branch(root,planned.branch)};
+  }
+
+  async assertOwnedFresh(binding){
+    const view=await this.#ownedPlan(binding);
+    if(view.target||view.stat||view.branchHead)throw new Error("full_workspace_already_exists");
+    return true;
+  }
+
+  // Core broker holds the Git metadata + target claims. A durable pending
+  // binding (with immutable root, branch and base) must have been committed.
+  async provisionOwned(binding){
+    if(!["pending","failed","ready"].includes(binding?.state))throw new Error("full_workspace_intent_required");
+    const view=await this.#ownedPlan(binding),{root,planned,target,stat,branchHead}=view;
+    if(target){
+      if(!stat||target.detached||target.branch!==planned.branch||!branchHead||target.head!==branchHead)
+        throw new Error("full_workspace_reconciliation_required");
+      await this.#resolveAllowedExisting(planned.rootRef);
+      return {state:"ready",rootRef:planned.rootRef,branch:planned.branch,resumed:true};
+    }
+    if(binding.state==="ready")throw new Error("full_workspace_missing");
+    if(stat)throw new Error("full_workspace_unregistered_path");
+    if(branchHead&&branchHead!==binding.baseCommit)throw new Error("full_workspace_branch_changed");
+    await this.#parents(root,{create:true});
+    // No reset/force/cleanup on failure. If a branch was created before an
+    // interrupted checkout, a matching intent can resume that exact branch.
+    const args=branchHead?["worktree","add",planned.rootRef,planned.branch]:
+      ["worktree","add","-b",planned.branch,planned.rootRef,binding.baseCommit];
+    await runGit(root,args,{safe:true,errorCode:"full_workspace_provision_failed"});
+    const after=await this.#ownedPlan(binding);
+    if(!after.target||!after.stat||after.target.branch!==planned.branch||after.target.head!==after.branchHead)
+      throw new Error("full_workspace_reconciliation_required");
+    return {state:"ready",rootRef:planned.rootRef,branch:planned.branch,resumed:false};
+  }
+
+  async inspectShared(binding){
+    const {root,entries}=await this.#primary(binding.primaryRootRef);
+    const selected=entries.find(x=>comparablePath(x.path,this.platform)===comparablePath(binding.rootRef,this.platform));
+    if(!selected||selected.detached||selected.branch!==binding.branch||selected.branch.startsWith("relay-full/"))
+      throw new Error("full_shared_workspace_changed");
+    await this.#resolveAllowedExisting(selected.path);
+    return {state:"ready",rootRef:binding.rootRef,branch:selected.branch,attribution:"workspace-wide",baselineStatusFingerprint:binding.baselineStatusFingerprint};
+  }
+
+  async cleanupOwned(binding,{confirmed=false,checkInactive}={}){
+    if(!confirmed||typeof checkInactive!=="function"||await checkInactive()!==true)throw new Error("full_workspace_cleanup_blocked");
+    const {root,planned,target,stat}=await this.#ownedPlan(binding);
+    if(!target||!stat||target.detached||target.branch!==planned.branch||target.locked)throw new Error("full_workspace_cleanup_blocked");
+    const dirty=await runGit(planned.rootRef,["status","--porcelain=v1","-z","--untracked-files=all","--ignored=matching"],{safe:true});
+    if(dirty.stdout.length)throw new Error("full_workspace_dirty_or_ignored");
+    const merged=await runGit(root,["merge-base","--is-ancestor","refs/heads/"+planned.branch,"HEAD"],{safe:true,allowExitCodes:[1]});
+    if(!merged.ok)throw new Error("full_workspace_unmerged");
+    // Revalidate active work immediately before the destructive operation.
+    if(await checkInactive()!==true)throw new Error("full_workspace_cleanup_blocked");
+    await runGit(root,["worktree","remove",planned.rootRef],{safe:true,errorCode:"full_workspace_remove_failed"});
+    // Only the exact owned branch, no force or global prune.
+    try{await runGit(root,["branch","-d","--",planned.branch],{safe:true,errorCode:"full_workspace_branch_delete_failed"});}
+    catch{return {ok:false,worktreeRemoved:true,branchDeleted:false,branch:planned.branch,error:"full_workspace_branch_delete_failed"};}
+    return {ok:true,worktreeRemoved:true,branchDeleted:true,branch:planned.branch};
   }
 
   async cleanup(repoPathInput, worktreePathInput) {
@@ -129,6 +281,7 @@ export class GitWorktreeManager {
       return { ok: false, error: "primary_worktree_protected" };
     }
     if (target.detached || !target.branch) return { ok: false, error: "detached_worktree_not_supported" };
+    if(target.branch.startsWith("relay-full/"))return {ok:false,error:"full_workspace_requires_broker"};
     if (DEFAULT_PROTECTED_BRANCHES.has(target.branch.toLowerCase())) {
       return { ok: false, error: "protected_branch", branch: target.branch };
     }
