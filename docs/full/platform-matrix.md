@@ -1,8 +1,49 @@
 # Full desktop feasibility and platform matrix (REL-44)
 
-Decision: retain a portable Svelte + TypeScript frontend with a Tauri 2 native shell as the **provisional implementation path**, not an approved production budget or release claim. The frontend/IPC state contract must remain independent of the shell. Headless is a supported architectural fallback, not silently enabled when the user explicitly requests GUI. REL-51 may implement the frontend against frozen contracts while REL-59/60 keep native packaging, visual QA, real-host and memory gates open.
+## Current decision — 30 November 2026
 
-## Reproduction and environment
+Use native Win32 controls for the Windows Full companion. Keep the Tauri/Svelte shell as a separately unverified non-Windows presentation path. Shared authorization, IPC, SQLite, scheduling and job ownership remain in Core/Full. The renderer owns no execution.
+
+This is a material child presentation change within the approved optional Full Mod architecture. It does not reduce the authored six-target scope. The historical Windows WebView spike missed the provisional incremental resident-memory target; current whole-tree measurements use the original budget rather than substituting GUI-only memory.
+
+Windows x64 candidate.13 has actual package/dependency closure, authenticated installed MCP (19 scenarios), native GUI selection/shared-workspace and normal cleanup evidence. The complete managed-tree matrix met all 12 incremental idle RSS and 12 event-processing targets, but missed four CPU and two legacy-latency targets. This supports a scoped Windows demo and the current renderer recommendation; it does not establish universal performance, native support on other targets or automatic product approval.
+
+## Current evidence matrix
+
+| Target | Companion | Owned native jobs | Open acceptance |
+| --- | --- | --- | --- |
+| Windows x64 | Native controls built; actual IPC/UIA/state and installed GUI evidence | Job Object containment, durable guards, tree-stop/recovery proof actually exercised | Local candidate.13; production trust/native signing/distribution remain separate |
+| Windows arm64 | Windows native source path; target build/UI unverified | Provider implementation exists; native target execution unverified | Actual build/install/lifecycle/dependency evidence |
+| Linux x64 | Tauri source; native GUI build/UI unverified | Namespace/PID 1/pidfd provider implemented; 17 distinct native/Core cases satisfied on actual non-root Linux host | Full release checkout/closure and exact parser asset needed for packaged install; GUI toolchain/evidence still open |
+| Linux arm64 | Tauri source; target build/UI unverified | Provider implementation exists; target execution unverified | Actual GCC/libc/prerequisite probe, build/install/lifecycle and GUI evidence |
+| macOS x64 | Tauri source; native build/UI unverified | Owned-job containment/recovery provider unavailable; capability not advertised | Implementation/support, native execution and signing/notarization |
+| macOS arm64 | Tauri source; native build/UI unverified | Owned-job containment/recovery provider unavailable; capability not advertised | Implementation/support, native execution and signing/notarization |
+
+Linux requires allowed unprivileged user/PID/private mount namespaces, private procfs, usable pidfds and the matching linked libc. Build metadata describes the builder libc, not an invented minimum compatible runtime. Hosts denying prerequisites fail closed. The actual Linux environment allowed them without changing host settings or privileges; that does not prove every distro, container policy or architecture.
+
+A CI matrix definition is a plan, not proof that every target works. Linux x64 provider evidence does not equal Linux packaged install or GUI acceptance. The current Linux selected-source mirror lacks full Git/release closure and the exact TypeScript 5.9.3 lockfile asset; no fabricated Git history or dependency integrity is used.
+
+GUI availability is independent of Core desktop automation. Linux desktop control is not advertised. Explicitly requesting an unavailable provider or GUI must fail clearly; headless is not silently substituted.
+
+Windows UI Automation checked exact names, roles, focusability and stock Value/Text patterns. These are separate from manual visual/keyboard observations and screen-reader speech; Narrator/NVDA speech was not tested. See [P0 verification](p0-verification.md) for source hashes, historical GUI.11 proof, current native states and observed limitations.
+
+## Performance and release boundaries
+
+The unchanged candidate.13 completed all 16 planned rows and all 48 target checks: **42 met, six missed, none unknown**. Incremental managed-tree idle RSS met the 150 MB provisional target on all 12 Full rows (maximum 123,596,800 B); local event P95 met 1 ms on all 12 (maximum 0.1822 ms). Four CPU observations exceeded 1% of one logical core and two legacy-tool P95 deltas exceeded 5 ms (+5.0236 and +7.9251 ms).
+
+All 16 CLIs exited normally, all 12 Full store owners released, all captured identities were observed stopped, the Worker held handles closed and the fixture was removed. The original six misses are preserved. [Performance verification](performance-verification.md) contains the full matrix findings, per-process deltas, bounded diagnostic, confirmed fixes, failed attempts and remediation rationale. Report completion is assessed separately from attaining every provisional target.
+
+The original provisional targets use incremental managed-tree RSS <=150,000,000 bytes, idle CPU <1% of one logical core, added legacy-tool P95 <=5 ms and event P95 <1 ms. Snapshot sums can double-count shared pages. Local loopback, external user workload, artifact cache state and short sampling windows are disclosed in the verification report. No universal resource or production quota claim is made.
+
+Production trust, immutable publication, native signing/notarization and authorized rollout need separate evidence. REL-59 packaging and REL-60 final integration remain open for their unfinished intended-target implementation/execution scope. A complete platform report can pass its reporting criterion while those cards remain open; no target is converted from unverified to supported by reporting it.
+
+## Historical Windows Tauri feasibility spike — 29 November 2026
+
+The following evidence is retained as the original spike and explains the renderer decision. Its CPU denominator is all 12 logical cores; current acceptance uses one logical core. Its runtime, fixtures, source and measurement boundaries differ from the integrated candidate and must not be combined into a single performance claim.
+
+Historical provisional decision: retain a portable Svelte + TypeScript frontend with a Tauri 2 native shell as the **provisional implementation path**, not an approved production budget or release claim. The frontend/IPC state contract must remain independent of the shell. Headless is a supported architectural fallback, not silently enabled when the user explicitly requests GUI. REL-51 may implement the frontend against frozen contracts while REL-59/60 keep native packaging, visual QA, real-host and memory gates open.
+
+### Reproduction and environment
 
 - Baseline source: Core v1.9.0, commit 7214df6, real local agent with an isolated loopback fixture; no production cloud runner, credentials, or actual model time.
 - Windows 11 Pro x64 build 26300, Ryzen 5 5600X (12 logical CPUs), 34.28 GB RAM, Node 24.16.0, Rust 1.99.1, MSVC VS 2022, system WebView2.
@@ -13,7 +54,7 @@ Decision: retain a portable Svelte + TypeScript frontend with a Tauri 2 native s
 - Measurements executed 29 November 2026 at 22:52 and 22:55-22:56 ICT. Two independent local process-tree trials, 200 Core requests per phase. Fixture host is authenticated loopback and owns a real disposable child job; production Full IPC/session/scheduler not yet integrated.
 - Reports retained locally under .workspace/rel42-watchdog/rel44-windows-platform.json and rel44-windows-platform-private.json. These are prototype measurements, not product acceptance.
 
-## Capability matrix
+### Capability matrix
 
 | Target | Native shell/build | Job survival + reconnect | Desktop control | Packaging/signing |
 | --- | --- | --- | --- | --- |
@@ -26,7 +67,7 @@ Decision: retain a portable Svelte + TypeScript frontend with a Tauri 2 native s
 
 GUI availability is separate from Core desktop automation. Do not claim Linux desktop control or native success from a Windows build.
 
-## Resource measurements (bytes / 1e6 = decimal MB)
+### Resource measurements (bytes / 1e6 = decimal MB)
 
 | Phase | Trial 1 RSS MB | Trial 2 RSS MB | Trial 2 private WS MB | Trial 2 private commit MB | Trial 2 idle CPU % | Trial 2 Core P50/P95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -40,7 +81,7 @@ Incremental GUI working-set sum: +432.05 MB / +432.94 MB; **misses the provision
 
 Window-to-snapshot startup: trial 1 413.1 ms, trial 2 361.0 ms; warm reopen 359.1 / 365.9 ms; crash reopen 365.6 / 364.2 ms. Same real fixture child stayed running across normal close, reopening, GUI crash and reopening; exit 0 observed in both trials. No second fixture Core was created. Visual QA for narrow viewport, long output, disconnected state, keyboard/accessibility and all native OS targets still open.
 
-## Handoff and remaining decisions
+### Handoff and remaining decisions
 
 - Portable frontend, resizable 420x620 initial viewport, 320x420 minimum, session/activity/changes/output structure. These are prototype layout defaults, not visually approved product UI.
 - Native shell kept thin. No agent rewrite; no GUI-owned job process; no local LM. Keep host restart and authorization boundaries with REL-46. REL-51 can build UI against a fixture; integration replaces mock host.

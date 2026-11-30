@@ -1,48 +1,58 @@
-# REL-60 integration status — 2026-11-30
+# REL-60 integration status — 30 November 2026
 
-## Implemented and verified locally
-- Durable workspace revision authority (SQLite schema 3), CAS publication and restart continuity.
-- Local composition of task runtime, workspace file index, symbol graph, impact analysis, context handoff and verification, bound to the authorized workspace and trusted admission provider.
-- Integrated regression uses actual isolated Git worktree, Core scheduler, SQLite store, TypeScript parser and trusted fixture Node process evidence. It checks restart, main isolation, cross-consumer context and evidence invalidation.
-- Full suite: 100/100 passed across 20 test files, 10.836 seconds. Integrated case: 1.919 seconds.
-- Targeted Lite suite: 41/41 passed across six test files, 3.478 seconds. npm pack dry-run: 44 files, 118215 bytes; no Full runtime/native dependencies included. Wrangler deploy dry-run bundled successfully (no deployment).
-- Local Node 24.16.0 is below the declared supported Node 24.22.1 baseline; npm warned about engine compatibility. No check script exists; Wrangler bundling is not a standalone TypeScript type check.
+## Current result
 
-## Remote session integration (2026-11-30, follow-up)
-- Worker exposes only nine explicit session/task metadata operations via MCP full_session and direct relay. Authenticated ACL creates principal; caller cannot submit identity, evidence, jobs, roots or internal full.invoke. Existing session-bound legacy effects remain fail-closed.
-- Explicit --full --headless resolves a locally pinned signed artifact and starts exactly one supervised SQLite host. GUI and automatic Full upgrade remain blocked. Local operator configuration is not production key provisioning.
-- Supported Node 24.22.1 installed in ignored build workspace without replacing global Node. Full regressions 102/102; targeted Lite regressions 58/58. Worker dry-run passed; Lite pack 47 files / 124200 bytes, no Full runtime or GUI.
-- Local Worker + actual CLI + signed candidate using ephemeral test trust: session creation/idempotency/ambiguity, concurrent CAS, per-account ACL, scope denial, consumer ACK/gap, MCP principal, legacy unscoped read, explicit scoped effect rejection and restart continuity passed.
-- Initial forced Windows parent termination did not release store ownership; retained stale fixture rather than bypassing fencing. Managed IPC disconnect now requests bounded graceful drain; repeated E2E confirmed clean exit and released store owner. Arbitrary process crash is still not a clean shutdown.
-- Schema 3 headless test candidate 23988736 bytes. Built from staged worktree for testing; not a signed production release.
+**Windows x64 candidate.13 is ready for the first scoped local demo. Full cross-platform P0 completion remains open on REL-59/60.** The current artifacts, actual installed flows and cleanup evidence are complete for the stated Windows environment. Performance measurement completed with six provisional target misses; the detailed report preserves the findings and analysis.
 
-## Remote read-only workspace integration
-- Core loads the verified first-party workspace service, owns Git/path validation and resource admission, and uses private inherited IPC for SQLite CAS. No duplicate store or scheduler in the host.
-- Local Worker E2E passed explicit main/shared/non-code binding, repeat ensure, scoped read, cross-account denial, traversal, Git metadata, oversized-file and junction escape denial, outside-root and isolated-mode denial, private IPC operation rejection and read after restart. Clean shutdown/owner release confirmed (exit 0).
-- Windows x64 Node 24.22.1: 102/102 Full tests, 58/58 targeted Lite tests, no-quota regression, Worker dry-run and signed-fixture candidate closure passed. Schema 3 candidate.4 headless archive: 23992320 bytes, unsigned test candidate (staged source). Cross-platform remote headless CI matrix added but not executed remotely.
-- Scope decision: only read-only attachments, not isolated provisioning or scoped mutation/terminal. Claims cannot provide OS-level containment against unscoped legacy/external writers. File fingerprint is partial observed evidence only.
+The full authored P0 scope remains in place. Linux x64 native containment is now implemented and actually verified, but Linux packaged install is still an input/execution gate. macOS containment/recovery is still missing implementation, and unexecuted native targets remain unverified. REL-58 stays P1 and unchanged.
 
-## Remote isolated workspace and intelligence integration
-- Git workspace ensure defaults to isolated; explicit main/shared remain available. Isolated provisioning requires current read/write/terminal grants and local terminal opt-in because Git checkout can invoke configured filters. Core validates paths, reserves resources and persists intent through the sole SQLite host before provisioning. Managed worktree roots cannot be attached through the shared mode. Ready worktrees are inspected rather than recreated.
-- Verified headless host now provides explicit index refresh, lexical search, symbol lookup, dependency traversal, impact analysis and context pack/ACK through the authenticated remote session boundary. Three bounded disposable engine caches, one observed baseline per engine lifetime, explicit refresh after external edits, and no implicit cloud/index polling. Scope, revision, coverage and provenance remain explicit. Non-code sessions support metadata context without a Git index.
-- Full broker dispatch avoids nested scheduler permits and counts active requests for drain; host cancellation retains admission until settlement or quarantines unknown settlement. Graceful shutdown drains active host requests before closing the store. This is not terminal containment.
-- Windows x64 Node 24.22.1: Full 102/102, targeted Core 58/58, no-quota regression and Wrangler dry-run passed. Candidate.5 headless archive 24007680 bytes; ephemeral fixture trust installation passed. Real loopback Worker -> CLI -> installed supervised host passed default isolated provisioning, repeat ensure, cross-owner/terminal-grant denial, source search/symbol/dependency queries, context ACK/delta and consumer isolation, impact after fixture-only external edit, sensitive-file exclusion, restart and durable revision continuity. Remote smoke exit 0 with clean runner shutdown and released store owner. No production signing or deployment.
+## Integrated behavior
 
-## Remote scoped edits and durable native jobs
-- Core exposes bounded create/exact replacement batches through its existing FileManager with per-file atomicity, stale-content/no-clobber checks, canonical root and alias denial. Successful mutation requires explicit intelligence refresh. No arbitrary scoped delete/move/mkdir.
-- Windows native helper is built into the verified Full artifact. Atomic Job Object membership, separate framed proof/output and confirmed tree empty before release; bounded disposable output. Core holds an agent-wide exclusive effect claim for arbitrary shell jobs, rejects known conflicting legacy effects, and atomically persists intent/claims and final outcome/release through the sole SQLite host. Idempotency conflicts fail closed. No automatic release of unresolved crash claims; terminal containment is not a filesystem sandbox.
-- Windows x64 Node 24.22.1: Full 109/109 (including native tree/timeout/cancel/proof-spoof and durable journal tests), targeted Core 67/67, no-quota regression, Worker dry-run passed. Lite npm pack dry-run: 50 entries, 136409 bytes, no Full runtime/native binary/GUI. Candidate.6 headless archive 25624576 bytes verified with ephemeral test trust. Initial E2E exposed a cmd.exe quoting incompatibility in native startup probe; replaced with the verified Node executable. Actual loopback Worker -> CLI -> installed host remote smoke then exited 0: exact edits, stale/no-clobber/ACL/junction denial; native bound cwd, nonzero exit, retained output, idempotency, cross-owner denial, conflicting legacy effects, drain/restart gating, confirmed cancellation/durable release, restart journal and workspace continuity. Clean shutdown and owner release confirmed. Candidate was built from staged source, not a production release.
+- **Optional Full installation:** explicit opt-in, pinned headless/GUI artifacts, signature/digest/archive validation, exact Core/OS/architecture compatibility, verified offline reuse and concurrent/interrupted-install safety. Lite ships no private Full runtime, GUI or native binary.
+- **One durable authority:** the existing Core keeps its cloud runner, scheduler and DesktopManager. A supervised Full host owns SQLite schema 3. Durable CAS, idempotent intents, tasks, workspaces and scoped context survive restart.
+- **Recovery truth:** Windows Job Objects and Linux owned PID namespaces/pidfds provide actual tree-stop proof. Claims release only after trusted stop and durable settlement; unknown semantic outcome remains unknown. Host restart preserves independent Core work, and effects are never automatically replayed.
+- **Independent companion:** close/reopen the GUI on the same authenticated Core/host/connection without taking over the runner or changing account/root scope. GUI binary identity is verified before relaunch.
+- **Workspaces and intelligence:** isolated Git is the default; shared/main are explicit. Exact edits, lazy scoped index, JS/TS syntax graph, impact candidates, context ACK and declared verification use current workspace authority. Kotlin remains lexical; unsupported semantics stay explicit.
+- **Non-code work:** owned artifact directories support file creation/edits/native generation and metadata context without inventing a Git worktree. Desktop actions use the existing adapter and distinguish delivered input from application success.
+- **Diagnostics:** Normal/Debug/Profile provide bounded, redacted, scoped activity and confirmed exports. Disposable telemetry cannot rewrite execution facts or add per-tool cloud polling.
+- **Native Windows UI:** explicit duplicate-task selection, unassigned isolation, deliberate workspace choice, save errors, bounded output and honest job states. Selection/scope/authority generations prevent delayed private responses from appearing in the wrong view.
+- **Windows transport:** explicit UTF-8 JSON streams and streaming terminal decoding preserve Thai/emoji/quotes/newlines, persistent PowerShell scope and native-child stdin. Actual owned-window/terminal/native tests cover the corrected paths.
+- **Packaging:** helpers compile outside archive staging; only declared validated native executables are copied. Strict closure rejects compiler PDB sideproducts and unknown executables.
 
-## First functional headless demo — verification and diagnostics
-- Remote verification plans persist declared requirements, checks, action fingerprints and relevant input paths. Explicit implementation/static-review readiness gates launch. Native job reservation captures the published index revision and independently observes declared file bytes; confirmed completion compares the declared inputs and selected environment again. Raw commands are not persisted as plan or evidence. Recording is by durable job identity and session CAS, with no caller-provided outcome or fingerprint.
-- Authenticated diagnostics project durable task/workspace/job/claim/blocker state and bounded disposable successful-operation activity. Per-session live reservations and agent-wide pressure/recovery flags are explicitly distinguished. No background polling, raw command/output retention or foreign-account projection. Context packs carry the declared plan and recorded evidence.
-- Windows x64 Node 24.22.1: Full 110/110 (16.725 s), targeted Core 67/67 (2.777 s), no-quota 1/1, Worker dry-run and Lite package isolation passed. Lite dry-run: 51 entries, 138768 bytes, zero Full runtime/native/GUI files. Candidate.7 headless archive 25647104 bytes, SHA-256 bb99826eeac9a250d5706f57e18cb647cd5a49d0833f8617b32a080ea705c1cf, verified with ephemeral test trust; staged source build, not production signed.
-- Actual installed-candidate loopback Worker/CLI/native-host demo exited 0: isolated implementation, actual node:test assertion, readiness/action/ACL denial, durable pass/fail, unrelated edit preserves pass, relevant edit makes evidence stale, newer unrecorded execution prevents old pass, changing declared input during a passing command records unknown, corrected code rechecks pass. Scoped diagnostics show running jobs and claims, then released claims; persisted plan/evidence and context resume after actual runner restart; clean shutdown. MCP session snapshot authorization also passed; new verification/diagnostic calls exercised through authenticated direct Worker route. See first-demo.md for reproduction.
-- First Windows x64 headless functional demo ready locally. This does not activate the existing production ChatGPT connector or approve release. Verification is limited to declared inputs and selected environment observations; it is not semantic proof, a complete machine snapshot or a filesystem sandbox.
+## Current evidence
 
-## Release gates still open
-- Windows x64 native jobs are verified locally; Windows arm64 is unverified and other OS providers remain unavailable. Automatic trusted crash-owner recovery remains outstanding. External OS writers and unknown previously detached legacy processes are not governed by Full claims. Index snapshots are observations, not atomic filesystem snapshots. Production Worker has not been deployed.
-- Native Windows GUI build, IPC refresh and normal shutdown previously passed; seven-process working set was 358871040 bytes and private memory 184938496 bytes, exceeding the provisional 150 MB budget. User explicitly deferred GUI work and memory optimization for the functional preview; production GUI authorization/live projection and eventual resource budget remain separate gates.
-- Cross-platform CI, signed production distribution and live production end-to-end performance/quota comparison remain pending. Windows x64 supported Node baseline passed.
-- REL-59 unsigned candidate.2 artifacts passed test-trust installation but predate schema 3 and are not final integrated release artifacts.
-- No merge to main, push, deployment or publish performed. Local implementation is not a release approval.
+| Area | Result |
+| --- | --- |
+| Preparation and parser lifetime | 32 distinct cases satisfied: 17 unchanged earlier passes + 15/15 targeted follow-up; actual preparer/Worker exit confirmed |
+| Source and packaging | Clean candidate source 7df3a58f6e487199ff41c2104b5266013dcd54fa; fresh candidate.13 headless/GUI; six pack/install/Lite/sign steps passed |
+| Windows affected transport/native | 21 affected native/terminal cases passed; separate actual Desktop Unicode case passed in R7 |
+| Linux native provider | 17 distinct cases satisfied: 16 initial passes + one corrected fixture follow-up; no observed survivors |
+| Linux process identity | One targeted collector follow-up passed with renamed comm; initial failure and diagnosis retained |
+| Native GUI build/states | Actual release build, IPC/UIA and 41 state observations + normal exit + cleanup passed |
+| Actual installed MCP | Candidate.13: exit 0, 19 scenarios; source/archive unchanged; two held-handle crash receipts and durable recovery |
+| Installed GUI selection/shared | Candidate.13: exact-ID Resume once, unassigned isolation, explicit shared save/read; six native-control phases, nine fixture flags and eight wrapper checks; normal cleanup |
+| Resource/latency budgets | 16 rows complete; 42/48 targets met, six missed, zero unknown; report/analysis complete, targets unchanged |
+| Lite boundary | 61 files, 165,894 compressed bytes; no Full runtime/GUI/native artifacts |
+| Signing | Actual offline signer and verified install/cache reuse passed with disposable local trust; private key/cache cleaned |
+| Earlier regression/GUI | Full 176/176, Core 73/73, two real fault cases, GUI.11 25 functional checks and eleven UIA inspections; source-specific historical evidence |
+| Cloud boundary | No-quota regression and Worker deployment dry-run passed; no deployment |
+
+The final broader Windows batch initially had failures. Those attempts are preserved and resolved through targeted follow-ups; the counts above do not claim a single new full-suite rerun. The detailed [P0 verification](p0-verification.md) report retains exact sources, attempts, hashes, limits and cleanup observations.
+
+## Flowly reconciliation
+
+The evidence mapping preserves 17 P0 cards and all 84 authored test scenarios; REL-58 remains P1 and the parent REL-42 is not automatically completed. Reporting-case acceptance is independent of the numeric provisional target result. The final mapping resolves 82 scenarios and retains two target-execution scenarios on REL-59 as blocked; it does not rename the six measured target misses as passes.
+
+REL-43–57 are the 15 cards with completed in-scope implementation and verification evidence. REL-59 packaging and REL-60 final integration retain unfinished intended-target scope. A complete REL-60 platform report is compatible with the integration card staying open. Eligible status changes require the actual report review and are recorded in the final reconciliation/application/readback receipts; this evidence classification alone is not a claim of product approval.
+
+All board evidence and implementation reports are revision-bound. Previous failure attempts, unavailable runners, unsupported macOS containment, native signing and release limitations remain attached. No authored acceptance text, P1 scope or production release authorization is changed.
+
+## Remaining gates
+
+1. Obtain the provenance-preserving final source/release closure and exact parser asset for actual Linux package/install verification, then run the remaining native OS/architecture matrix.
+2. Implement and prove macOS owned-job containment/recovery; this is an actual missing provider, not a CI checkbox.
+3. Complete native platform dependency, signing/notarization and intended production trust/distribution/rollout evidence.
+
+Production connector, WAN latency, production resource/quota evidence and screen-reader speech are not implied by local loopback or UI Automation results. No missing platform was relabelled as supported. No push, merge, publication or deployment was performed.
+
+[First demo](first-demo.md) provides the current Windows candidate commands. [Platform matrix](platform-matrix.md) distinguishes actual support evidence from implementation and environment gates.

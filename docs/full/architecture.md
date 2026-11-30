@@ -8,8 +8,10 @@ Do not advertise any capability until its live provider is ready. In this
 integrated candidate, `remote --full --headless` supports explicitly configured
 verified artifacts, authenticated session/task metadata, isolated Git provisioning,
 bounded workspace reads, exact file edits and observed code intelligence/context.
-Windows native terminal jobs use an authenticated, durable job journal and a
-verified Job Object provider. Declared verification plans bind checks to actual
+Windows and Linux native terminal jobs use an authenticated, durable job journal.
+Windows uses Job Object containment; Linux uses an owned PID namespace, a separate
+PID 1 and pidfd-verified stop/recovery. Actual provider readiness is probed before
+advertising either capability. Declared verification plans bind checks to actual
 job identity, observed revision and relevant input fingerprints; authenticated
 diagnostics combine scoped durable state with bounded disposable activity.
 Unsupported providers fail closed. The desktop companion uses the same trusted
@@ -39,7 +41,11 @@ uses a Windows named pipe or restricted Unix socket and per-launch random creden
 private bootstrap channel, not in logs/command-line or public endpoint.
 Authenticate before processing request data and bind to the owner epoch;
 connection credential and session ID are distinct. Same-OS-user processes are
-not an OS sandbox. Cap frames at 64 KiB **before** JSON decode; versioned frames:
+not an OS sandbox. The presentation stream caps each 64 KiB frame before JSON
+decode. Trusted inherited Core/Full IPC uses Node JSON serialization, then checks
+message size/schema in the received-message callback before dispatch; that path
+does not claim a receiver-side byte-frame guard before deserialization. API v1
+messages carry:
 `{apiVersion:1, ownerEpoch, kind:"request"|"response"|"cancel", requestId,
 operation?, timeoutMs?, taskSessionId?, payload?, ok?, error?, targetRequestId?}`. Responses carry explicit ok/error; cancel uses a new requestId and distinct targetRequestId. Control deadline <=30s;
 long operations return a job handle, status and cancellation use the control
@@ -57,6 +63,21 @@ in-flight open and cannot reconfigure or take over the runner. Core forwards it
 through inherited parent IPC, and the companion reuses its host epoch, private
 presentation endpoint and selection state. Replacement GUI binary bytes are
 rejected before relaunch. REL-46 owns actual IPC, REL-47 admission.
+
+The opted-in CLI performs Full artifact preparation in one fixed short-lived
+first-party child before starting Core. That child uses the unchanged signed
+manifest, target/schema, complete archive and extracted-cache validators. It
+receives bounded target, source and public trust data through private inherited
+IPC, without the parent configuration, account principal or Relay credentials.
+Its 64 KiB schema/size check runs after Node deserialization. The parent accepts
+only a validated result followed by actual aggregate child close with status 0,
+then reconstructs the entrypoint under the canonical cache. GUI authority is
+checked before preparation, and cancellation is checked again after canonical
+path resolution. Preparation has a 120-second deadline and a bounded five-second
+stop-confirmation deadline. Kill leaves IPC open for EOF/close accounting;
+unconfirmed shutdown rejects activation. Explicit proxy/CA environment and
+accepted direct transport flags are forwarded, but arbitrary NODE_OPTIONS and
+preloads are excluded.
 
 ## State, events, recovery and durability
 
@@ -77,8 +98,20 @@ do not guarantee physical storage durability beyond verified storage behavior.
 A separate ownership-only SQLite guard retains an EXCLUSIVE OS lock. Its exact
 active/pending epoch pair permits guarded crash-owner recovery; legacy stale
 owners remain fenced. Windows native jobs additionally use durable per-attempt
-launch guards and named Job Objects. Only actual tree-stop proof plus durable
-journal ACK releases claims. Full host restart preserves Core and unrelated jobs;
+launch guards and named Job Objects. Linux uses an owned user/PID/private mount namespace and private procfs. The
+namespace init remains a trusted reaper; the payload is never PID 1. Its durable
+owner-only guard binds boot ID, namespace identity and process start ticks. A
+pidfd opened before identity validation binds termination to that kernel object;
+recovery never signals a rediscovered numeric PID. Namespace-init exit stops and
+reaps double-forked/setsid descendants. Hosts that deny these prerequisites fail
+closed, and the linked libc remains an explicit packaging dependency.
+
+Only actual tree-stop proof plus durable
+journal ACK releases claims. A trusted stopped tree may settle as `outcome-unknown` with `stopConfirmed=true`:
+claims can release while task/verification outcome stays unknown. That flag is
+accepted only from the authenticated provider path, never caller-supplied public
+job events; no fabricated exit code or automatic success is introduced.
+Full host restart preserves Core and unrelated jobs;
 old Core-backed requests must settle before replacement. GUI authentication is
 fresh for explicit commands, demand-cached for reads and never stored in JS.
 Workspace binding intent pending/ready/failed; Git work outside transaction;
@@ -124,15 +157,59 @@ include provenance and bounded omissions; delivered is not retained. Snapshot
 and delta cursors include consumer identity + source generation. Code/index
 generation publish atomically; untrusted Learn text is not authority.
 
+Parser timeout, abort and final disposal share one termination promise. Core
+keeps the operation's admission reservation until the real parser Worker exits;
+a second close call cannot prematurely release it. Coalesced callers share the
+same Worker lifetime, and a failed or cancelled parse never publishes a newer
+graph generation.
+
 ## Ownership and handoff
 
-The executable reference contracts are in packages/full-contracts and
-agent/full-bridge. They are scaffolding, not live Full features. REL-45 validates
-and loads actual artifacts; REL-46 starts authenticated Full process; REL-47
-owns resource admission; REL-48 owns persistence; REL-49 owns workspace binding;
-REL-50 owns task state; REL-52/53 own index/graph; REL-55/56 consume evidence;
-REL-60 integrates adapters and validates end-to-end. Core worker correlation
-hooks are opt-in during this foundation; automatic negotiated delivery, real
-broker policy checks and live auth/IPC tests are integration work, not implied
-by fixtures. No extra package dependencies, cloud DO calls, automatic Full
-downloads or processes in Lite.
+The executable contracts in packages/full-contracts and agent/full-bridge are
+used by the integrated opt-in runtime. REL-45 verifies and installs actual
+artifacts; REL-46 supervises the authenticated Full host; REL-47 admits
+resource claims; REL-48 persists durable state; REL-49/50 bind workspaces and
+tasks; REL-52/53 provide scoped index/graph; REL-55/56 compose context and
+verification evidence. REL-60 connects these to real Core workspace, terminal
+and desktop adapters. Negotiated event delivery, broker policy, inherited IPC
+and the installed MCP path have actual Windows integration evidence.
+
+Capability claims remain provider-specific. Windows x64 Job Object and Linux x64
+namespace/pidfd containment have actual native evidence. Linux packaged install,
+Linux arm64 and Windows arm64 still require target evidence. macOS owned-job
+containment/recovery remains unavailable and its capability is not advertised.
+These are separate open requirements, not a reduction of the intended target
+matrix. The Windows companion uses native controls; the non-Windows Tauri shell
+still needs native build and lifecycle evidence. See platform-matrix.md and p0-verification.md
+for exact scope and source provenance. Lite starts no Full process, loads no
+Full runtime/native package, performs no automatic Full download and gains no
+new per-tool cloud polling.
+
+## Presentation and transport constraints
+
+Task selection is explicit. Duplicate titles expose bounded ID suffixes with a
+hash/full-ID fallback, and details retain the full task ID. Unassigned tasks are
+never silently adopted by project/title/time. Scope or authority changes clear
+private output and metadata; selection generations fence delayed snapshots,
+output and cancellation notices, including repeated task IDs. A definitive
+operation ACK still reaches cleanup even when its notice no longer belongs to
+the current selection. Offline cached state is visibly stale; denied authority
+clears private cache. Native output is bounded to 23,000 UTF-16 units with a
+pruning footer and intact surrogate pairs. Delivery, native tree stop and
+semantic success remain distinct states.
+
+Windows Core uses explicit UTF-8 pipe readers/writers and streaming terminal
+decoders. PowerShell startup transports an ASCII command containing a base64
+script block, preserving persistent scope and raw interactive input while
+avoiding redirected EncodedCommand CLIXML behavior. Native-child stdin and
+Thai/emoji/quotes/newline behavior are covered by actual owned transport tests.
+The desktop UnicodeText adapter treats CRLF as one newline without dropping lone
+CR/LF or surrogate pairs. No process-wide code-page change or output filtering
+is used.
+
+Packaging compiles helpers outside the archive stage, validates target headers
+and copies only the declared executable. Compiler sidecars are discarded with
+the owned build directory. Archive and signing checks reject undeclared native
+files and executable records; they do not whitelist accidental PDBs. Clean
+release sources are staged from immutable Git blobs, with raw working source
+and GUI build hashes checked separately.
