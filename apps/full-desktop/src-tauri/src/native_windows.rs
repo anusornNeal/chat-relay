@@ -1838,7 +1838,7 @@ pub fn run() {
             snapshot: json!({}),
             selected: String::new(),
             chosen_job: String::new(),
-            show_sessions: true,
+            show_sessions: false,
             scope: String::new(),
             tab: 0,
             after: String::new(),
