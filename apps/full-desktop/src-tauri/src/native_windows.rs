@@ -112,6 +112,7 @@ extern "system" {
     fn GetWindowLongPtrW(hwnd: H, index: i32) -> isize;
     fn GetClientRect(hwnd: H, rect: *mut Rect) -> i32;
     fn MoveWindow(hwnd: H, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
+    fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SetWindowTextW(hwnd: H, text: *const u16) -> i32;
     fn GetWindowTextW(hwnd: H, text: *mut u16, max: i32) -> i32;
     fn GetWindowTextLengthW(hwnd: H) -> i32;
@@ -473,6 +474,8 @@ struct App {
     busy_action: bool,
     connected: bool,
     form: u8,
+    form_order: u8,
+    detail_label_tab: usize,
     output: String,
     output_job: String,
     output_next: u64,
@@ -991,7 +994,43 @@ impl App {
             bounded
         }
     }
-    fn layout(&self) {
+    fn layout(&mut self) {
+        // Stock MSAA/UIA proxies use the immediately preceding STATIC label.
+        // Update the separate label, preserving the detail control's text/value.
+        if self.detail_label_tab != self.tab {
+            self.set_text(
+                203,
+                [
+                    "Session activity",
+                    "Session changes",
+                    "Job output",
+                    "Verification evidence",
+                ][self.tab.min(3)],
+            );
+            self.detail_label_tab = self.tab;
+        }
+        // Reused Project/Base field follows the visual form order. Reorder only
+        // on context changes; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE preserves focus.
+        if self.form_order != self.form {
+            let reordered = unsafe {
+                match self.form {
+                    1 => SetWindowPos(self.control(144), self.control(143), 0, 0, 0, 0, 0x13) != 0,
+                    2 => {
+                        SetWindowPos(self.control(153), self.control(150), 0, 0, 0, 0, 0x13) != 0
+                            && SetWindowPos(self.control(144), self.control(153), 0, 0, 0, 0, 0x13)
+                                != 0
+                    }
+                    _ => true,
+                }
+            };
+            if reordered {
+                self.form_order = self.form;
+            } else {
+                self.notice =
+                    "Keyboard navigation order could not be updated. Reopen the window.".into();
+                self.render_status();
+            }
+        }
         let mut r = Rect {
             left: 0,
             top: 0,
@@ -1582,7 +1621,9 @@ pub fn run() {
         for (id, class, title, style) in [
             (10, "STATIC", "Connecting to host…", 0),
             (100, "BUTTON", "Refresh", WS_TABSTOP),
+            (200, "STATIC", "Find task or project on this page", 0),
             (101, "EDIT", "", WS_TABSTOP | 0x80),
+            (201, "STATIC", "Task sessions", 0),
             (102, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | 0x1 | 0x100),
             (103, "BUTTON", "Previous", WS_TABSTOP),
             (104, "BUTTON", "Next", WS_TABSTOP),
@@ -1595,10 +1636,12 @@ pub fn run() {
             (121, "BUTTON", "Changes", WS_TABSTOP),
             (122, "BUTTON", "Output", WS_TABSTOP),
             (123, "BUTTON", "Evidence", WS_TABSTOP),
+            (202, "STATIC", "Session jobs", 0),
             (130, "COMBOBOX", "Job", WS_TABSTOP | WS_VSCROLL | 0x3),
             (131, "BUTTON", "Cancel job", WS_TABSTOP),
             (132, "BUTTON", "Read output", WS_TABSTOP),
             (114, "BUTTON", "Clear selection", WS_TABSTOP),
+            (203, "STATIC", "Session activity", 0),
             (20, "EDIT", "", WS_TABSTOP | WS_VSCROLL | 0x4 | 0x40 | 0x800),
             (140, "STATIC", "", 0),
             (141, "STATIC", "", 0),
@@ -1620,6 +1663,13 @@ pub fn run() {
             (155, "BUTTON", "Back", WS_TABSTOP),
         ] {
             controls.insert(id, make_control(hwnd, instance, id, class, title, style));
+        }
+        // The compact dashboard uses cue text/tabs visually. These non-focusable
+        // labels stay hidden but precede their controls in native sibling order,
+        // giving both standard MSAA and UIA proxies an explicit accessible name.
+        // https://learn.microsoft.com/en-us/accessibility-tools-docs/items/win32/edit_name
+        for id in [200, 201, 202, 203] {
+            ShowWindow(controls[&id], 0);
         }
         for text in [
             "Code / Git",
@@ -1689,6 +1739,8 @@ pub fn run() {
             busy_action: false,
             connected: false,
             form: 0,
+            form_order: 0,
+            detail_label_tab: 0,
             output: String::new(),
             output_job: String::new(),
             output_next: 0,

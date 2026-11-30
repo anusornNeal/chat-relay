@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import {spawn,execFileSync} from "node:child_process";
 import {randomUUID} from "node:crypto";
+import {fileURLToPath} from "node:url";
 import {createPresentationEndpoint} from "../../packages/full-runtime/src/host/presentation.mjs";
 import {FULL_API_VERSION} from "../../packages/full-contracts/index.mjs";
 
@@ -27,15 +28,16 @@ try{
   await delay(400);const beforeEvent=snapshots,beforeSequence=lastSnapshotSequence;
   endpoint.publish({type:"job.changed",requestId:"smoke-event",jobId:"job",at:new Date().toISOString(),ok:true});
   await until(()=>snapshots>beforeEvent&&lastSnapshotSequence>beforeSequence||closed);if(closed)throw Error("native_exit_before_refresh");
-  let memory=null;
+  let memory=null,accessibility=null;
   if(process.platform==="win32"){
+    accessibility=JSON.parse(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-File",fileURLToPath(new URL("./native-accessibility.ps1",import.meta.url)),"-GuiProcessId",String(child.pid)],{encoding:"utf8",windowsHide:true,timeout:10000}).trim());
     const script='$root='+child.pid+'; $all=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId); $ids=@($root); do { $new=@($all|Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids }|ForEach-Object ProcessId); $ids+= $new } while($new.Count -gt 0); $p=@(Get-Process -Id $ids -ErrorAction SilentlyContinue); [pscustomobject]@{processCount=$p.Count;workingSetBytes=($p|Measure-Object WorkingSet64 -Sum).Sum;privateBytes=($p|Measure-Object PrivateMemorySize64 -Sum).Sum}|ConvertTo-Json -Compress';
     memory=JSON.parse(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command",script],{encoding:"utf8",windowsHide:true,timeout:10000}).trim());
     execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command","$p=Get-Process -Id "+child.pid+" -ErrorAction Stop; if(-not $p.CloseMainWindow()){exit 1}"],{windowsHide:true,timeout:5000});
   }else child.kill("SIGTERM");
   await until(()=>closed,10000);
   if(process.platform==="win32"&&closed.code!==0)throw Error("native_close_failed");
-  console.log(JSON.stringify({ok:true,authenticatedSnapshotRequests:snapshots,eventTriggeredRefresh:true,guiExit:closed,memory,scope:"Local fixture only; not visual QA or production containment."}));
+  console.log(JSON.stringify({ok:true,authenticatedSnapshotRequests:snapshots,eventTriggeredRefresh:true,guiExit:closed,memory,accessibility,scope:"Local fixture only; not visual QA or production containment."}));
 }finally{
   if(child&&!closed){child.kill();await until(()=>closed,3000).catch(()=>{});}
   await endpoint?.close();

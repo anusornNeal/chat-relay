@@ -50,6 +50,18 @@ Run seed-navigation to create 36 additional test sessions, then inspect both pag
 
 The optional restart-runtime action restarts the entire CLI only after both jobs finish and verifies persisted evidence/selection. It is a separate durability check and does not satisfy independent GUI reopening.
 
+## Read-only Windows accessibility checks
+
+While the window is stable, inspect the actual OS UI Automation properties with the GUI PID emitted by the fixture or its reopen response:
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File scripts/full-packaging/native-accessibility.ps1 -GuiProcessId <gui-pid> -Phase dashboard -DetailTab Evidence -OutputPath .workspace/p0-verification/gui-uia-evidence.json
+```
+
+Use `-Phase create`, `workspace-isolated`, `workspace-main`, `workspace-shared`, or `workspace-artifact` while the corresponding form is visible. The dashboard accepts Activity, Changes, Output or Evidence as DetailTab. The check verifies explicit names, control types, keyboard focusability of enabled controls, and the stock Value/Text patterns. It registers the existing Windows client-side providers only in the inspecting process and records lengths instead of editable values or output text. It does not change OS settings or substitute for listening with a screen reader.
+
+The native IPC smoke also runs the dashboard check. In a live GUI run, inspect both uses of Project/Base, switch workspace kinds without losing keyboard focus, and confirm repository → Base → Save follows the visible Tab order.
+
 ## Finish and teardown
 
 Only report observations you actually made. The required observation names are shown below. Optional names are empty, save-failure, keyboard, paging, search, redaction, maximized-layout and artifact.
