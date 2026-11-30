@@ -29,6 +29,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
   const native=await createNativeJobProvider({artifact,recoveryDirectory:artifact.capabilities.includes("full.jobs.recovery")?recoveryDirectory:undefined});
   if(!native)return null;
   const admission=scheduler.fullAdmission,active=new Map(),attempts=new Map(),starts=new Map(),retained=new Map();
+  const waitEnabled=artifact.capabilities.includes("full.jobs.wait");
   const held=retainedLeases.get(scheduler)??new Map();retainedLeases.set(scheduler,held);
   let closing=false,stuck=false;
   const changed=entry=>{try{onJobChanged?.({accountId:entry.owner.accountId,taskSessionId:entry.owner.taskSessionId,jobId:entry.jobId});}catch{}};
@@ -41,8 +42,48 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
   function released(entry){
     active.delete(entry.jobId);attempts.delete(entry.attemptId);held.delete(entry.attemptId);
     if(entry.recovery)native.discard?.(entry.recovery).catch(()=>{});
-    if(entry.native)retained.set(entry.jobId,{owner:entry.owner,native:entry.native,until:Date.now()+15*60*1000});
+    if(entry.native)retained.set(entry.jobId,{owner:entry.owner,attemptId:entry.attemptId,ownerEpoch:entry.ownerEpoch,job:entry.job,native:entry.native,until:Date.now()+15*60*1000});
     prune();
+  }
+  const matches=(entry,job,owner)=>entry&&sameOwner(entry.owner,owner)&&entry.attemptId===job.attemptId&&entry.ownerEpoch===job.ownerEpoch;
+  function outputFor(job,owner,afterSeq=0){
+    prune();const output=active.get(job.jobId)??retained.get(job.jobId);
+    return {job:publicJob(job),...(output?.native&&matches(output,job,owner)?{outputAvailable:true,...output.native.read(afterSeq)}:{outputAvailable:false,chunks:[],nextSeq:0})};
+  }
+  async function waitForCompletion(entry,ms){
+    if(!entry.done||entry.doneObserved||closing||ms===0)return;
+    // One native/durable completion subscription per job. Timed-out requests
+    // remove their waiter, so repeated bounded reads cannot retain closures
+    // for the lifetime of a long-running process.
+    if(!entry.waiters){
+      entry.waiters=new Set();
+      entry.done.then(()=>{
+        entry.doneObserved=true;
+        for(const resolve of entry.waiters)resolve();
+        entry.waiters.clear();
+      });
+    }
+    let timer,notify;
+    try{
+      await new Promise(resolve=>{
+        notify=resolve;entry.waiters.add(notify);
+        timer=setTimeout(resolve,ms);
+      });
+    }finally{clearTimeout(timer);entry.waiters.delete(notify);}
+  }
+  async function waitAndRead(job,owner,waitMs,afterSeq=0){
+    const entry=active.get(job.jobId);
+    if(matches(entry,job,owner)){
+      await waitForCompletion(entry,waitMs);
+      // A lookup can be newer than the local entry after a lost finish ACK.
+      // Never replace a newer durable observation with older local state.
+      if(entry.job.lastSequence>=job.lastSequence)job=entry.job;
+    }
+    const completed=retained.get(job.jobId);
+    if(matches(completed,job,owner)&&completed.job.lastSequence>=job.lastSequence)job=completed.job;
+    const liveOwner=!!matches(active.get(job.jobId),job,owner);
+    const heldClaim=matches(held.get(job.attemptId),job,owner);
+    return {...outputFor(job,owner,afterSeq),settled:jobIsSettled(job)&&!liveOwner&&!heldClaim,liveOwner};
   }
   function sequence(entry,state,fields={}){
     return {jobId:entry.jobId,attemptId:entry.attemptId,ownerEpoch:host.ownerEpoch,sequence:entry.job.lastSequence+1,state,...fields};
@@ -193,7 +234,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     const {principal,input}=parsed;
     validateCommand(input.command);
     const old=await rpc(invocation,"lookup",jobId);
-    if(old){check(old.requestFingerprint===requestFingerprint,"full_idempotency_conflict");return {disposition:"retry",job:publicJob(old)};}
+    if(old){check(old.requestFingerprint===requestFingerprint,"full_idempotency_conflict");return {disposition:"retry",job:old};}
     check(!closing&&!admission.recoveryBlocked,"full_recovery_blocked");
     const binding=await workspaceFor(invocation,parsed);
     check(["git","artifact"].includes(binding?.workspaceKind)&&binding.state==="ready","full_workspace_not_ready");
@@ -225,7 +266,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
         throw error;
       }
       check(saved.acknowledged===true,"full_job_intent_unsaved");
-      if(saved.disposition==="retry"){if(recovery)await native.discard?.(recovery);return {disposition:"retry",job:publicJob(saved.job)};}
+      if(saved.disposition==="retry"){if(recovery)await native.discard?.(recovery);return {disposition:"retry",job:saved.job};}
       lease.retain(jobId);
       if(recovery)lease.recordContainment(recovery);
       const entry={owner,attemptId,ownerEpoch:host.ownerEpoch,jobId,invocation,lease,root,recovery,job:saved.job,native:null,proof:null,tail:Promise.resolve(),done:null,knownAbsent:false};
@@ -241,28 +282,36 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
         await entry.done;throw error;
       }
       await observe(entry);
-      return {disposition:"accepted",job:publicJob(entry.job),containment:native.containment,scope:"bound-cwd-not-sandbox"};
+      return {disposition:"accepted",job:entry.job,containment:native.containment,scope:"bound-cwd-not-sandbox"};
     },{owner,ownerEpoch:host.ownerEpoch,attemptId,claims,priority:"task",dependenciesReady:true});
   }
   async function dispatch(invocation,parsed){
     const {principal,input,operation}=parsed;
     const owner=scope(principal,input.taskSessionId);
+    check(input.waitMs===undefined||waitEnabled,"full_capability_unavailable");
     if(operation==="full.job.start"){
       const jobId="job-"+hash([owner.accountId,owner.agentId,owner.taskSessionId,input.idempotencyKey]).slice(0,48);
       const fingerprint=hash([input.command,input.timeoutMs,...(input.verificationCheckId?[input.verificationCheckId]:[])]);
       const existing=starts.get(jobId);
-      if(existing){check(existing.fingerprint===fingerprint,"full_idempotency_conflict");return existing.promise;}
-      const promise=Promise.resolve().then(()=>start(invocation,parsed,jobId,fingerprint));
-      starts.set(jobId,{owner,fingerprint,promise});
-      try{return await promise;}finally{starts.delete(jobId);}
+      let result;
+      if(existing){
+        check(existing.fingerprint===fingerprint,"full_idempotency_conflict");
+        result=await existing.promise;
+      }else{
+        const promise=Promise.resolve().then(()=>start(invocation,parsed,jobId,fingerprint));
+        starts.set(jobId,{owner,fingerprint,promise});
+        try{result=await promise;}finally{starts.delete(jobId);}
+      }
+      // Share acceptance only. Each idempotent caller chooses its own bounded
+      // observation without delaying a concurrent caller that did not opt in.
+      return input.waitMs===undefined?{...result,job:publicJob(result.job)}:{...result,...await waitAndRead(result.job,owner,input.waitMs)};
     }
     const job=await rpc(invocation,"lookup",input.jobId);
     check(job,"full_unauthorized");
     const entry=active.get(input.jobId);
     if(operation==="full.job.status")return {job:publicJob(job),liveOwner:!!entry&&sameOwner(entry.owner,owner)};
     if(operation==="full.job.read"){
-      prune();const output=entry??retained.get(input.jobId);
-      return {job:publicJob(job),...(output?.native&&sameOwner(output.owner,owner)?{outputAvailable:true,...output.native.read(input.afterSeq??0)}:{outputAvailable:false,chunks:[],nextSeq:0})};
+      return input.waitMs===undefined?outputFor(job,owner,input.afterSeq??0):waitAndRead(job,owner,input.waitMs,input.afterSeq??0);
     }
     if(operation==="full.job.reconcile"){
       if(!entry&&job.requestFingerprint&&jobIsSettled(job))return {released:true,job:publicJob(job)};
@@ -307,5 +356,5 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     for(const [jobId,entry] of retained)if(sameOwner(entry.owner,owner))retained.delete(jobId);
   }
   await recoverStartup();
-  return Object.freeze({dispatch,close,assertSessionIdle,forgetSession,recoveryEnabled:!!native.recover,blocksLegacyEffects:()=>stuck||starts.size>0||active.size>0||held.size>0});
+  return Object.freeze({dispatch,close,assertSessionIdle,forgetSession,waitEnabled,recoveryEnabled:!!native.recover,blocksLegacyEffects:()=>stuck||starts.size>0||active.size>0||held.size>0});
 }

@@ -20,7 +20,11 @@ const candidate=path.resolve(args.shift()||"");
 const option=name=>{const index=args.indexOf(name);return index===-1?null:args[index+1];};
 const guiArgument=option("--gui"),guiCandidate=guiArgument?path.resolve(guiArgument):null;
 const outputArgument=option("--output"),output=outputArgument?path.resolve(outputArgument):null;
-const idleMs=Number(option("--idle-ms")??5000),samples=Number(option("--samples")??40);
+const codingWorkflow=args.includes("--coding-workflow");
+const idleMs=Number(option("--idle-ms")??(codingWorkflow?2000:5000)),samples=Number(option("--samples")??(codingWorkflow?20:40));
+const trials=Number(option("--trials")??7),transport=option("--transport")??(codingWorkflow?"mcp":"relay");
+assert.ok(Number.isSafeInteger(trials)&&trials>=3&&trials<=20,"3–20 workflow trials required");
+assert.ok(["mcp","relay"].includes(transport),"transport must be mcp or relay");
 assert.ok(supportedFullNode(),"supported Node baseline required");
 if(guiCandidate)assert.equal(process.platform,"win32","GUI process identity observation is currently available only on Windows");
 assert.ok(Number.isSafeInteger(idleMs)&&idleMs>=2000&&idleMs<=60000,"idle window must be 2–60 seconds");
@@ -150,7 +154,8 @@ try{
   await fs.mkdir(allowed);
   await fs.writeFile(path.join(allowed,".gitignore"),".workspace/\n");
   for(let i=0;i<64;i++)await fs.writeFile(path.join(allowed,"source-"+i+".ts"),
-    (i?"import {value"+(i-1)+"} from './source-"+(i-1)+"';\n":"")+"export function value"+i+"(){ return "+(i?"value"+(i-1)+"()+1":"1")+"; }\n");
+    (i?"import {value"+(i-1)+"} from './source-"+(i-1)+(codingWorkflow?".ts":"")+"';\n":"")+"export function value"+i+"(){ return "+(i?"value"+(i-1)+"()+1":"1")+"; }\n");
+  if(codingWorkflow)await fs.writeFile(path.join(allowed,"bench.test.mjs"),"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value63} from './source-63.ts';\ntest('chain propagates change',()=>assert.equal(value63(),65));\n");
   const git=(...values)=>execFileSync("git",["-C",allowed,...values],{stdio:"ignore",windowsHide:true});
   git("init","-b","main");git("add",".");git("-c","user.name=Performance fixture","-c","user.email=fixture@example.invalid","commit","-m","fixture");
   const base="http://127.0.0.1:"+await port();
@@ -161,8 +166,11 @@ try{
   workerIdentities=(await processTreeSnapshot(worker.pid)).processes.map(({pid,birth})=>({pid,birth}));
   workerRootIdentity=workerIdentities.find(row=>row.pid===worker.pid)??null;
   const specs=[{kind:"lite",mode:"normal",label:"lite-before"},
-    ...["normal","debug","profile"].map(mode=>({kind:"headless",mode,label:"headless-"+mode})),
-    ...(gui?["normal","debug","profile"].map(mode=>({kind:"gui",mode,label:"gui-"+mode})):[]),
+    ...(codingWorkflow?[
+      {kind:gui?"gui":"headless",mode:"normal",label:"full-serial",optimized:false},
+      {kind:gui?"gui":"headless",mode:"normal",label:"full-optimized",optimized:true}
+    ]:[...["normal","debug","profile"].map(mode=>({kind:"headless",mode,label:"headless-"+mode})),
+      ...(gui?["normal","debug","profile"].map(mode=>({kind:"gui",mode,label:"gui-"+mode})):[])]),
     {kind:"lite",mode:"normal",label:"lite-after"}];
   for(const spec of specs){
     const home=path.join(root,"home-"+spec.label);await fs.mkdir(home);
@@ -180,8 +188,27 @@ try{
       if(!response.ok||data.payload?.ok===false)throw Object.assign(new Error("fixture request failed"),{code:safeCode(data.payload?.error)??safeCode(data.payload?.error?.code)??("fixture_http_"+response.status)});
       return data.payload;
     };
-    const full=async(action,input)=>(await direct({action,input})).result;
-    for(const launch of ["initial-install","verified-cache"]){
+    const mcp=async(name,args)=>{
+      const response=await fetch(base+"/mcp?key="+encodeURIComponent(creds.userToken),{method:"POST",
+        headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},
+        body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:{agentId,...args}}}),signal:AbortSignal.timeout(20000)});
+      const body=await response.text(),line=body.split(/\r?\n/).find(x=>x.startsWith("data: "));
+      assert.ok(response.ok,"MCP HTTP request failed: "+response.status);
+      const rpc=JSON.parse(line?line.slice(6):body),content=rpc.result?.content?.[0]?.text;
+      assert.ok(content,"MCP content missing");
+      const data=JSON.parse(content);
+      if(rpc.result.isError||data.payload?.ok===false||data.ok===false)throw Object.assign(new Error("MCP fixture request failed"),{code:safeCode(data.payload?.error)??safeCode(data.payload?.error?.code)??safeCode(data.error)??"fixture_mcp_failure"});
+      return data.payload;
+    };
+    const full=async(action,input)=>transport==="mcp"?(await mcp("full_session",{operation:action,input})).result:(await direct({action,input})).result;
+    const legacy=async payload=>{
+      if(transport==="relay")return direct(payload);
+      const {action,...input}=payload;
+      const names={"terminal.exec":"terminal_exec","fs.readMany.relative":"read_multiple_files","fs.edit":"edit_block","fs.stat":"stat_path","fs.read":"read_file"};
+      assert.ok(names[action],"unmapped fixture legacy tool");
+      return mcp(names[action],input);
+    };
+    for(const launch of (codingWorkflow?["initial-install"]:["initial-install","verified-cache"])){
       currentVariant=spec.label;currentLaunch=launch;currentStep="runner-start";lastRefresh=null;
       dbFile=spec.kind==="lite"?null:path.join(fullStateDirectory(home,config),"sessions.sqlite");
       const started=performance.now();
@@ -191,7 +218,7 @@ try{
         if(!alive(runner))throw Object.assign(new Error("fixture runner exited: "+runner.exitCode),{fatal:true});
         const result=await direct({action:"agent.config"});
         const capabilities=result?.protocol?.capabilities??[];
-        return spec.kind==="lite"?!capabilities.includes("full.sessions"):capabilities.includes("full.diagnostics");
+        return spec.kind==="lite"?!capabilities.includes("full.sessions"):capabilities.includes("full.diagnostics")&&(!spec.optimized||["full.intelligence.batch","full.jobs.wait"].every(cap=>capabilities.includes(cap)));
       });
       const guiIdentity=spec.kind==="gui"?await waitFor("native GUI process readiness",async()=>{
         if(!alive(runner))throw Object.assign(new Error("fixture runner exited before GUI readiness"),{fatal:true});
@@ -199,7 +226,7 @@ try{
       },15000):null;
       const startupMs=performance.now()-started;
       currentStep="session-ensure";
-      let taskSessionId;
+      let taskSessionId,setupMs=0;const setupStarted=performance.now();
       if(spec.kind!=="lite"){
         const ensured=await full("full.session.ensure",{intent:"create",idempotencyKey:"benchmark",title:"Performance fixture"});
         taskSessionId=ensured.session.taskSessionId;
@@ -212,17 +239,68 @@ try{
         currentStep="diagnostics-mode";
         await full("full.diagnostics.mode",{taskSessionId,mode:spec.mode,confirmed:true,durationMs:1800000});
       }
+      setupMs=performance.now()-setupStarted;
       currentStep="tool-warmup";
       // Warm each actual route before the measured sample window.
-      for(let i=0;i<5;i++)await direct({action:"fs.stat",path:path.join(allowed,"source-0.ts")});
+      for(let i=0;i<5;i++)await legacy({action:"fs.stat",path:path.join(allowed,"source-0.ts")});
       currentStep="tool-samples";
-      const toolMs=[],scopedMs=[];
+      const toolMs=[],scopedMs=[],readMs=[],readPayloadBytes=[];
       for(let i=0;i<samples;i++){
-        let at=performance.now();await direct({action:"fs.stat",path:path.join(allowed,"source-0.ts")});toolMs.push(performance.now()-at);
+        let at=performance.now();await legacy({action:"fs.stat",path:path.join(allowed,"source-0.ts")});toolMs.push(performance.now()-at);
+        let common;
+        if(codingWorkflow){at=performance.now();common=await legacy({action:"fs.read",path:path.join(allowed,"source-0.ts")});readMs.push(performance.now()-at);assert.ok(common.content.includes("return 1"));readPayloadBytes.push(Buffer.byteLength(JSON.stringify(common)));}
         if(taskSessionId){
-          at=performance.now();await full("full.workspace.read",{taskSessionId,relativePath:"source-0.ts"});scopedMs.push(performance.now()-at);
+          at=performance.now();const value=await full("full.workspace.read",{taskSessionId,relativePath:"source-0.ts"});scopedMs.push(performance.now()-at);if(common)assert.equal(value.content.trim(),common.content.trim());
         }
       }
+      currentStep="coding-workflow";
+      const workflows=[];
+      const target=path.join(allowed,"source-0.ts"),original=await fs.readFile(target,"utf8");
+      if(codingWorkflow)for(let trial=0;trial<trials;trial++){
+        const steps=[],begin=performance.now();
+        async function measured(label,call){const at=performance.now();const v=await call();steps.push({label,ms:performance.now()-at,responseBytes:Buffer.byteLength(JSON.stringify(v))});return v;}
+        const mDirect=(label,payload)=>measured(label,()=>legacy(payload));
+        const mFull=(action,input)=>measured(action,()=>full(action,{taskSessionId,...input}));
+        try{
+          if(taskSessionId&&spec.optimized){
+            const context=await mFull("full.intelligence.refresh",{
+              queries:[{kind:"symbols",query:"value0"},{kind:"dependencies",files:["source-0.ts"],direction:"consumers"}],
+              readPaths:["source-0.ts","source-1.ts"]});
+            assert.equal(context.published,true);
+            assert.equal(context.queries.length,2);assert.equal(context.reads.length,2);
+            assert.ok(context.queries.every(x=>x.ok));
+            assert.ok(JSON.stringify(context.queries[0].result).includes("source-0.ts"));
+            assert.ok(JSON.stringify(context.queries[1].result).includes("source-1.ts"));
+            assert.ok(context.reads.every(x=>x.ok&&x.content.includes("value0")));
+            const edit=await mFull("full.workspace.edit",{operations:[{op:"edit",relativePath:"source-0.ts",edits:[{oldText:"return 1",newText:"return 2"}]}]});
+            assert.equal(edit.succeeded,1);
+            const tested=await mFull("full.job.start",{command:"node --test bench.test.mjs",idempotencyKey:"bench-"+trial,timeoutMs:10000,waitMs:8000});
+            assert.equal(tested.settled,true);assert.equal(tested.liveOwner,false);
+            assert.equal(tested.job.state,"exited");assert.equal(tested.job.exitCode,0);
+            assert.ok(tested.chunks.some(x=>x.text.includes("chain propagates change")));
+            assert.equal(steps.length,3,"optimized short workflow must finish in three tool calls");
+          }else if(taskSessionId){
+            // Explicit reconciliation after restoring the identical fixture.
+            const refreshed=await mFull("full.intelligence.refresh",{});assert.equal(refreshed.published,true);
+            const symbol=await mFull("full.intelligence.symbols",{query:"value0"});assert.ok(JSON.stringify(symbol).includes("source-0.ts"));
+            const dep=await mFull("full.intelligence.dependencies",{files:["source-0.ts"],direction:"consumers"});assert.ok(JSON.stringify(dep).includes("source-1.ts"));
+            for(const relativePath of ["source-0.ts","source-1.ts"]){const v=await mFull("full.workspace.read",{relativePath});assert.ok(v.content.includes("value0"));}
+            const edit=await mFull("full.workspace.edit",{operations:[{op:"edit",relativePath:"source-0.ts",edits:[{oldText:"return 1",newText:"return 2"}]}]});assert.equal(edit.succeeded,1);
+            const job=await mFull("full.job.start",{command:"node --test bench.test.mjs",idempotencyKey:"bench-"+trial,timeoutMs:10000});
+            let settled;for(let j=0;j<120;j++){settled=await mFull("full.job.status",{jobId:job.job.jobId});if(settled.job.state==="exited"&&!settled.liveOwner)break;await delay(25);}
+            assert.equal(settled.job.state,"exited");assert.equal(settled.job.exitCode,0);assert.equal(settled.liveOwner,false);
+            const output=await mFull("full.job.read",{jobId:job.job.jobId});assert.ok(output.chunks.some(x=>x.text.includes("chain propagates change")));
+          }else{
+            const found=await mDirect("git grep",{action:"terminal.exec",cwd:allowed,command:"git grep -n -e 'export function value0' -e 'source-0.ts' -- '*.ts'",timeoutMs:10000});assert.equal(found.exitCode,0);assert.ok(found.stdout.includes("source-0.ts:")&&found.stdout.includes("source-1.ts:"));
+            const v=await mDirect("fs.readMany.relative",{action:"fs.readMany.relative",basePath:allowed,paths:["source-0.ts","source-1.ts"],maxTotalBytes:4096});assert.ok(v.files.every(f=>f.ok&&f.content.includes("value0")));
+            await mDirect("fs.edit",{action:"fs.edit",path:target,oldText:"return 1",newText:"return 2",expectedReplacements:1});
+            const tested=await mDirect("terminal.exec:test",{action:"terminal.exec",cwd:allowed,command:"node --test bench.test.mjs",timeoutMs:10000});assert.equal(tested.exitCode,0);assert.ok(tested.stdout.includes("chain propagates change"));
+          }
+          assert.ok((await fs.readFile(target,"utf8")).includes("return 2"));
+          workflows.push({trial,temperature:trial===0?"first-command":"warm",ms:performance.now()-begin,calls:steps.length,responseBytes:steps.reduce((n,x)=>n+x.responseBytes,0),steps,passed:true});
+        }finally{await fs.writeFile(target,original);}
+      }
+      if(codingWorkflow)console.log(JSON.stringify({variant:spec.label,setupMs,workflows:workflows.map(({trial,ms,calls,responseBytes,passed})=>({trial,ms,calls,responseBytes,passed})),read:distribution(readMs),scoped:distribution(scopedMs)}));
       currentStep="diagnostics-snapshot";
       const state=taskSessionId?await full("full.diagnostics.snapshot",{taskSessionId}):null;
       currentStep="idle-measurement";
@@ -235,7 +313,7 @@ try{
       managedRootIdentity=measuredIdentities.find(row=>row.pid===runner.pid)??null;
       if(guiIdentity)observedGui(afterIdle,{expected:guiIdentity});
       const idle={source:afterIdle.source,...compareProcessSnapshots(beforeIdle,afterIdle)};
-      const row={variant:spec.label,kind:spec.kind,mode:spec.mode,launch,startupMs,idle,
+      const row={variant:spec.label,kind:spec.kind,mode:spec.mode,launch,transport,startupMs,setupMs,workflows,commonRead:{milliseconds:distribution(readMs),responseBytes:readPayloadBytes},idle,
         processSnapshots:{before:beforeIdle,after:afterIdle},refresh:lastRefresh,
         managedProcesses:afterIdle.processes.map(({pid,ppid,birth,imageName})=>({pid,parentPid:ppid,birth,...(imageName?{imageName}:{})})),
         sameLegacyTool:{action:"fs.stat",milliseconds:distribution(toolMs)},scopedFullRead:{milliseconds:distribution(scopedMs)},
@@ -262,17 +340,21 @@ try{
       addedLegacyToolP95Ms:check(deltaLatency?.max??null,5),eventProcessingP95Ms:check(row.eventProcessing?.eventProcessingP95Ms??null,1,true)});
   }
   const gitOutput=(...values)=>execFileSync("git",values,{cwd:repo,encoding:"utf8",windowsHide:true}).trim();
-  report={kind:"real-loopback-cli-full-performance",version:1,createdAt:new Date().toISOString(),
+  report={kind:codingWorkflow?"real-loopback-coding-e2e":"real-loopback-cli-full-performance",version:codingWorkflow?2:1,createdAt:new Date().toISOString(),
     source:{head:gitOutput("rev-parse","HEAD"),dirty:gitOutput("status","--porcelain").length>0},
     environment:{node:process.version,platform:process.platform,arch:process.arch,osRelease:os.release(),logicalCpus:os.cpus().length,totalMemoryBytes:os.totalmem()},
     artifacts:{headless:{version:headless.raw.version,sha256:headless.archiveSha256},gui:gui?{version:gui.raw.version,sha256:gui.archiveSha256}:null,ephemeralTestTrust:true},
-    procedure:{idleMs,samples,fixtureSourceFiles:64,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
+    procedure:{idleMs,samples,trials,transport,fixtureSourceFiles:codingWorkflow?65:64,workflow:codingWorkflow?"identical 64-source chain: retrieve symbol/consumer/source, exact edit, actual node --test, assert exit/output, restore bytes between trials; serial Full polls status every25ms; optimized Full fuses retrieval and waits up to8s; Lite grep is lexical rather than semantic graph":null,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
       startup:"Core capabilities ready; GUI variants additionally require observed named GUI process; initial-install vs verified-cache; OS page cache is not flushed; identical fixture-only CLI IPC lifecycle entry adapter",legacyToolComparison:"difference of P95s, bounded by Lite observations before and after variants"},
     rows,budgets,limitations:[
-      "This is an authenticated local Worker -> real CLI/Core -> installed Full host measurement, not production network evidence.",
+      "This is an authenticated loopback "+transport+" -> Worker -> actual CLI/Core -> installed Full host scripted workflow; it excludes production WAN and model planning/tool-selection time.",
+      ...(codingWorkflow?["Full serial and optimized use the same candidate; serial is the old call pattern control. The 25ms polling delay belongs to this harness, not a required Full API behavior.",
+      "Lite lexical grep and Full semantic symbol/dependency queries solve this same fixture, but are not equivalent retrieval algorithms on arbitrary repositories.",
+      "Startup includes an additional GUI process observation; it is not a clean Lite/Full startup comparison.",
+      "Trial0 includes first command setup. Warm statistics should use trials1 onward; small samples do not establish a production SLO."]:[]),
       "Loopback Worker and OS collector are excluded from the managed CLI tree. External load is not controlled and can affect results.",
       "Idle resident memory sums may double-count shared pages; private bytes are separate and do not replace the specified resident budget.",
-      "Only the 64-file fixture is measured. Large repository, external build/emulator load and disk-pressure scenarios need separate evidence.",
+      "Only the bounded synthetic fixture is measured. Large repository, external build/emulator load and disk-pressure scenarios need separate evidence.",
       "Usage persistence is disabled equally in all fixture variants; default production usage I/O is outside this comparison.",
       "Zero additional per-tool Durable Object calls is checked by the separate no-quota regression, not inferred from latency.",
       "Observed budget checks are scoped measurements, not release approval or universal performance guarantees.",
@@ -281,7 +363,7 @@ try{
 
 }catch(error){
   measurementFailed=true;
-  report??={kind:"real-loopback-cli-full-performance",version:1,createdAt:new Date().toISOString(),incomplete:true,rows};
+  report??={kind:codingWorkflow?"real-loopback-coding-e2e":"real-loopback-cli-full-performance",version:codingWorkflow?2:1,transport,createdAt:new Date().toISOString(),incomplete:true,rows};
   report.failure={variant:currentVariant,launch:currentLaunch,step:currentStep,errorName:safeCode(error.name),errorCode:safeCode(error.code),refresh:lastRefresh};
   throw error;
 }finally{

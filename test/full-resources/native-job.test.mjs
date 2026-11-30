@@ -80,6 +80,32 @@ test("durable native guard recovers real completion and fences a delayed duplica
   assert.equal(await exists(marker),false);
 });
 
+test("long native guard paths preserve launch, exclusive ownership, receipts and duplicate fencing",{skip:!windows,timeout:30000},async t=>{
+  const directory=path.join(root,"long-guard","workspace-".repeat(8),"state-".repeat(8),"runtime-ท-".repeat(8));
+  await fs.mkdir(directory,{recursive:true});
+  const recovery=await prepareNativeRecovery(directory),guardPath=path.join(directory,"native-jobs",recovery.token+".guard");
+  assert.ok(guardPath.length>300,"exercise an ordinary absolute path beyond MAX_PATH");
+  assert.equal(guardPath.startsWith("\\\\?\\"),false,"caller must not need a verbatim path workaround");
+  const release=path.join(root,"long-guard-release.txt"),duplicateMarker=path.join(root,"long-guard-duplicate.txt");
+  const script="process.stdout.write('long-path');const timer=setInterval(()=>{if(require('node:fs').existsSync(process.argv[1])){clearInterval(timer);process.exitCode=17;}},20)";
+  const p=launchNativeJob(helper,process.execPath,["--eval",script,release],{cwd:root,timeoutMs:10000,guardPath});
+  let completed=false;
+  try{
+    await p.ready;
+    assert.equal((await reconcileNativeJob(helper,directory,recovery)).treeStopped,false,"a live guard must remain exclusively owned");
+    await fs.writeFile(release,"complete");
+    const final=await p.completion;completed=true;
+    assert.equal(final.treeStopped,true,JSON.stringify(final));assert.equal(final.reason,"exited");assert.equal(final.exitCode,17);
+    assert.equal(p.read().chunks.filter(row=>row.stream==="stdout").map(row=>row.text).join(""),"long-path");
+    const receipt=await reconcileNativeJob(helper,directory,recovery);
+    assert.equal(receipt.treeStopped,true);assert.equal(receipt.reason,"exited");assert.equal(receipt.exitCode,17);
+    const duplicate=launchNativeJob(helper,process.execPath,["--eval","require('node:fs').writeFileSync(process.argv[1],'bad')",duplicateMarker],{cwd:root,timeoutMs:10000,guardPath});
+    await assert.rejects(duplicate.ready);assert.equal((await duplicate.completion).treeStopped,false);
+    assert.equal(await exists(duplicateMarker),false);
+    t.diagnostic(JSON.stringify({guardPathUnits:guardPath.length,liveOwnershipPreserved:true,exitCode:17,duplicateFenced:true}));
+  }finally{if(!completed){p.force();await p.completion;}}
+});
+
 test("recovery fences reserved but never-launched attempts before any delayed helper can start",{skip:!windows},async()=>{
   const recovery=await prepareNativeRecovery(root),guardPath=path.join(root,"native-jobs",recovery.token+".guard");
   const proof=await reconcileNativeJob(helper,root,recovery);

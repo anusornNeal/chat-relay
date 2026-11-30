@@ -2,7 +2,7 @@
 // job handles. The trusted Core supplies the executable and argument vector.
 // stdout is a private framed channel; descendants only receive anonymous pipes.
 #![cfg(windows)]
-use std::{ffi::c_void, fs::File, io::{self, Read, Write, Seek, SeekFrom}, mem::{size_of, zeroed}, os::windows::{ffi::OsStrExt, io::FromRawHandle, fs::MetadataExt}, ptr::{null, null_mut}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+use std::{ffi::c_void, fs::File, io::{self, Read, Write, Seek, SeekFrom}, mem::{size_of, zeroed}, os::windows::{ffi::OsStrExt, io::FromRawHandle, fs::{MetadataExt, OpenOptionsExt}}, ptr::{null, null_mut}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 type Handle = *mut c_void;
 type Bool = i32;
 type Dword = u32;
@@ -109,10 +109,10 @@ impl RecoveryGuard {
     fn open(path: &std::ffi::OsStr) -> io::Result<Self> {
         let path=std::path::Path::new(path);
         if !path.is_absolute() {return Err(io::Error::other("absolute guard required"));}
-        let name:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
-        // Share mode zero is an OS lifetime lock, not a PID or expiry check.
-        // The handle is never inherited by the command.
-        let file=Owned::new(unsafe{CreateFileW(name.as_ptr(),0xC0000000,0,null(),3,0x00200000,null_mut())})?.into_file();
+        // std supplies the extended path form required beyond MAX_PATH without
+        // resolving reparse points. Retain OPEN_EXISTING, non-inheritance and
+        // OPEN_REPARSE_POINT; share mode zero is the OS lifetime lock.
+        let file=File::options().read(true).write(true).share_mode(0).custom_flags(0x00200000).open(path)?;
         let metadata=file.metadata()?;
         if metadata.file_attributes()&0x410!=0||metadata.len()!=78 {return Err(io::Error::other("invalid guard file"));}
         let mut value=Self{file,bytes:[0;78]};value.file.read_exact(&mut value.bytes)?;

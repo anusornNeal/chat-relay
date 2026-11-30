@@ -30,6 +30,41 @@ function boundedResult(value,fields=[]){
   return value;
 }
 const observed=value=>({...value,freshness:"observed-revision",observationLimit:OBSERVATION});
+const batchError=(kind,code)=>({kind,ok:false,error:{code}});
+function queryResult(service,kind,options){
+  if(kind==="search")return boundedResult(observed(service.search({...options,limit:options.limit??8})));
+  if(kind==="symbols")return boundedResult(observed(service.lookup({...options,limit:options.limit??8})));
+  if(kind==="dependencies")return boundedResult(observed(service.dependencies({...options,maxNodes:32,maxEdges:48})),["edges","nodes"]);
+  throw new FullContractError("full_capability_unavailable");
+}
+function batchQueries(service,input,result){
+  // Reserve the exact encoded space Core needs for explicit per-file errors.
+  // Successful source reads may replace those placeholders within the same cap.
+  const reserve=input.readPaths?size({reads:input.readPaths.map(relativePath=>({relativePath,ok:false,error:{code:"full_response_too_large"}}))})+256:0;
+  const limit=MAX_RESPONSE-reserve;
+  const response={...result,batchComplete:result.published===true};
+  if(input.queries){
+    response.queries=input.queries.map(({kind})=>batchError(kind,"full_response_too_large"));
+    assert(size(response)<=limit,"full_response_too_large");
+    for(let i=0;i<input.queries.length;i++){
+      const {kind,...options}=input.queries[i];
+      let item;
+      try{
+        // A failed refresh must not return old cache results as fresh queries.
+        assert(result.published===true,"full_index_refresh_required");
+        item={kind,ok:true,result:queryResult(service,kind,options)};
+      }catch(error){item=batchError(kind,cleanError(error).code);}
+      response.queries[i]=item;
+      if(size(response)>limit){
+        response.queries[i]=batchError(kind,"full_response_too_large");
+        response.truncated=true;response.coverage="partial";
+      }
+      if(!response.queries[i].ok)response.batchComplete=false;
+    }
+  }
+  assert(size(response)<=limit,"full_response_too_large");
+  return response;
+}
 const projectScope=(session,binding)=>typeof session.projectKey==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(session.projectKey)?session.projectKey:binding.workspaceId;
 function baselineOf(view){
   // Do not retain a second copy of indexed source text in an impact baseline.
@@ -40,7 +75,7 @@ function baselineOf(view){
  * publication. The parent Core must already hold the authenticated workspace
  * read reservation for each call. No independent scheduler or caller-supplied
  * filesystem root is accepted on the public wire. */
-export function createRemoteIntelligenceProvider({store,taskRuntime}){
+export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled=false}){
   const engines=new Map(),activeScopes=new Map(),forgetting=new Set();
   const scopeKeyOf=(principal,taskSessionId)=>JSON.stringify([principal.accountId,principal.agentId,taskSessionId]);
   let closing=false;
@@ -71,6 +106,8 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
   async function runScoped(call,{workspaceId,verifiedRoot,signal,verificationPaths},scopeKey){
     assert(!closing&&!signal?.aborted,"full_cancelled_before_start");
     const {operation,input,principal}=call;
+    const batch=operation==="full.intelligence.refresh"&&(input.queries!==undefined||input.readPaths!==undefined);
+    assert(!batch||batchEnabled,"full_capability_unavailable");
     const taskSessionId=input.taskSessionId;
     const task=taskRuntime.read({principal,taskSessionId}),binding=task.workspace;
     assert(binding?.state==="ready"&&binding.workspaceId===workspaceId,"full_workspace_conflict");
@@ -133,7 +170,8 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
           });
           return {revision:view.files.revision,inputs};
         }
-        return observed({...result,baselineRevision:entry.baseline?.files.revision??null});
+        const response=observed({...result,baselineRevision:entry.baseline?.files.revision??null});
+        return batch?batchQueries(service,input,response):response;
       }
       if(operation==="full.intelligence.context"){
         const pack=await service.compose(options);
@@ -141,9 +179,7 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
       }
       if(operation==="full.intelligence.acknowledge")return await service.acknowledge(options);
       assert(code&&service.captureFiles().revision,"full_index_refresh_required");
-      if(operation==="full.intelligence.search")return boundedResult(observed(service.search({...options,limit:options.limit??8})));
-      if(operation==="full.intelligence.symbols")return boundedResult(observed(service.lookup({...options,limit:options.limit??8})));
-      if(operation==="full.intelligence.dependencies")return boundedResult(observed(service.dependencies({...options,maxNodes:32,maxEdges:48})),["edges","nodes"]);
+      if(["full.intelligence.search","full.intelligence.symbols","full.intelligence.dependencies"].includes(operation))return queryResult(service,operation.slice("full.intelligence.".length),options);
       if(operation==="full.intelligence.impact"){
         assert(entry.baseline&&(!options.baseGeneration||options.baseGeneration===entry.baseline.files.revision.generation),"full_impact_baseline_unavailable");
         const {baseGeneration,...proposed}=options;

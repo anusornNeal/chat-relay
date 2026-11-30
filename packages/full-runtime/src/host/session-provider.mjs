@@ -21,7 +21,7 @@ export function createSessionProvider(){
     store=openSessionStore({directory:configuration.sessionDirectory,ownerEpoch});
     runtime=createTaskRuntime({store});
     if(allowedCapabilities.includes("full.sessions.lifecycle"))exporter=createSessionExporter({store});
-    if(allowedCapabilities.includes("full.intelligence"))intelligence=createRemoteIntelligenceProvider({store,taskRuntime:runtime});
+    if(allowedCapabilities.includes("full.intelligence"))intelligence=createRemoteIntelligenceProvider({store,taskRuntime:runtime,batchEnabled:allowedCapabilities.includes("full.intelligence.batch")});
     if(allowedCapabilities.includes("full.verification")&&intelligence)verification=createRemoteVerificationProvider({store,taskRuntime:runtime,intelligence});
   }
   async function close(){const previous=store,provider=intelligence;store=null;runtime=null;intelligence=null;verification=null;exporter=null;try{await provider?.close();}finally{previous?.close();}}

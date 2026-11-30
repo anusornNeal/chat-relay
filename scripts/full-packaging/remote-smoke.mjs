@@ -250,6 +250,30 @@ try{
   const readerId=(await call(reader.token,"full.session.list",{})).items[0].taskSessionId;
   await denied(reader.token,"full.workspace.ensure",{taskSessionId:readerId,kind:"git",repoPath:allowed});
   console.log("PASS actual Git isolated worktree provisioning, stable resume, terminal grant and cross-owner denial");
+  if(raw.capabilities.includes("full.intelligence.batch")){
+    const batchInput={taskSessionId:isolatedId,queries:[{kind:"symbols",query:"relayValue"},{kind:"dependencies",files:["src.ts"],direction:"consumers"}],readPaths:["src.ts","src.test.ts"]};
+    const batch=await call(owner,"full.intelligence.refresh",batchInput);
+    assert.equal(batch.published,true);assert.equal(batch.batchComplete,true);
+    assert.ok(batch.queries.every(item=>item.ok));assert.ok(batch.reads.every(item=>item.ok));
+    assert.ok(batch.reads[0].content.includes("return 1"));
+    assert.ok(JSON.stringify(batch.queries[1].result).includes("src.test.ts"));
+    assert.ok(Buffer.byteLength(JSON.stringify(batch))<=40000);
+    await denied(reader.token,"full.intelligence.refresh",batchInput);
+    await denied(owner,"full.intelligence.refresh",{...batchInput,readPaths:["../secrets.json"]});
+    console.log("PASS installed MCP batch retrieval, bounded fresh sources, ACL and traversal denial");
+  }
+  if(raw.capabilities.includes("full.jobs.wait")){
+    const waitInput={taskSessionId:isolatedId,idempotencyKey:"installed-wait",command:"node -e \"process.stdout.write('bounded-wait-proof'); process.exit(17)\"",timeoutMs:10000,waitMs:8000};
+    const waited=await call(owner,"full.job.start",waitInput);
+    assert.equal(waited.settled,true);assert.equal(waited.liveOwner,false);
+    assert.equal(waited.job.state,"exited");assert.equal(waited.job.exitCode,17);
+    assert.ok(waited.chunks.some(chunk=>chunk.text.includes("bounded-wait-proof")));
+    const retry=await call(owner,"full.job.start",{...waitInput,waitMs:0});
+    assert.equal(retry.disposition,"retry");assert.equal(retry.job.jobId,waited.job.jobId);assert.equal(retry.settled,true);
+    await denied(reader.token,"full.job.start",waitInput);
+    await denied(reader.token,"full.job.read",{taskSessionId:isolatedId,jobId:waited.job.jobId,waitMs:0});
+    console.log("PASS installed MCP bounded durable wait, exit17, output, no replay and terminal ACL");
+  }
   const refresh=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId});
   assert.equal(refresh.published,true,JSON.stringify(refresh));
   assert.ok(refresh.baselineRevision?.generation>=1);

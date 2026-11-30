@@ -20,16 +20,16 @@ const descriptors={
   "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath","baseRef","artifactRoot"],session:true,write:true},
   "full.workspace.read":{fields:["taskSessionId","relativePath"],session:true},
   "full.workspace.edit":{fields:["taskSessionId","operations"],session:true,write:true},
-  "full.intelligence.refresh":{fields:["taskSessionId"],session:true,write:true},
+  "full.intelligence.refresh":{fields:["taskSessionId","queries","readPaths"],session:true,write:true},
   "full.intelligence.search":{fields:["taskSessionId","query","limit","cursor"],session:true},
   "full.intelligence.symbols":{fields:["taskSessionId","query","limit","cursor"],session:true},
   "full.intelligence.dependencies":{fields:["taskSessionId","files","direction","depth"],session:true},
   "full.intelligence.impact":{fields:["taskSessionId","baseGeneration","proposedPaths","proposedSymbolIds","mandatoryChecks"],session:true},
   "full.intelligence.context":{fields:["taskSessionId","consumerId","phase","query","budgetBytes","requirements","learn","cursor","refresh"],session:true},
   "full.intelligence.acknowledge":{fields:["taskSessionId","consumerId","deliveryId"],session:true},
-  "full.job.start":{fields:["taskSessionId","idempotencyKey","command","timeoutMs","verificationCheckId"],session:true,terminal:true,write:true},
+  "full.job.start":{fields:["taskSessionId","idempotencyKey","command","timeoutMs","verificationCheckId","waitMs"],session:true,terminal:true,write:true},
   "full.job.status":{fields:["taskSessionId","jobId"],session:true},
-  "full.job.read":{fields:["taskSessionId","jobId","afterSeq"],session:true,terminal:true},
+  "full.job.read":{fields:["taskSessionId","jobId","afterSeq","waitMs"],session:true,terminal:true},
   "full.job.cancel":{fields:["taskSessionId","jobId"],session:true,terminal:true,write:true},
   "full.job.reconcile":{fields:["taskSessionId","jobId"],session:true,terminal:true,write:true},
   "full.verification.plan":{fields:["taskSessionId","expectedRevision","requirements","checks","risk","knownImplementationComplete","staticReviewComplete"],session:true,write:true},
@@ -63,7 +63,7 @@ export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace
 export const EDIT_BROKER_OPERATION="full.internal.workspace.edit";
 export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
 export const ARTIFACT_BROKER_OPERATION="full.internal.workspace.set-artifact";
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.sessions.lifecycle","full.workspace.readonly","full.workspace.isolated","full.workspace.artifacts","full.workspace.edit","full.intelligence","full.jobs","full.jobs.recovery","full.verification","full.diagnostics","full.desktop"]);
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.sessions.lifecycle","full.workspace.readonly","full.workspace.isolated","full.workspace.artifacts","full.workspace.edit","full.intelligence","full.intelligence.batch","full.jobs","full.jobs.recovery","full.jobs.wait","full.verification","full.diagnostics","full.desktop"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
  * an evidence producer, an arbitrary absolute read target or host capability. */
@@ -117,6 +117,24 @@ export function parseRemoteFullRequest(value){
       else require(op.op==="edit"&&exact(op,["op","relativePath","edits"])&&Array.isArray(op.edits)&&op.edits.length>=1&&op.edits.length<=20&&op.edits.every(e=>exact(e,["oldText","newText","expectedReplacements"])&&typeof e.oldText==="string"&&e.oldText.length>0&&e.oldText.isWellFormed()&&typeof e.newText==="string"&&e.newText.isWellFormed()&&!e.oldText.includes("\u0000")&&!e.newText.includes("\u0000")&&(e.expectedReplacements===undefined||Number.isSafeInteger(e.expectedReplacements)&&e.expectedReplacements>=1&&e.expectedReplacements<=100)),"full_invalid_edit_batch");
     }
     require(new TextEncoder().encode(JSON.stringify(ops)).byteLength<=44000,"full_frame_too_large");
+  }
+  if(operation==="full.intelligence.refresh"){
+    if(Object.hasOwn(input,"queries")){
+      require(Array.isArray(input.queries)&&input.queries.length>=1&&input.queries.length<=4,"full_invalid_query_batch");
+      for(const query of input.queries){
+        require(record(query)&&["search","symbols","dependencies"].includes(query.kind),"full_invalid_query_batch");
+        const fields=query.kind==="dependencies"?["kind","files","direction","depth"]:["kind","query","limit"];
+        require(exact(query,fields),"full_invalid_query_batch");
+        const {kind,...options}=query;
+        // Share the standalone query checks without allowing nested authority,
+        // cursors, refreshes or effectful operations inside a retrieval batch.
+        parseRemoteFullRequest({operation:"full.intelligence."+kind,input:{taskSessionId:input.taskSessionId,...options}});
+      }
+    }
+    if(Object.hasOwn(input,"readPaths")){
+      require(Array.isArray(input.readPaths)&&input.readPaths.length>=1&&input.readPaths.length<=4&&input.readPaths.every(relativePath),"full_invalid_resource_path");
+      require(new Set(input.readPaths.map(p=>p.toLowerCase())).size===input.readPaths.length,"full_invalid_query_batch");
+    }
   }
   if(operation==="full.intelligence.search"||operation==="full.intelligence.symbols"){
     require(typeof input.query==="string"&&input.query.trim().length>0&&input.query.length<=(operation.endsWith("symbols")?128:256),"full_invalid_index_query");
@@ -183,6 +201,8 @@ export function parseRemoteFullRequest(value){
     require(id(input.jobId),"full_invalid_job");
     if(operation==="full.job.read")require(input.afterSeq===undefined||Number.isSafeInteger(input.afterSeq)&&input.afterSeq>=0,"full_invalid_cursor");
   }
+  if((operation==="full.job.start"||operation==="full.job.read")&&Object.hasOwn(input,"waitMs"))
+    require(Number.isSafeInteger(input.waitMs)&&input.waitMs>=0&&input.waitMs<=8000,"full_invalid_wait");
   let encoded;try{encoded=JSON.stringify(input);}catch{throw new FullContractError("full_invalid_remote_input");}
   require(typeof encoded==="string"&&new TextEncoder().encode(encoded).byteLength<=FULL_LIMITS.frameBytes-4096,"full_frame_too_large");
   return {operation,input:JSON.parse(encoded),requiredScopes:operation==="full.workspace.ensure"&&input.kind==="git"&&input.mode==="isolated"?["read","write","terminal"]:["read",...(descriptor.write?["write"]:[]),...(descriptor.terminal?["terminal"]:[]),...(descriptor.desktopRead?["desktop_read"]:[]),...(descriptor.desktopControl?["desktop_control"]:[])]};

@@ -1,0 +1,121 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {execFileSync} from "node:child_process";
+import {randomUUID,createHash} from "node:crypto";
+import {fileURLToPath} from "node:url";
+import {CapabilityScheduler} from "../../agent/capability-scheduler.mjs";
+import {FileManager} from "../../agent/file-manager.mjs";
+import {GitWorktreeManager} from "../../agent/git-worktree-manager.mjs";
+import {startRemoteFull} from "../../agent/full-session-dispatch.mjs";
+import {createAuthorizedFullInvocation} from "../../packages/full-contracts/remote-session.mjs";
+
+const agentId="batch-fixture",owner={accountId:"batch-owner",agentId},foreign={accountId:"foreign-owner",agentId};
+const git=(cwd,...args)=>execFileSync("git",["-C",cwd,...args],{encoding:"utf8",windowsHide:true}).trim();
+const source="export function value0(){ return 1; }\n";
+const consumer='import {value0} from "./source.ts";\nexport const value1 = value0();\n';
+const queries=[{kind:"symbols",query:"value0"},{kind:"dependencies",files:["source.ts"],direction:"consumers"}];
+const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
+async function fixture(t,{batch=true}={}){
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-batch-")),root=await fs.realpath(directory),repo=path.join(root,"repo"),outside=path.join(root,"outside");
+  let runtime,allowed=[repo],admissions=0,inspections=0,revokeAtAdmission=false;
+  t.after(async()=>{await runtime?.dispose();await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
+  await fs.mkdir(repo);await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside,"private.txt"),"outside private data");
+  git(repo,"init","-b","main");git(repo,"config","user.email","test@example.test");git(repo,"config","user.name","Relay batch fixture");
+  await fs.writeFile(path.join(repo,".gitignore"),".workspace/\n");
+  await fs.writeFile(path.join(repo,"source.ts"),source);await fs.writeFile(path.join(repo,"consumer.ts"),consumer);
+  git(repo,"add",".");git(repo,"commit","-m","fixture");
+  const scheduler=new CapabilityScheduler({full:true}),manager=new GitWorktreeManager([repo]),files=new FileManager(repo);
+  const runFull=scheduler.runFull.bind(scheduler),inspectShared=manager.inspectShared.bind(manager);
+  scheduler.runFull=(action,work,options)=>{admissions++;return runFull(action,(...args)=>{if(revokeAtAdmission){allowed=[];revokeAtAdmission=false;}return work(...args);},options);};
+  manager.inspectShared=async(...args)=>{inspections++;return inspectShared(...args);};
+  const capabilities=["full.host","full.sessions","full.workspace.readonly","full.intelligence",...(batch?["full.intelligence.batch"]:[])];
+  const artifact={artifactId:"c".repeat(64),executablePath:fileURLToPath(new URL("../../packages/full-runtime/src/host/bootstrap.mjs",import.meta.url)),capabilities};
+  runtime=await startRemoteFull({agentId,bootstrap:{headless:true,artifact,sessionDirectory:path.join(root,"state"),coreRunnerId:randomUUID()},
+    workspaceBroker:{git:manager,roots:()=>allowed,scheduler,files,terminalEnabled:false}});
+  const request=(operation,input,principal=owner)=>runtime.dispatch(createAuthorizedFullInvocation({operation,input},principal));
+  const call=async(operation,input,principal=owner)=>{const result=await request(operation,input,principal);assert.equal(result.ok,true,JSON.stringify(result));return result.result;};
+  const taskSessionId=(await call("full.session.ensure",{intent:"create",idempotencyKey:"fixture"})).session.taskSessionId;
+  await call("full.workspace.ensure",{taskSessionId,kind:"git",mode:"main",repoPath:repo});
+  return {root,repo,outside,runtime,scheduler,request,call,taskSessionId,get admissions(){return admissions;},get inspections(){return inspections;},revokeOnNextAdmission(){revokeAtAdmission=true;}};
+}
+
+test("batch refresh returns equivalent queries and fresh scoped files with one admission and one Git inspection",{timeout:30000},async t=>{
+  const f=await fixture(t),taskSessionId=f.taskSessionId,before={admissions:f.admissions,inspections:f.inspections};
+  assert.ok(f.runtime.capabilities.includes("full.intelligence.batch"));
+  const batch=await f.call("full.intelligence.refresh",{taskSessionId,queries,readPaths:["source.ts","consumer.ts"]});
+  assert.equal(batch.published,true);assert.equal(batch.batchComplete,true);
+  assert.equal(f.admissions-before.admissions,1);assert.equal(f.inspections-before.inspections,1);
+  assert.deepEqual(batch.queries.map(item=>[item.kind,item.ok]),[["symbols",true],["dependencies",true]]);
+  for(let i=0;i<queries.length;i++){
+    const {kind,...options}=queries[i];
+    assert.deepEqual(batch.queries[i].result,await f.call("full.intelligence."+kind,{taskSessionId,...options}));
+  }
+  assert.ok(batch.queries[0].result.results.some(item=>item.name==="value0"));
+  for(const [i,relativePath] of ["source.ts","consumer.ts"].entries()){
+    const {ok,...read}=batch.reads[i];assert.equal(ok,true);
+    assert.deepEqual(read,await f.call("full.workspace.read",{taskSessionId,relativePath}));
+    assert.equal(read.fingerprint,"sha256:"+createHash("sha256").update(i===0?source:consumer).digest("hex"));
+    assert.equal(read.provenance,"core-observed-file-read");
+  }
+  assert.equal(JSON.stringify(batch).includes(f.root),false,"public output must not expose the physical workspace root");
+  assert.equal(f.scheduler.snapshot().fullResources.active,0);
+});
+
+test("batch read failures are explicit, bounded and do not discard successful current source or query results",{timeout:30000},async t=>{
+  const f=await fixture(t),taskSessionId=f.taskSessionId;
+  await fs.writeFile(path.join(f.repo,"too-large.txt"),"x".repeat(8193));
+  await fs.writeFile(path.join(f.repo,"escaped.txt"),"\u0001".repeat(8000));
+  const result=await f.call("full.intelligence.refresh",{taskSessionId,queries:[queries[0]],readPaths:["missing.txt","too-large.txt","escaped.txt","source.ts"]});
+  assert.equal(result.published,true);assert.equal(result.batchComplete,false);assert.equal(result.truncated,true);
+  assert.equal(result.queries[0].ok,true);
+  assert.deepEqual(result.reads.slice(0,3).map(item=>item.error.code),["full_read_failed","full_read_too_large","full_response_too_large"]);
+  assert.equal(result.reads[3].ok,true);assert.equal(result.reads[3].content,source);
+  assert.ok(Buffer.byteLength(JSON.stringify(result),"utf8")<=40000);
+  assert.equal(JSON.stringify(result).includes(f.root),false);
+  assert.equal(f.scheduler.snapshot().fullResources.active,0);
+});
+
+test("batch source failures retain the shared lease until every started read settles",{timeout:30000},async t=>{
+  const gate=deferred(),entered=deferred(),open=fs.open;
+  let pending,settled=false;
+  t.after(async()=>{gate.resolve();try{await pending;}finally{fs.open=open;}});
+  const f=await fixture(t),taskSessionId=f.taskSessionId;
+  fs.open=async function(target,...args){
+    const handle=await open.call(this,target,...args);
+    if(target===path.join(f.repo,"source.ts")){
+      const read=handle.read.bind(handle);
+      handle.read=async(...readArgs)=>{entered.resolve();await gate.promise;return read(...readArgs);};
+    }
+    return handle;
+  };
+  pending=f.call("full.intelligence.refresh",{taskSessionId,readPaths:["missing.txt","source.ts"]}).finally(()=>{settled=true;});
+  await entered.promise;
+  assert.equal(settled,false);assert.equal(f.scheduler.snapshot().fullResources.active,1);
+  gate.resolve();const result=await pending;fs.open=open;
+  assert.equal(result.batchComplete,false);assert.equal(result.reads[0].ok,false);assert.equal(result.reads[1].content,source);
+  assert.equal(f.scheduler.snapshot().fullResources.active,0);
+});
+
+test("batch capability is optional and current authority still fences foreign accounts, aliases and revoked roots",{timeout:30000},async t=>{
+  const old=await fixture(t,{batch:false}),oldId=old.taskSessionId;
+  assert.equal(old.runtime.capabilities.includes("full.intelligence.batch"),false);
+  const plain=await old.call("full.intelligence.refresh",{taskSessionId:oldId});
+  assert.equal(Object.hasOwn(plain,"queries"),false);assert.equal(Object.hasOwn(plain,"reads"),false);assert.equal(Object.hasOwn(plain,"batchComplete"),false);
+  const before=old.admissions;
+  assert.equal((await old.request("full.intelligence.refresh",{taskSessionId:oldId,queries})).error,"full_capability_unavailable");
+  assert.equal(old.admissions,before,"old artifacts reject batch before any admission or index refresh");
+  const f=await fixture(t),taskSessionId=f.taskSessionId;
+  assert.equal((await f.request("full.intelligence.refresh",{taskSessionId,queries,readPaths:["source.ts"]},foreign)).ok,false);
+  const link=path.join(f.repo,"linked");await fs.symlink(f.outside,link,process.platform==="win32"?"junction":"dir");
+  const alias=await f.call("full.intelligence.refresh",{taskSessionId,readPaths:["linked/private.txt","source.ts"]});
+  assert.equal(alias.reads[0].ok,false);assert.equal(alias.reads[0].error.code,"full_unauthorized");assert.equal(alias.reads[1].ok,true);
+  assert.equal(JSON.stringify(alias).includes("outside private data"),false);
+  f.revokeOnNextAdmission();
+  const revoked=await f.request("full.intelligence.refresh",{taskSessionId,readPaths:["source.ts"]});
+  assert.equal(revoked.ok,false);assert.equal(revoked.error,"full_unauthorized");
+  assert.equal(f.scheduler.snapshot().fullResources.active,0);
+});
