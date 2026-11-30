@@ -104,3 +104,7 @@ Implementation `73ca858` adds optional scoped retrieval batching, bounded durabl
 - Full job start-through-completion remains the largest optimized measured phase (~560 ms); source reconciliation/query/read is ~254 ms. Stage attribution does not isolate internal process-launch/test/durability costs.
 - Full report, API behavior, limitations, artifacts and evidence hashes: [e2e-performance.md](e2e-performance.md), [e2e-candidate19.json](e2e-candidate19.json). Raw reports: `.workspace/p0-verification/e2e19-mcp-performance.json`, `e2e19-mcp-reverse.json`, `e2e19-summary.json`.
 - Candidate 19 is locally packaged and verified with ephemeral fixture trust. Production remains Candidate 18; no Worker deployment/public publication was performed. REL-60 remains open for its separately recorded wider platform/release scope.
+
+## Candidate 21 — Instant-first task workflow (2026-11-30)
+
+Task-focused one-shot retrieval and scoped multi-file reads implemented in `eb72538`; compact pack in `012bf01`. Candidate 21 matched warm Full discovery 1458.80 -> 1168.52 ms, calls 7 -> 4; focused payload 8632 -> 5927.5 bytes versus Candidate 20. Both blocks pass 40/40 workflows, final targeted regression 19/19, no-quota and installed MCP 24 scenarios. Detailed results, limitations, observed budget misses and raw evidence: [instant-first.md](instant-first.md). Production remains Candidate 18; local Candidate 21 fixture-verified only. Independent Instant model A/B remains unmeasured.
