@@ -166,6 +166,24 @@ fn key() -> String {
             .as_nanos()
     )
 }
+// Display hint only; the full ID remains the sole selection/authority key.
+fn task_hint(task_id: &str) -> String {
+    if task_id.len() <= 8 {
+        return task_id.to_owned();
+    }
+    let suffix: String = task_id
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let hash = task_id.bytes().fold(0x811c9dc5u32, |hash, byte| {
+        (hash ^ byte as u32).wrapping_mul(0x01000193)
+    });
+    format!("…{}·{:08x}", suffix, hash)
+}
 fn value_str<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
@@ -606,16 +624,20 @@ impl App {
         }
         self.render_status();
     }
+    fn clear_output(&mut self) {
+        self.output.clear();
+        self.output_job.clear();
+        self.output_next = 0;
+        self.output_gap = false;
+        self.output_unavailable = false;
+    }
     fn change_selection(&mut self, selected: String) {
         if self.selected == selected {
             return;
         }
         self.selected = selected;
         self.chosen_job.clear();
-        self.output.clear();
-        self.output_job.clear();
-        self.output_next = 0;
-        self.output_gap = false;
+        self.clear_output();
         self.generation += 1;
         self.notice.clear();
         self.save_selection();
@@ -663,10 +685,7 @@ impl App {
         };
         let job_id = value_str(job, "jobId").to_owned();
         if reset || self.output_job != job_id {
-            self.output.clear();
-            self.output_next = 0;
-            self.output_gap = false;
-            self.output_unavailable = false;
+            self.clear_output();
             self.output_job = job_id.clone();
         }
         self.submit(
@@ -727,6 +746,12 @@ impl App {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let mut hint_counts = HashMap::<String, usize>::new();
+        for session in &sessions {
+            *hint_counts
+                .entry(task_hint(value_str(session, "taskSessionId")))
+                .or_default() += 1;
+        }
         let rows: Vec<(String, String)> = sessions
             .iter()
             .filter(|s| {
@@ -738,7 +763,21 @@ impl App {
             .map(|s| {
                 (
                     value_str(s, "taskSessionId").to_owned(),
-                    format!("{}  ·  {}", value_str(s, "title"), value_str(s, "status")),
+                    format!(
+                        "[{}] {}  ·  {}",
+                        if hint_counts
+                            .get(&task_hint(value_str(s, "taskSessionId")))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1
+                        {
+                            value_str(s, "taskSessionId").to_owned()
+                        } else {
+                            task_hint(value_str(s, "taskSessionId"))
+                        },
+                        value_str(s, "title"),
+                        value_str(s, "status")
+                    ),
                 )
             })
             .collect();
@@ -872,12 +911,14 @@ impl App {
             && value_str(&self.snapshot["detail"], "taskSessionId") != self.selected
         {
             return format!(
-                "{}\r\n\r\nLoading this session’s workspace and job details…",
-                value_str(s, "title")
+                "{}\r\nTask ID: {}\r\n\r\nLoading this session’s workspace and job details…",
+                value_str(s, "title"),
+                value_str(s, "taskSessionId")
             );
         }
         let mut lines = vec![
             value_str(s, "title").to_owned(),
+            format!("Task ID: {}", value_str(s, "taskSessionId")),
             format!(
                 "Project: {}   Status: {}",
                 value_str(s, "project"),
@@ -930,7 +971,13 @@ impl App {
                         lines.push(p.as_str().unwrap_or("").into());
                     }
                 }
-                lines.push("\r\nCheckpoint paths. Index freshness is not assessed by this view; an empty list does not prove a clean worktree.".into());
+                let freshness = match value_str(s, "indexState") {
+                    "fresh" => "fresh",
+                    "stale" => "stale",
+                    "not-assessed" => "not assessed",
+                    _ => "unknown",
+                };
+                lines.push(format!("\r\nCheckpoint paths. Index freshness: {}. An empty list does not prove a clean worktree.", freshness));
             }
             2 => {
                 if self.output_unavailable {
@@ -966,6 +1013,9 @@ impl App {
         if s["detailPartial"] == true {
             lines.push("\r\nSome detail is omitted by the bounded projection.".into());
         }
+        if s["historyGap"] == true {
+            lines.push("\r\nSession history has a retention gap; the current snapshot does not reconstruct missing events.".into());
+        }
         // Standard Win32 Edit controls require CRLF. Keep LF-only process
         // output readable and bound the rendered UTF-16 text independently of
         // the transport budget, without cutting a surrogate pair.
@@ -977,7 +1027,15 @@ impl App {
         if text.encode_utf16().count() <= 23000 {
             text
         } else {
-            let mut remaining = 23000;
+            let mut footer =
+                "\r\n\r\nSome detail is omitted by the desktop display limit.".to_owned();
+            if self.tab == 2 && self.output_gap {
+                footer.push_str("\r\nOutput contains a retention or display gap.");
+            }
+            if s["historyGap"] == true {
+                footer.push_str("\r\nSession history has a retention gap.");
+            }
+            let mut remaining = 23000 - footer.encode_utf16().count();
             let mut bounded: String = text
                 .chars()
                 .take_while(|ch| {
@@ -990,7 +1048,7 @@ impl App {
                     }
                 })
                 .collect();
-            bounded.push_str("\r\n\r\nSome detail is omitted by the desktop display limit.");
+            bounded.push_str(&footer);
             bounded
         }
     }
@@ -1214,7 +1272,7 @@ impl App {
                             || value["cursor"]["consumerId"] != self.bootstrap.consumer
                         {
                             self.connected = false;
-                            self.notice = "Invalid host snapshot.".into();
+                            self.notice = "Invalid host snapshot. Displayed data is stale.".into();
                         } else {
                             let scope = value_str(&value, "scopeId").to_owned();
                             self.connected = true;
@@ -1223,13 +1281,17 @@ impl App {
                             if scope != self.scope {
                                 self.scope = scope;
                                 self.selected.clear();
+                                self.clear_output();
                                 self.restore_selection();
                             }
                         }
                     }
                     Err(error) => {
                         self.connected = false;
-                        self.notice = message(&error);
+                        self.notice = format!(
+                            "Host unavailable · displayed data is stale: {}",
+                            message(&error)
+                        );
                         if [
                             "full_presentation_permission_denied",
                             "full_desktop_authorization_unavailable",
@@ -1237,7 +1299,11 @@ impl App {
                         .contains(&error.as_str())
                         {
                             self.snapshot = json!({});
-                            self.output.clear();
+                            self.clear_output();
+                            self.notice = format!(
+                                "Access unavailable; displayed data cleared: {}",
+                                message(&error)
+                            );
                         }
                     }
                 }
@@ -1274,20 +1340,23 @@ impl App {
                         }
                     } else {
                         self.keys.remove(&work.action);
-                        self.notice =
-                            if work.action == "job.cancel" && value["stopConfirmed"] != true {
-                                "Cancellation requested; waiting for confirmed stop.".into()
+                        if work.selected == self.selected {
+                            self.notice = if work.action == "job.cancel" {
+                                if value["stopConfirmed"] != true {
+                                    "Cancellation requested; waiting for confirmed stop.".into()
+                                } else if value_str(&value["job"], "state") == "outcome-unknown" {
+                                    "Job stop confirmed; command outcome unknown.".into()
+                                } else {
+                                    "Job stop confirmed.".into()
+                                }
                             } else {
                                 "Saved by the host.".into()
                             };
-                        if work.selected == self.selected {
                             let selected = value_str(&value["session"], "taskSessionId");
                             if id(selected) {
                                 self.selected = selected.into();
                                 self.chosen_job.clear();
-                                self.output.clear();
-                                self.output_job.clear();
-                                self.output_next = 0;
+                                self.clear_output();
                                 self.save_selection();
                             }
                             self.form = 0;
@@ -1296,7 +1365,12 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    self.notice = message(&error);
+                    if work.selected == self.selected
+                        && (work.action != "job.output"
+                            || value_str(&work.input, "jobId") == self.output_job)
+                    {
+                        self.notice = message(&error);
+                    }
                     if [
                         "full_presentation_permission_denied",
                         "full_desktop_authorization_unavailable",
@@ -1305,7 +1379,11 @@ impl App {
                     {
                         self.connected = false;
                         self.snapshot = json!({});
-                        self.output.clear();
+                        self.clear_output();
+                        self.notice = format!(
+                            "Access unavailable; displayed data cleared: {}",
+                            message(&error)
+                        );
                     }
                 }
             }
@@ -1378,9 +1456,7 @@ impl App {
                 let index = self.combo(130);
                 if let Some(job) = self.job_ids.get(index) {
                     self.chosen_job = job.clone();
-                    self.output.clear();
-                    self.output_job.clear();
-                    self.output_next = 0;
+                    self.clear_output();
                     self.render();
                     if self.tab == 2 {
                         self.output_request(true);

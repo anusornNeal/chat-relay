@@ -4,7 +4,9 @@ import {spawn,execFile} from "node:child_process";
 import {createHash,randomBytes} from "node:crypto";
 import {StringDecoder} from "node:string_decoder";
 import {FullContractError} from "../packages/full-contracts/index.mjs";
+import {nativeJobPlatform,validNativeRecovery} from "../packages/full-contracts/native-job.mjs";
 import {validateCommand} from "./terminal-manager.mjs";
+import {powerShellUtf8Script} from "./windows-powershell.mjs";
 
 const err=code=>new FullContractError(code);
 const MAX_OUTPUT_BYTES=128*1024,MAX_FRAME=8193,MAX_PAGE=24*1024;
@@ -56,7 +58,8 @@ function outputBuffer(){
 
 /** Framed trusted helper channel, NOT command stdout. Descendants inherit only
  * separate output pipes; text pretending to be a proof is just output data. */
-export function launchNativeJob(helper,program,args,{cwd,timeoutMs,env=nativeEnvironment(),guardPath:recoveryFile}={}){
+export function launchNativeJob(helper,program,args,{cwd,timeoutMs,env=nativeEnvironment(),guardPath:recoveryFile,platform=process.platform}={}){
+  const provider=nativeJobPlatform(platform);if(!provider)throw err("full_native_provider_unavailable");
   if(!path.isAbsolute(helper)||!path.isAbsolute(program)||!path.isAbsolute(cwd)||!timeout(timeoutMs))throw err("full_invalid_native_job");
   if(recoveryFile!==undefined&&!path.isAbsolute(recoveryFile))throw err("full_invalid_job_recovery");
   const child=spawn(helper,[...(recoveryFile?["--guard",recoveryFile]:[]),String(timeoutMs),program,...args],{cwd,env,windowsHide:true,stdio:["pipe","pipe","pipe"]});
@@ -85,10 +88,11 @@ export function launchNativeJob(helper,program,args,{cwd,timeoutMs,env=nativeEnv
       if(tag===82&&data.length===12&&!identity){
         const pid=data.readUInt32LE(0),birth=data.readBigUInt64LE(4).toString();
         if(pid===0||birth==="0"){abortProtocol();return;}
-        identity=Object.freeze({state:"present",pid,birth,scheme:"windows-filetime"});readyResolve(identity);
+        identity=Object.freeze({state:"present",pid,birth,scheme:provider.identityScheme});readyResolve(identity);
       }else if((tag===79||tag===69)&&identity)output.add(tag===79?"stdout":"stderr",data);
-      else if(tag===70&&identity&&data.length===5&&data[0]<=2){
-        proof={identity,treeStopped:true,reason:["exited","cancelled","timed-out"][data[0]],exitCode:data.readUInt32LE(1)};
+      else if(tag===70&&identity&&data.length===5&&data[0]<=provider.maxReason){
+        const reason=["exited","cancelled","timed-out","outcome-unknown"][data[0]];
+        proof={identity,treeStopped:true,reason,...(reason==="outcome-unknown"?{}:{exitCode:data.readUInt32LE(1)})};
       }else{abortProtocol();return;}
     }
     if(buffer.length>MAX_FRAME+4)abortProtocol();
@@ -116,73 +120,85 @@ export function launchNativeJob(helper,program,args,{cwd,timeoutMs,env=nativeEnv
 }
 
 
-const RECOVERY_PROTOCOL="windows-job-guard-v1";
-function validRecovery(value){return value?.protocol===RECOVERY_PROTOCOL&&typeof value.token==="string"&&/^[a-f0-9]{64}$/.test(value.token)&&Object.keys(value).length===2;}
-async function recoveryFolder(directory){
+const recoveryProvider=(platform)=>{const value=nativeJobPlatform(platform);if(!value)throw err("full_invalid_job_recovery");return value;};
+async function recoveryFolder(directory,platform=process.platform){
   if(!path.isAbsolute(directory??""))throw err("full_invalid_job_recovery");
   const root=await fs.realpath(directory);
   if(path.relative(root,directory)!==""||(await fs.lstat(directory)).isSymbolicLink())throw err("full_invalid_job_recovery");
   const folder=path.join(root,"native-jobs");await fs.mkdir(folder,{recursive:true,mode:0o700});
   const stat=await fs.lstat(folder);
-  if(!stat.isDirectory()||stat.isSymbolicLink()||path.relative(folder,await fs.realpath(folder))!=="")throw err("full_invalid_job_recovery");
+  if(!stat.isDirectory()||stat.isSymbolicLink()||path.relative(folder,await fs.realpath(folder))!==""||
+    (platform==="linux"&&(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o700)))throw err("full_invalid_job_recovery");
   return folder;
 }
-export async function prepareNativeRecovery(directory){
-  const folder=await recoveryFolder(directory),token=randomBytes(32).toString("hex"),file=path.join(folder,token+".guard");
-  const bytes=Buffer.alloc(78);bytes.write("RLYJOB1\0",0,"ascii");bytes[9]=255;bytes.write(token,14,"ascii");
+export async function prepareNativeRecovery(directory,{platform=process.platform}={}){
+  const provider=recoveryProvider(platform);
+  const folder=await recoveryFolder(directory,platform),token=randomBytes(32).toString("hex"),file=path.join(folder,token+".guard");
+  const bytes=Buffer.alloc(provider.guardBytes);bytes.write(provider.magic,0,"ascii");bytes[9]=255;bytes.write(token,14,"ascii");
   const handle=await fs.open(file,"wx",0o600);
   let complete=false;
-  try{await handle.writeFile(bytes);await handle.sync();complete=true;}
-  finally{await handle.close();if(!complete)await fs.unlink(file).catch(()=>{});}
+  try{
+    await handle.writeFile(bytes);await handle.sync();
+    if(platform==="linux"){const directoryHandle=await fs.open(folder,"r");try{await directoryHandle.sync();}finally{await directoryHandle.close();}}
+    complete=true;
+  }finally{await handle.close();if(!complete)await fs.unlink(file).catch(()=>{});}
   // No launch until this descriptor is acknowledged in the atomic job journal.
-  return Object.freeze({protocol:RECOVERY_PROTOCOL,token});
+  return Object.freeze({protocol:provider.protocol,token});
 }
-async function guardPath(directory,recovery){
-  if(!validRecovery(recovery))throw err("full_invalid_job_recovery");
-  const file=path.join(await recoveryFolder(directory),recovery.token+".guard"),stat=await fs.lstat(file);
-  if(!stat.isFile()||stat.isSymbolicLink()||stat.size!==78||path.relative(file,await fs.realpath(file))!=="")throw err("full_invalid_job_recovery");
+async function guardPath(directory,recovery,platform=process.platform){
+  const provider=recoveryProvider(platform);
+  if(!validNativeRecovery(recovery)||recovery.protocol!==provider.protocol)throw err("full_invalid_job_recovery");
+  const file=path.join(await recoveryFolder(directory,platform),recovery.token+".guard"),stat=await fs.lstat(file);
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.size!==provider.guardBytes||path.relative(file,await fs.realpath(file))!==""||
+    (platform==="linux"&&(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o600)))throw err("full_invalid_job_recovery");
   return file;
 }
-async function discardNativeRecovery(directory,recovery){
-  try{await fs.unlink(await guardPath(directory,recovery));}catch{/* retain uncertain evidence; never broad cleanup */}
+async function discardNativeRecovery(directory,recovery,platform){
+  try{await fs.unlink(await guardPath(directory,recovery,platform));}catch{/* retain uncertain evidence; never broad cleanup */}
 }
-export async function reconcileNativeJob(helper,directory,recovery){
+export async function reconcileNativeJob(helper,directory,recovery,{platform=process.platform}={}){
   try{
-    const file=await guardPath(directory,recovery);
+    const provider=recoveryProvider(platform),file=await guardPath(directory,recovery,platform);
     const {stdout}=await new Promise((resolve,reject)=>{
       execFile(helper,["--reconcile",file],{env:nativeEnvironment(),windowsHide:true,encoding:"buffer",maxBuffer:1024,timeout:5000},(error,stdout,stderr)=>error?reject(error):resolve({stdout,stderr}));
     });
-    if(stdout.length!==10||stdout.readUInt32LE(0)!==6||stdout[4]!==75||stdout[5]>2)return {treeStopped:false,reason:"outcome-unknown"};
-    return Object.freeze({...recovery,treeStopped:true,reason:["exited","cancelled","timed-out"][stdout[5]],exitCode:stdout.readUInt32LE(6)});
+    if(stdout.length!==10||stdout.readUInt32LE(0)!==6||stdout[4]!==75||stdout[5]>provider.maxReason)return {treeStopped:false,reason:"outcome-unknown"};
+    const reason=["exited","cancelled","timed-out","outcome-unknown"][stdout[5]];
+    return Object.freeze({...recovery,treeStopped:true,reason,...(reason==="outcome-unknown"?{}:{exitCode:stdout.readUInt32LE(6)})});
   }catch{return Object.freeze({treeStopped:false,reason:"outcome-unknown"});}
 }
 
 export async function createNativeJobProvider({artifact,recoveryDirectory,platform=process.platform,arch=process.arch}){
-  if(platform!=="win32"||!["x64","arm64"].includes(arch)||!artifact.capabilities.includes("full.jobs"))return null;
-  const helper=path.resolve(path.dirname(artifact.executablePath),"../../../../native/relay-full-job.exe");
-  const systemRoot=process.env.SystemRoot??process.env.WINDIR;
-  if(!systemRoot||!path.isAbsolute(systemRoot))return null;
-  const shell=path.join(systemRoot,"System32","WindowsPowerShell","v1.0","powershell.exe");
+  const provider=nativeJobPlatform(platform);
+  if(!provider||!["x64","arm64"].includes(arch)||!artifact.capabilities.includes("full.jobs"))return null;
+  const helper=path.resolve(path.dirname(artifact.executablePath),"../../../../native",provider.helper);
+  let shell="/bin/sh";
+  if(platform==="win32"){
+    const systemRoot=process.env.SystemRoot??process.env.WINDIR;
+    if(!systemRoot||!path.isAbsolute(systemRoot))return null;
+    shell=path.join(systemRoot,"System32","WindowsPowerShell","v1.0","powershell.exe");
+  }
   try{
     const stat=await fs.lstat(helper);
     if(!stat.isFile()||stat.isSymbolicLink()||path.relative(helper,await fs.realpath(helper))!=="")return null;
-    // Exercise actual atomic job membership + native tree-empty proof. In
-    // restrictive parent jobs or unsupported OS configurations, fail closed.
-    const probe=launchNativeJob(helper,process.execPath,["--eval","process.exit(0)"],{cwd:path.dirname(helper),timeoutMs:3000});
+    // Exercise the actual provider, not just executable presence. Restrictive
+    // parent jobs, disabled user namespaces or unavailable pidfd fail closed.
+    const probe=launchNativeJob(helper,process.execPath,["--eval","process.exit(0)"],{cwd:path.dirname(helper),timeoutMs:3000,platform});
     const result=await probe.completion;
     if(!result.treeStopped||result.reason!=="exited"||result.exitCode!==0)return null;
-    if(recoveryDirectory!==undefined)await recoveryFolder(recoveryDirectory);
+    if(recoveryDirectory!==undefined)await recoveryFolder(recoveryDirectory,platform);
     return Object.freeze({
-      prepare:recoveryDirectory?()=>prepareNativeRecovery(recoveryDirectory):null,
-      recover:recoveryDirectory?recovery=>reconcileNativeJob(helper,recoveryDirectory,recovery):null,
-      discard:recoveryDirectory?recovery=>discardNativeRecovery(recoveryDirectory,recovery):null,
+      containment:provider.containment,
+      prepare:recoveryDirectory?()=>prepareNativeRecovery(recoveryDirectory,{platform}):null,
+      recover:recoveryDirectory?recovery=>reconcileNativeJob(helper,recoveryDirectory,recovery,{platform}):null,
+      discard:recoveryDirectory?recovery=>discardNativeRecovery(recoveryDirectory,recovery,platform):null,
       async launch(command,cwd,timeoutMs,recovery){
         validateCommand(command);
-        // Preserve command semantics, avoid a second shell and shell quoting.
-        const script="[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); "+command;
-        const encoded=Buffer.from(script,"utf16le").toString("base64");
-        const recoveryFile=recovery?await guardPath(recoveryDirectory,recovery):undefined;
-        return launchNativeJob(helper,shell,["-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",encoded],{cwd,timeoutMs,guardPath:recoveryFile});
+        // Windows uses an ASCII encoded envelope; POSIX argv carries the exact
+        // UTF-8 command once. Payload stdin is /dev/null in both providers.
+        const args=platform==="win32"?["-NoLogo","-NoProfile","-NonInteractive","-OutputFormat","Text","-Command",powerShellUtf8Script(command)]:["-c",command];
+        const recoveryFile=recovery?await guardPath(recoveryDirectory,recovery,platform):undefined;
+        return launchNativeJob(helper,shell,args,{cwd,timeoutMs,guardPath:recoveryFile,platform});
       }
     });
   }catch{return null;}

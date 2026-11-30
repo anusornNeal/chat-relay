@@ -18,6 +18,16 @@
     if(previous?.fingerprint===fingerprint)return previous.key;
     const key=crypto.randomUUID();requestKeys.set(action,{fingerprint,key});return key;
   }
+  function shortTaskHint(id:string){
+    if(id.length<=8)return id;
+    let hash=0x811c9dc5;
+    for(let index=0;index<id.length;index++)hash=Math.imul(hash^id.charCodeAt(index),0x01000193);
+    return "…"+id.slice(-8)+"·"+(hash>>>0).toString(16).padStart(8,"0");
+  }
+  function taskHint(id:string){
+    const hint=shortTaskHint(id);
+    return (view.snapshot?.sessions??[]).some(s=>s.taskSessionId!==id&&shortTaskHint(s.taskSessionId)===hint)?id:hint;
+  }
   function available(action:string){return view.connection==="connected"&&view.snapshot?.commands?.[action]?.available===true&&!view.busy;}
   function reason(action:string){return view.snapshot?.commands?.[action]?.reason??"Unavailable from this host";}
   function scheduleRefresh(){
@@ -55,17 +65,18 @@
   async function createSession(event:SubmitEvent){
     event.preventDefault();const input={title:title.trim(),...(project.trim()?{projectKey:project.trim()}:{})};
     const result=await model?.act("session.create",{...input,idempotencyKey:requestKey("session.create",input)});
-    if(result?.acknowledged){requestKeys.delete("session.create");showCreate=false;title="";showWorkspace=true;showDetail=true;}
+    if(result?.acknowledged){requestKeys.delete("session.create");if(view.selectedId===result.session?.taskSessionId){showCreate=false;title="";showWorkspace=true;showDetail=true;}}
   }
   async function sessionAction(action:"session.resume"|"session.new-attempt"){
     if(!selected)return;const input={taskSessionId:selected.taskSessionId};
     const result=await model?.act(action,{...input,idempotencyKey:requestKey(action,input)});
-    if(result?.acknowledged){requestKeys.delete(action);chosenJob="";showWorkspace=action==="session.new-attempt";showDetail=true;}
+    if(result?.acknowledged){requestKeys.delete(action);if(view.selectedId===result.session?.taskSessionId){chosenJob="";showWorkspace=action==="session.new-attempt";showDetail=true;}}
   }
   async function bindWorkspace(event:SubmitEvent){
     event.preventDefault();if(!selected)return;
     const input={taskSessionId:selected.taskSessionId,kind,...(kind==="git"?{mode,repoPath:repoPath.trim(),...(mode==="shared"?{sharedPath:sharedPath.trim()}:{}),...(mode==="isolated"&&baseRef.trim()?{baseRef:baseRef.trim()}:{})}:kind==="artifact"?{mode:"isolated",artifactRoot:artifactRoot.trim()}:{mode:"none"})};
-    if(await model?.act("workspace.ensure",input))showWorkspace=false;
+    const result=await model?.act("workspace.ensure",input);
+    if(result&&view.selectedId===input.taskSessionId)showWorkspace=false;
   }
   function pickTab(tab:string){model?.setTab(tab);if(tab==="Output"&&job&&available("job.output"))void model?.loadOutput(job.jobId,{reset:true});}
 </script>
@@ -74,7 +85,7 @@
     <div><strong>Relay Full</strong><small>Local companion {fixture?"· fixture":""}</small></div>
     <button onclick={()=>model?.refresh()} disabled={view.loading||view.busy||!model} aria-label="Refresh host snapshot">{view.loading?"Refreshing…":"Refresh"}</button>
   </header>
-  <div class="connection" class:offline={view.connection!=="connected"} role="status"><span class="dot"></span>{view.connection==="connected"?"Host connected":view.connection==="connecting"?"Connecting":"Disconnected · stale data"}</div>
+  <div class="connection" class:offline={view.connection!=="connected"} role="status"><span class="dot"></span>{view.connection==="connected"?"Host connected":view.connection==="connecting"?"Connecting":view.connection==="denied"?"Access unavailable · data cleared":"Disconnected · stale data"}</div>
   {#if view.error}<p class="error" role="alert">{view.error}</p>{/if}
   {#if view.gap}<p class="error" role="status">Event gap detected · refreshing snapshot.</p>{/if}
   {#if view.actionError}<p class="error" role="alert">{view.actionError}</p>{/if}
@@ -93,7 +104,7 @@
     <div class="session-list">
       {#each visibleSessions as session (session.taskSessionId)}
         <button class="session" class:active={view.selectedId===session.taskSessionId} aria-pressed={view.selectedId===session.taskSessionId} onclick={()=>select(session.taskSessionId)}>
-          <span>{session.title}</span><small>{session.project||"No project"} · {session.status}</small>
+          <span>[{taskHint(session.taskSessionId)}] {session.title}</span><small>{session.project||"No project"} · {session.status}</small>
         </button>
       {:else}<p class="muted">{search?"No matches on this page.":view.snapshot?"No sessions available.":"Loading sessions…"}</p>{/each}
     </div>
@@ -102,6 +113,7 @@
   <section class="detail" aria-label="Session details" aria-busy={view.loading}>
     {#if selected}
       <div class="section-heading"><h2>{selected.title}</h2><button class="compact" onclick={()=>{showDetail=!showDetail;}} aria-expanded={showDetail}>{showDetail?"Hide":"Details"}</button></div>
+      <small class="code">Task ID: {selected.taskSessionId}</small>
       <small>{selected.project||"No project"} · {selected.status}</small>
       <div class="actions">
         <button disabled={!available("session.resume")} title={reason("session.resume")} onclick={()=>sessionAction("session.resume")}>Resume</button>
@@ -159,6 +171,7 @@
               <small>Output is bounded; common credential patterns are redacted.</small>
             {/if}
             {#if selected.detailPartial}<small class="error">Some detail is omitted by the bounded projection.</small>{/if}
+            {#if selected.historyGap}<small class="error">Session history has a retention gap; the current snapshot does not reconstruct missing events.</small>{/if}
           </div>
         {/if}
       {/if}

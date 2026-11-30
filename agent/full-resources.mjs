@@ -4,6 +4,7 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { validateSessionIdentity, validateResourceClaim } from "../packages/full-contracts/index.mjs";
+import { validNativeRecovery } from "../packages/full-contracts/native-job.mjs";
 
 const priorityValue = Object.freeze({ background: 0, task: 1, interactive: 2 });
 const modeValue = Object.freeze({ read: 0, write: 1, exclusive: 2 });
@@ -177,7 +178,7 @@ export class FullResourceAdmission {
       },
       recordContainment: descriptor => {
         const item=assert();
-        if(!item.retained||item.process||item.containment||descriptor?.protocol!=="windows-job-guard-v1"||typeof descriptor.token!=="string"||!/^[a-f0-9]{64}$/.test(descriptor.token)||Object.keys(descriptor).length!==2)throw error("full_invalid_job_containment");
+        if(!item.retained||item.process||item.containment||!validNativeRecovery(descriptor))throw error("full_invalid_job_containment");
         item.containment=Object.freeze({...descriptor});
       },
       recordProcess: identity => {

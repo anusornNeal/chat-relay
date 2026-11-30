@@ -1,4 +1,4 @@
-import {jobSucceeded,validateEvidence} from "../../../full-contracts/index.mjs";
+import {jobSucceeded,jobIsSettled,validateEvidence} from "../../../full-contracts/index.mjs";
 import {normalizeTaskRuntime,identifier,requireStore,StoreError} from "../session/metadata.mjs";
 
 const EMPTY=()=>({version:1,phase:null,planRevision:0,steps:[],changes:[]});
@@ -157,7 +157,7 @@ export function createTaskRuntime({store,now=()=>new Date().toISOString(),cancel
     check(step.outcomeKind==="observed-job","full_authoritative_job_required");
     const target=store.cancellationTarget({...scope,jobId:step.jobId});
     check(target.attemptId===step.attemptId,"full_task_job_attempt_mismatch");
-    if(["exited","cancelled"].includes(target.state))return {requested:false,view:read(scope)};
+    if(jobIsSettled(target))return {requested:false,view:read(scope)};
     // No claim release or synthetic completion; the actual trusted producer
     // emits cancel-requested/stop-confirmed/unknown results independently.
     await cancelJob({...scope,jobId:target.jobId,attemptId:target.attemptId,ownerEpoch:target.ownerEpoch});

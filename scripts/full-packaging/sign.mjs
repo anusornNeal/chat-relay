@@ -6,6 +6,7 @@ import {pathToFileURL,fileURLToPath} from "node:url";
 import {execFileSync} from "node:child_process";
 import {digest,verifySignedManifest,MAX_MANIFEST_BYTES,MAX_ARTIFACT_BYTES} from "../../cli/mod-manifest.mjs";
 import {readArchive} from "../../cli/mod-cache.mjs";
+import {checkNativeArchive} from "./pack.mjs";
 import {REMOTE_FULL_CAPABILITIES} from "../../packages/full-contracts/remote-session.mjs";
 
 // Signing is explicit and offline. This neither uploads nor approves a release.
@@ -37,7 +38,9 @@ export async function signCandidate({candidate,keyFile,keyId,expectedCommit,outp
     fingerprints.push([name,digest(entry.data)]);
   }
   if(digest(Buffer.from(JSON.stringify(fingerprints)))!==raw.metadata.sourceFingerprint)throw Error("candidate_source_fingerprint_mismatch");
-  for(const [name,expected] of Object.entries(raw.metadata.binaries??{}))if(!packed.records.has(name)||digest(packed.records.get(name).data)!==expected)throw Error("candidate_binary_fingerprint_mismatch");
+  // Target/native executability and capability closure are checked before the
+  // signing key is read, without executing any candidate code or native file.
+  checkNativeArchive(raw,packed);
   const secret=await read(path.resolve(keyFile),16384);
   let privateKey;try{privateKey=createPrivateKey(secret);}finally{secret.fill(0);}
   if(privateKey.asymmetricKeyType!=="ed25519")throw Error("ed25519_required");

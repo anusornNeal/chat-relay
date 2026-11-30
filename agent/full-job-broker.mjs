@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from "node:crypto";
 import {performance} from "node:perf_hooks";
-import {FullContractError} from "../packages/full-contracts/index.mjs";
+import {FullContractError,jobIsSettled} from "../packages/full-contracts/index.mjs";
 import {JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION} from "../packages/full-contracts/remote-session.mjs";
 import {createNativeJobProvider,verificationEnvironment} from "./full-native-job.mjs";
 import {validateCommand} from "./terminal-manager.mjs";
@@ -74,11 +74,12 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     // replay of the command, only observation of the durable journal.
     await refresh(entry);
     const reason=entry.proof.reason;
-    const event=reason==="exited"?sequence(entry,"exited",{exitCode:entry.proof.exitCode}):sequence(entry,"cancelled",{stopConfirmed:true,stopReason:reason});
+    const event=reason==="exited"?sequence(entry,"exited",{exitCode:entry.proof.exitCode}):
+      reason==="outcome-unknown"?sequence(entry,"outcome-unknown",{stopConfirmed:true}):sequence(entry,"cancelled",{stopConfirmed:true,stopReason:reason});
     // Containment is already proved; an unavailable/revoked workspace
     // observation cannot turn a stopped process into an unresolved one.
     let verifiedRoot=null;
-    if(entry.job.verification&&!entry.knownAbsent){
+    if(entry.job.verification&&!entry.knownAbsent&&reason!=="outcome-unknown"){
       try{
         const parsed={input:entry.invocation.input,principal:entry.invocation.principal,operation:entry.invocation.operation};
         const binding=await workspaceFor(entry.invocation,parsed);
@@ -177,7 +178,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       // A lost reservation/finalization ACK may correspond to no durable job
       // or an already committed terminal job. Observe it; never replay launch.
       const job=await host.request(JOB_BROKER_OPERATION,{invocation:entry.invocation,kind:"lookup",jobId:entry.jobId},{taskSessionId:entry.owner.taskSessionId,timeoutMs:8000});
-      if(job&&(!["exited","cancelled"].includes(job.state)||job.attemptId!==entry.attemptId||job.ownerEpoch!==entry.ownerEpoch))continue;
+      if(job&&(!jobIsSettled(job)||job.attemptId!==entry.attemptId||job.ownerEpoch!==entry.ownerEpoch))continue;
       if(!job&&!entry.knownAbsent)continue;
       if(performance.now()>=deadline)break;
       await serial(entry,async()=>{
@@ -240,7 +241,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
         await entry.done;throw error;
       }
       await observe(entry);
-      return {disposition:"accepted",job:publicJob(entry.job),containment:"windows-job-object",scope:"bound-cwd-not-sandbox"};
+      return {disposition:"accepted",job:publicJob(entry.job),containment:native.containment,scope:"bound-cwd-not-sandbox"};
     },{owner,ownerEpoch:host.ownerEpoch,attemptId,claims,priority:"task",dependenciesReady:true});
   }
   async function dispatch(invocation,parsed){
@@ -264,12 +265,12 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       return {job:publicJob(job),...(output?.native&&sameOwner(output.owner,owner)?{outputAvailable:true,...output.native.read(input.afterSeq??0)}:{outputAvailable:false,chunks:[],nextSeq:0})};
     }
     if(operation==="full.job.reconcile"){
-      if(!entry&&job.requestFingerprint&&["exited","cancelled"].includes(job.state))return {released:true,job:publicJob(job)};
+      if(!entry&&job.requestFingerprint&&jobIsSettled(job))return {released:true,job:publicJob(job)};
       if(native.recover&&job.recovery&&(!entry||!entry.proof?.treeStopped)){
         const result=await recoverRecord({...owner,jobId:job.jobId,attemptId:job.attemptId,ownerEpoch:job.ownerEpoch,recovery:job.recovery});
         if(result.released){await refreshRecoveryGate();return {released:true,job:publicJob(result.job)};}
       }
-      if(!entry){check(job.requestFingerprint&&["exited","cancelled"].includes(job.state),"full_job_reconciliation_required");return {released:true,job:publicJob(job)};}
+      if(!entry){check(job.requestFingerprint&&jobIsSettled(job),"full_job_reconciliation_required");return {released:true,job:publicJob(job)};}
       check(sameOwner(entry.owner,owner)&&entry.proof?.treeStopped,"full_job_reconciliation_required");
       return serial(entry,async()=>{
         if(!active.has(entry.jobId))return {released:true,job:publicJob(entry.job)};
@@ -279,10 +280,10 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       });
     }
     check(operation==="full.job.cancel","full_capability_unavailable");
-    if(["exited","cancelled"].includes(job.state))return {job:publicJob(job),requested:false};
+    if(jobIsSettled(job))return {job:publicJob(job),requested:false};
     check(entry?.native&&sameOwner(entry.owner,owner),"full_job_reconciliation_required");
     return serial(entry,async()=>{
-      if(["exited","cancelled"].includes(entry.job.state))return {job:publicJob(entry.job),requested:false};
+      if(jobIsSettled(entry.job))return {job:publicJob(entry.job),requested:false};
       try{if(entry.job.state!=="cancel-requested"&&entry.job.state!=="outcome-unknown")await update(entry,"cancel-requested",invocation);}
       finally{entry.native.cancel();}
       return {job:publicJob(entry.job),requested:true,stopConfirmed:false};

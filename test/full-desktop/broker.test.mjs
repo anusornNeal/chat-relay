@@ -81,6 +81,33 @@ test("owned output is bounded and common credentials spanning chunks are redacte
   assert.equal(redactPresentationText("x".repeat(11999)+"😀").isWellFormed(),true,"display truncation must not emit an unpaired UTF-16 surrogate to the native JSON reader");
 });
 
+
+test("stopped-unknown proof affects active-job selection and cancel ACK without claiming success",async()=>{
+  let stopped=false,effects=0;
+  const unknown=()=>({jobId:"unknown-job",state:"outcome-unknown",...(stopped?{stopConfirmed:true}:{})});
+  const service=createDesktopService({principal,allowTerminal:true,dispatch:async invocation=>{
+    effects++;
+    if(invocation.operation==="full.session.list")return {ok:true,result:{items:[{taskSessionId:"s-a",title:"Task",status:"active"}],next:null}};
+    if(invocation.operation==="full.session.snapshot")return {ok:true,result:{session:{taskSessionId:"s-a",title:"Task",status:"active",facts:{}},jobs:[unknown(),{jobId:"live-job",state:"running"}]}};
+    assert.equal(invocation.operation,"full.job.cancel");return {ok:true,result:{job:unknown(),requested:!stopped}};
+  }});
+  let view=await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:"s-a"}});
+  assert.equal(view.detail.job.jobId,"unknown-job","unknown without stop proof remains unresolved");
+  let cancelled=await service.command({action:"job.cancel",input:{taskSessionId:"s-a",jobId:"unknown-job"}});
+  assert.equal(cancelled.stopConfirmed,false);assert.equal(cancelled.job.state,"outcome-unknown");
+  stopped=true;
+  view=await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:"s-a"}});
+  assert.equal(view.detail.job.jobId,"live-job","confirmed stopped unknown must not hide the live job");
+  assert.equal(view.detail.jobs[0].state,"outcome-unknown");
+  assert.equal(Object.hasOwn(view.detail.jobs[0],"stopConfirmed"),false,"private proof flag is not added to the GUI job schema");
+  cancelled=await service.command({action:"job.cancel",input:{taskSessionId:"s-a",jobId:"unknown-job"}});
+  assert.equal(cancelled.stopConfirmed,true);assert.equal(cancelled.job.state,"outcome-unknown");
+  assert.equal(cancelled.job.exitCode,null);
+  const before=effects;
+  await assert.rejects(service.command({action:"job.cancel",input:{taskSessionId:"s-a",jobId:"unknown-job",stopConfirmed:true}}),/full_invalid_presentation_input/);
+  assert.equal(effects,before,"caller-supplied stop proof is never dispatched");
+});
+
 test("snapshot and output reads cannot create an invalidation feedback loop",()=>{
   const service=createDesktopService({principal,dispatch:async()=>({ok:true,result:{}})});
   for(const operation of ["full.session.list","full.session.snapshot","full.job.read"])assert.equal(service.completed({principal,operation,input:{taskSessionId:"s-a"}},{ok:true}),false);

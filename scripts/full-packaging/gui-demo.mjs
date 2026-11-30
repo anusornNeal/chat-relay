@@ -21,7 +21,7 @@ import {processTreeSnapshot} from "../../scripts/full-packaging/performance-proc
 if(process.argv[2]==="--control"){
   const directory=path.resolve(process.argv[3]??""),action=process.argv[4];
   const actions=["inspect","start-cancel-job","verify-cancelled","start-continuity-job","verify-window-closed","reopen-gui","await-complete",
-    "start-legacy-job","verify-legacy-window-closed","reopen-legacy-gui","complete-legacy-job","restart-runtime","verify-artifact-gui","seed-navigation","finish","abort"];
+    "start-legacy-job","verify-legacy-window-closed","reopen-legacy-gui","complete-legacy-job","restart-runtime","verify-artifact-gui","seed-navigation","seed-selection","verify-selection","verify-shared-gui","finish","abort"];
   assert.ok(path.basename(directory)==="commands"&&actions.includes(action),"Use the emitted commands directory and a declared action");
   const stat=await fs.lstat(directory);assert.ok(stat.isDirectory()&&!stat.isSymbolicLink());
   const input={action,...(action==="finish"?{uiObserved:(process.argv[5]??"").split(",").filter(Boolean)}:{})};
@@ -43,6 +43,8 @@ assert.ok(process.argv[2],"GUI candidate directory required");
 const repo=fileURLToPath(new URL("../../",import.meta.url));
 const candidate=path.resolve(process.argv[2]),args=process.argv.slice(3);
 const option=name=>{const index=args.indexOf(name);return index<0?null:args[index+1];};
+const scenario=option("--scenario")??"full";
+assert.ok(["full","selection"].includes(scenario),"scenario must be full or selection");
 const maximumMs=Number(option("--minutes")??20)*60000;
 assert.ok(Number.isSafeInteger(maximumMs)&&maximumMs>=120000&&maximumMs<=1800000);
 const baseDirectory=path.join(repo,".workspace","p0-verification");
@@ -57,7 +59,7 @@ const title="GUI live P0",projectKey="gui-live-p0";
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const alive=child=>child&&child.exitCode===null&&child.signalCode===null;
 const id=value=>typeof value==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
-const report={kind:"actual-loopback-cli-gui-live",version:2,runId,startedAt:new Date().toISOString(),status:"starting",
+const report={kind:"actual-loopback-cli-gui-live",version:3,scenario,runId,startedAt:new Date().toISOString(),status:"starting",
   candidate:{mode:"gui",ephemeralTestTrust:true},requests:{mcp:{},direct:{}},checks:{},jobs:{},commands:[],
   limitations:["This fixture uses a newly spawned loopback Worker and ephemeral credentials, not production.",
     "UI appearance, focus and restored visible selection require the separate desktop observer.",
@@ -252,14 +254,86 @@ async function launchJob(which){
   report.jobs[which].outputStarted=(output.chunks??[]).some(chunk=>chunk.text?.includes("gui job started"));
   return running;
 }
-async function selectionState(){
+async function selectionState(expectedTaskSessionId=taskSessionId){
   const raw=await fs.readFile(path.join(stateDirectory,"gui-selection.json"),"utf8");assert.ok(Buffer.byteLength(raw)<2048);
   const state=JSON.parse(raw);
   const scope=createHash("sha256").update(JSON.stringify([creds.user.id,config.agentId])).digest("hex").slice(0,32);
-  assert.equal(state.scope,scope);assert.equal(state.selected,taskSessionId);
+  assert.equal(state.scope,scope);assert.equal(state.selected,expectedTaskSessionId);
   return {scopeMatches:true,selectedTaskMatches:true,tab:Number.isInteger(state.tab)?state.tab:null};
 }
+function selectionRows(){
+  const db=new DatabaseSync(dbFile,{readOnly:true});
+  try{return report.selection.ids.map(taskSessionId=>({
+    taskSessionId,
+    bindings:db.prepare("SELECT count(*) AS n FROM bindings WHERE session_id=?").get(taskSessionId).n,
+    jobs:db.prepare("SELECT count(*) AS n FROM jobs WHERE session_id=?").get(taskSessionId).n,
+    history:db.prepare("SELECT count(*) AS n FROM history WHERE session_id=?").get(taskSessionId).n,
+    workspaces:db.prepare("SELECT count(*) AS n FROM workspaces WHERE session_id=?").get(taskSessionId).n,
+    guiResumeRequests:db.prepare("SELECT count(*) AS n FROM requests WHERE session_id=? AND request_key LIKE 'gui-%'").get(taskSessionId).n
+  }));}finally{db.close();}
+}
+async function selectionCommand(action){
+  if(action==="seed-selection"){
+    assert.ok(!report.selection,"selection fixture already seeded; use the recorded IDs instead of creating duplicates");
+    const ids=[];
+    for(let index=0;index<2;index++){
+      const created=await full("full.session.ensure",{intent:"create",title:"GUI duplicate P0",projectKey:"gui-duplicate-p0",idempotencyKey:"selection-seed-"+index});
+      assert.equal(created.acknowledged,true);ids.push(created.session.taskSessionId);
+    }
+    assert.notEqual(ids[0],ids[1]);
+    const hinted=await full("full.session.ensure",{intent:"ensure",title:"GUI duplicate P0",projectKey:"gui-duplicate-p0",idempotencyKey:"selection-ambiguous"});
+    assert.equal(hinted.acknowledged,false);assert.equal(hinted.disposition,"choose-session");
+    assert.deepEqual(new Set(hinted.candidates.map(item=>item.taskSessionId)),new Set(ids));
+    const sharedPath=path.join(allowed,".workspace","shared","gui-selected");
+    await fs.mkdir(path.dirname(sharedPath),{recursive:true});
+    execFileSync("git",["-C",allowed,"worktree","add","-b","gui-shared",sharedPath],{stdio:"ignore",windowsHide:true});
+    report.selection={ids,expectedResumeTaskId:ids[1],ambiguousDisposition:hinted.disposition,sharedPath};
+    const before=selectionRows();
+    const launched=await direct({action:"terminal.start",cwd:allowed,command:"[Console]::WriteLine('unassigned GUI selection fixture')"});
+    assert.ok(launched.sessionId);
+    const terminal=await waitFor("unassigned Core terminal completion",async()=>{
+      const value=await direct({action:"terminal.read.compact",sessionId:launched.sessionId,afterSeq:0,maxChars:1000,outputMode:"tail",outputChars:1000,waitMs:0});
+      return value.status==="exited"?value:null;
+    },15000);
+    assert.equal(terminal.exitCode,0);
+    assert.deepEqual(selectionRows(),before,"unscoped terminal activity must not enter either same-title session");
+    report.selection.baseline=before;report.selection.unassignedTerminal={sessionId:launched.sessionId,status:terminal.status,exitCode:terminal.exitCode};
+    report.checks.ambiguousHintRequiresChoice=true;
+    return {ids,expectedResumeTaskId:ids[1],title:"GUI duplicate P0",projectKey:"gui-duplicate-p0",sharedPath,ambiguousDisposition:"choose-session",
+      next:"Select the exact expected ID in the GUI and click Resume; then use verify-selection."};
+  }
+  assert.ok(report.selection,"seed-selection is required");
+  if(action==="verify-selection"){
+    await selectionState(report.selection.expectedResumeTaskId);
+    const rows=selectionRows(),chosen=rows.find(row=>row.taskSessionId===report.selection.expectedResumeTaskId),other=rows.find(row=>row.taskSessionId!==report.selection.expectedResumeTaskId);
+    assert.equal(chosen.guiResumeRequests,1,"one explicit Resume must be acknowledged through the native GUI");
+    assert.equal(other.guiResumeRequests,0,"same-title alternative must not receive the GUI resume");
+    assert.deepEqual(rows.map(({guiResumeRequests,...row})=>row),report.selection.baseline.map(({guiResumeRequests,...row})=>row));
+    report.checks.explicitGuiResumePersisted=true;report.checks.unassignedActivityNotAdopted=true;report.selection.afterResume=rows;
+    return {selectedTaskSessionId:chosen.taskSessionId,otherTaskSessionId:other.taskSessionId,explicitResumeRequests:1,unassignedActivityNotAdopted:true,
+      next:"Create GUI shared P0 / gui-duplicate-p0 in the GUI, choose Git / Shared checkout, enter the emitted repository and sharedPath, then save."};
+  }
+  if(action==="verify-shared-gui"){
+    assert.equal(report.checks.explicitGuiResumePersisted,true);
+    const listed=await full("full.session.list",{limit:32});
+    const matches=listed.items.filter(session=>session.title==="GUI shared P0"&&session.projectKey==="gui-duplicate-p0");
+    assert.equal(matches.length,1,"create exactly one new shared task through the GUI");
+    const sharedId=matches[0].taskSessionId;
+    assert.ok(!report.selection.ids.includes(sharedId));
+    await selectionState(sharedId);
+    const snapshot=await full("full.session.snapshot",{taskSessionId:sharedId});
+    assert.equal(snapshot.workspace?.workspaceKind,"git");assert.equal(snapshot.workspace?.mode,"shared");assert.equal(snapshot.workspace?.state,"ready");
+    const read=await full("full.workspace.read",{taskSessionId:sharedId,relativePath:"fixture.txt"});
+    assert.equal(read.content,"GUI fixture\n");assert.equal(read.provenance,"core-observed-file-read");
+    assert.deepEqual(selectionRows(),report.selection.afterResume,"shared task creation must not bind or adopt activity into either duplicate");
+    report.selection.shared={taskSessionId:sharedId,workspaceId:snapshot.workspace.workspaceId,kind:"git",mode:"shared",state:"ready"};
+    report.checks.sharedWorkspaceChosenInGui=true;
+    return {...report.selection.shared,scopedReadPassed:true,duplicateTasksUnchanged:true};
+  }
+  throw new Error("unsupported selection fixture action");
+}
 async function command(action,input){
+  if(["seed-selection","verify-selection","verify-shared-gui"].includes(action))return selectionCommand(action);
   if(action==="inspect"){
     const snapshot=await selected(),diagnostics=await full("full.diagnostics.snapshot",{taskSessionId});
     return {taskSessionId,revision:snapshot.session.revision,workspace:report.session,jobCount:snapshot.jobs?.length??0,gates:diagnostics.gates,
@@ -383,12 +457,17 @@ async function command(action,input){
     return {seeded:36,visiblePage:page.items.length,hasNext:true};
   }
   if(action==="finish"){
-    assert.ok(["sessionCreatedInGui","isolatedWorkspaceBoundInGui","cancelConfirmed","windowClosedWhileOwnedJobRunning","sameCoreDuringWindowClose",
+    const lifecycleChecks=["sessionCreatedInGui","isolatedWorkspaceBoundInGui","cancelConfirmed","windowClosedWhileOwnedJobRunning","sameCoreDuringWindowClose",
       "sameHostDuringWindowClose","windowReopenedWhileOwnedJobRunning","sameCoreDuringWindowReopen","sameHostDuringWindowReopen",
       "ownedJobCompletedAfterClose","noJobReplay","durableEvidenceRecorded","selectionFilePreserved","legacyStartedWithGui",
-      "legacySurvivedWindowClose","legacyControlRemainedUsable","legacyReopenedWhileRunning","legacyCompletedAfterReopen"].every(key=>report.checks[key]===true),"required observed checks remain incomplete");
-    const requiredObservations=["create","bind","running","output","cancel","normal-close","reopened-active","restored-selection","evidence","legacy-reopened"];
-    const allowedObservations=[...requiredObservations,"empty","save-failure","keyboard","paging","search","redaction","maximized-layout","artifact"];
+      "legacySurvivedWindowClose","legacyControlRemainedUsable","legacyReopenedWhileRunning","legacyCompletedAfterReopen"];
+    const selectionChecks=["ambiguousHintRequiresChoice","explicitGuiResumePersisted","unassignedActivityNotAdopted","sharedWorkspaceChosenInGui"];
+    const requiredChecks=scenario==="selection"?selectionChecks:report.selection?[...lifecycleChecks,...selectionChecks]:lifecycleChecks;
+    assert.ok(requiredChecks.every(key=>report.checks[key]===true),"required observed checks remain incomplete");
+    const lifecycleObservations=["create","bind","running","output","cancel","normal-close","reopened-active","restored-selection","evidence","legacy-reopened"];
+    const selectionObservations=["ambiguous-selection","shared-workspace","unassigned-isolation"];
+    const requiredObservations=scenario==="selection"?selectionObservations:report.selection?[...lifecycleObservations,...selectionObservations]:lifecycleObservations;
+    const allowedObservations=[...new Set([...requiredObservations,"empty","save-failure","keyboard","paging","search","redaction","maximized-layout","artifact"])];
     assert.ok(Array.isArray(input.uiObserved)&&input.uiObserved.length<=allowedObservations.length&&input.uiObserved.every(value=>allowedObservations.includes(value)));
     assert.ok(requiredObservations.every(value=>input.uiObserved.includes(value)),"desktop observer must confirm each required UI outcome");
     report.uiObservation={source:"separate desktop observer, explicitly reported",checks:[...input.uiObserved]};
@@ -439,7 +518,7 @@ try{
   stateDirectory=fullStateDirectory(home,config);dbFile=path.join(stateDirectory,"sessions.sqlite");
   step="gui-launch";report.initialProcesses=await launch();
   assert.equal((await full("full.session.list",{limit:32})).items.length,0,"new fixture starts without precreated sessions");
-  report.instructions={title,projectKey,repositoryPath:allowed,artifactDirectoryPath:artifactDirectory,workspaceMode:"isolated",commandDirectory:commands,responseDirectory:responses};
+  report.instructions={scenario,title,projectKey,repositoryPath:allowed,artifactDirectoryPath:artifactDirectory,workspaceMode:"isolated",commandDirectory:commands,responseDirectory:responses};
   report.status="awaiting-ui";await saveReport();
   console.log(JSON.stringify({ready:true,reportFile:output,...report.instructions,...report.initialProcesses}));
   watcher=watch(commands,notify);watcher.on("error",()=>{quit=true;notify();});

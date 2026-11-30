@@ -140,7 +140,11 @@ public static class ChatRelayNative {
   }
 
   public static bool UnicodeText(string text) {
-    foreach (char c in text) {
+    for (int index = 0; index < text.Length; index++) {
+      char c = text[index];
+      // Win32 Edit treats CR and LF as separate line breaks. A CRLF pair is
+      // one logical newline; retain lone CR/LF and all other UTF-16 units.
+      if (c == '\r' && index + 1 < text.Length && text[index + 1] == '\n') index++;
       var inputs = new INPUT[2];
       inputs[0].type = INPUT_KEYBOARD;
       inputs[0].U.ki.wScan = c;
@@ -566,24 +570,35 @@ function Invoke-Operation([string]$Operation, $Payload) {
   }
 }
 
-while (($line = [Console]::In.ReadLine()) -ne $null) {
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+# JSON is UTF-8 in both directions. Console.In/Out otherwise use the inherited
+# OEM code page on Windows PowerShell 5.1, even when their handles are pipes.
+# Dedicated streams also avoid changing the surrounding console's code page.
+$transportEncoding = [System.Text.UTF8Encoding]::new($false)
+$transportInput = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $transportEncoding, $false)
+$transportOutput = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $transportEncoding)
+try {
+  while (($line = $transportInput.ReadLine()) -ne $null) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
 
-  $id = $null
-  $result = $null
-  try {
-    $request = $line | ConvertFrom-Json
-    $id = [string]$request.id
-    $result = Invoke-Operation ([string]$request.operation) $request.args
-  } catch {
-    $result = Result-Error "desktop_worker_error"
+    $id = $null
+    $result = $null
+    try {
+      $request = $line | ConvertFrom-Json
+      $id = [string]$request.id
+      $result = Invoke-Operation ([string]$request.operation) $request.args
+    } catch {
+      $result = Result-Error "desktop_worker_error"
+    }
+
+    $response = [pscustomobject]@{
+      id = $id
+      result = $result
+    }
+
+    $transportOutput.WriteLine(($response | ConvertTo-Json -Compress -Depth 10))
+    $transportOutput.Flush()
   }
-
-  $response = [pscustomobject]@{
-    id = $id
-    result = $result
-  }
-
-  [Console]::Out.WriteLine(($response | ConvertTo-Json -Compress -Depth 10))
-  [Console]::Out.Flush()
+} finally {
+  $transportInput.Dispose()
+  $transportOutput.Dispose()
 }

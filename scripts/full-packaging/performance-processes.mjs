@@ -30,7 +30,13 @@ async function processRows(){
       const batch=await Promise.all(names.slice(offset,offset+32).map(async name=>{
         try{
           const raw=await fs.readFile("/proc/"+name+"/stat","utf8"),fields=raw.slice(raw.lastIndexOf(")")+2).trim().split(/\s+/);
-          return {pid:Number(name),ppid:Number(fields[1]),birth:fields[19],
+          // Kernel comm is a mutable thread name (for example Node MainThread).
+          // One extra readlink stays inside the existing 32-row observer bound;
+          // retain only its basename, and keep valid counters if access fails.
+          let imageName=null;
+          try{imageName=path.basename(await fs.readlink("/proc/"+name+"/exe"));}catch{}
+          // PID plus birth remain the identity used by snapshot comparisons.
+          return {pid:Number(name),ppid:Number(fields[1]),birth:fields[19],imageName,
             cpuMs:(Number(fields[11])+Number(fields[12]))/linuxUnits.ticks*1000,
             rssBytes:Number(fields[21])*linuxUnits.page,privateBytes:null};
         }catch{return null;}

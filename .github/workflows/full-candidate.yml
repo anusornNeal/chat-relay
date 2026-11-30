@@ -13,6 +13,7 @@ on:
       - 'package*.json'
       - 'scripts/full-packaging/**'
       - 'test/full-*/**'
+      - 'test/windows-unicode-transport.test.mjs'
       - '.github/workflows/full-candidate.yml'
 permissions:
   contents: read
@@ -52,12 +53,15 @@ jobs:
         run: npm run build
       - name: Build native executable
         run: cargo build --locked --release --manifest-path apps/full-desktop/src-tauri/Cargo.toml
+      - name: Windows terminal Unicode regression
+        if: runner.os == 'Windows'
+        run: node --test --test-concurrency=1 test/windows-unicode-transport.test.mjs
       - name: Candidate artifact smoke
         shell: bash
         run: |
           binary=apps/full-desktop/src-tauri/target/release/chat-relay-full-desktop
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
-          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs test/full-resources/native-job.test.mjs
+          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs test/full-resources/native-job.test.mjs test/full-resources/linux-native-job.test.mjs test/full-resources/native-outcome.test.mjs test/full-integration/linux-native-broker.test.mjs
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode headless
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode gui --binary "$binary"
           for dir in full-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done
@@ -65,6 +69,9 @@ jobs:
             xvfb-run -a node scripts/full-packaging/native-smoke.mjs "$binary"
           else
             node scripts/full-packaging/native-smoke.mjs "$binary"
+          fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            node scripts/full-packaging/native-state-smoke.mjs "$binary" --output full-candidates/native-state-smoke.json
           fi
       - uses: actions/upload-artifact@v4
         with:

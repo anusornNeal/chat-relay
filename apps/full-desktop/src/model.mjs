@@ -7,7 +7,7 @@ const str=(v,n=512)=>typeof v==="string"?v.slice(0,n):"";
 const list=(v,n)=>Array.isArray(v)?v.slice(0,n):[];
 const jobStates=new Set(["accepted","running","cancel-requested","exited","cancelled","outcome-unknown"]);
 const modes=new Set(["isolated","shared","main","none"]);
-const statusSet=new Set(["pending","running","blocked","ready-for-review","completed","failed","cancelled","outcome-unknown"]);
+const statusSet=new Set(["active","pending","running","blocked","ready-for-review","completed","failed","cancelled","outcome-unknown"]);
 const validCursor=v=>v&&id(v.consumerId)&&id(v.producerEpoch)&&Number.isSafeInteger(v.sequence)&&v.sequence>=0;
 const ACTIONS=["session.create","session.resume","session.new-attempt","workspace.ensure","job.output","job.cancel"];
 export const LIMITS=Object.freeze({sessions:100,activity:100,changes:100,outputChars:12000});
@@ -21,7 +21,7 @@ function normalizeJob(job){
 }
 function normalizeSession(s){
   if(!s||!id(s.taskSessionId))return null;
-  const workspace=s.workspace&&modes.has(s.workspace.mode)?{mode:s.workspace.mode,state:["pending","ready","failed"].includes(s.workspace.state)?s.workspace.state:"unknown",label:str(s.workspace.label)}:null;
+  const workspace=s.workspace&&modes.has(s.workspace.mode)?{kind:["git","artifact","research","desktop","read-only"].includes(s.workspace.kind)?s.workspace.kind:"unknown",mode:s.workspace.mode,state:["pending","ready","failed"].includes(s.workspace.state)?s.workspace.state:"unknown",label:str(s.workspace.label)}:null;
   const activity=list(s.activity,LIMITS.activity).filter(e=>e&&id(e.requestId)).map(e=>({requestId:e.requestId,at:str(e.at,40),action:str(e.action,128),type:str(e.type,64),ok:typeof e.ok==="boolean"?e.ok:null}));
   const output=typeof s.output?.text==="string"?{text:str(s.output.text,LIMITS.outputChars),truncated:s.output.truncated===true||s.output.text.length>LIMITS.outputChars}:null;
   return {taskSessionId:s.taskSessionId,title:str(s.title,200)||s.taskSessionId,project:str(s.project,200),status:statusSet.has(s.status)?s.status:"unknown",workspace,job:normalizeJob(s.job),jobs:list(s.jobs,24).map(normalizeJob).filter(Boolean),activity,
@@ -52,11 +52,14 @@ function errorMessage(error){
   if(typeof code==="string"&&/^full_[a-z0-9_]+$/.test(code))return code.replace(/^full_/,"").replaceAll("_"," ");
   return "Action unavailable. Refresh and check the connection.";
 }
+const authorityDenied=error=>["full_presentation_permission_denied","full_desktop_authorization_unavailable"].includes(typeof error==="string"?error:error?.message);
 export function createPresentationModel({snapshot,command,notify=()=>{},restoreSelection=()=>null,rememberSelection=()=>{}}){
   let generation=0,outputGeneration=0,disposed=false;
   let state={connection:"connecting",snapshot:null,selectedId:null,tab:"Activity",error:null,loading:false,gap:false,after:"",pages:[],busy:false,actionError:null,actionNotice:null,output:null,outputLoading:false};
   const update=patch=>{if(disposed)return;state={...state,...patch};notify(state);};
   const remember=selectedId=>{if(state.snapshot?.scopeId)try{rememberSelection(state.snapshot.scopeId,selectedId);}catch{}};
+  const clearOutput=()=>{outputGeneration++;return {output:null,outputLoading:false};};
+  const denyAccess=error=>{generation++;update({connection:"denied",loading:false,snapshot:null,...clearOutput(),error:"Current access was denied. Displayed data was cleared.",actionError:errorMessage(error),actionNotice:null});};
   const api={
     get state(){return state;},
     select(value){
@@ -74,7 +77,7 @@ export function createPresentationModel({snapshot,command,notify=()=>{},restoreS
         if(disposed||request!==generation)return;
         const sameScope=next.scopeId&&next.scopeId===state.snapshot?.scopeId;
         const sameEpoch=state.snapshot?.ownerEpoch===next.ownerEpoch&&state.snapshot?.cursor.consumerId===next.cursor.consumerId;
-        if(sameEpoch&&next.cursor.sequence<state.snapshot.cursor.sequence){update({loading:false});return;}
+        if(state.snapshot?.scopeId===next.scopeId&&sameEpoch&&next.cursor.sequence<state.snapshot.cursor.sequence){update({loading:false});return;}
         let chosen=selectedId;
         const changedScope=state.snapshot&&state.snapshot.scopeId!==next.scopeId;
         if(changedScope||!sameScope&&!sameEpoch){
@@ -82,14 +85,15 @@ export function createPresentationModel({snapshot,command,notify=()=>{},restoreS
           if(next.scopeId)try{const restored=restoreSelection(next.scopeId);if(id(restored))chosen=restored;}catch{}
         }
         if(!next.scopeId&&!next.sessions.some(s=>s.taskSessionId===chosen))chosen=null;
-        update({snapshot:next,selectedId:chosen,connection:"connected",loading:false,error:null,gap:false});
+        const outputReset=changedScope||!sameEpoch||chosen!==state.selectedId?clearOutput():{};
+        update({snapshot:next,selectedId:chosen,connection:"connected",loading:false,error:null,gap:false,...outputReset,...(state.connection==="denied"?{actionError:null}:{})});
         // Explicitly restored selection is fetched under this new authenticated
         // scope; the old scope's detail is never reused.
         if(chosen&&chosen!==selectedId)await api.refresh();
       }catch(error){
         if(disposed||request!==generation)return;
-        const denied=["full_presentation_permission_denied","full_desktop_authorization_unavailable"].includes(typeof error==="string"?error:error?.message);
-        update({connection:"disconnected",loading:false,...(denied?{snapshot:null,output:null}:{}),error:denied?"Current access was denied.":"Host snapshot unavailable. Any displayed data is stale."});
+        if(authorityDenied(error))denyAccess(error);
+        else{outputGeneration++;update({connection:"disconnected",loading:false,outputLoading:false,error:"Host snapshot unavailable. Any displayed data is stale."});}
       }
     },
     async nextPage(){const next=state.snapshot?.next;if(!next||state.loading)return;update({pages:[...state.pages,state.after].slice(-100),after:next});await api.refresh();},
@@ -102,25 +106,28 @@ export function createPresentationModel({snapshot,command,notify=()=>{},restoreS
       try{
         const result=await command(action,input);
         if(disposed||scope!==state.snapshot?.scopeId)return null;
-        if(result?.session?.taskSessionId&&state.selectedId===selected)api.select(result.session.taskSessionId);
-        update({actionNotice:action==="job.cancel"?(result.stopConfirmed?"Job stop confirmed.":"Cancellation requested. Waiting for confirmed stop."):"Saved by the host."});
+        // Retain a definite ACK for idempotency-key cleanup, but never paint
+        // its notice or change selection after the user has moved elsewhere.
+        if(state.selectedId!==selected){await api.refresh();return result;}
+        if(result?.session?.taskSessionId)api.select(result.session.taskSessionId);
+        update({actionNotice:action==="job.cancel"?(result.stopConfirmed?(result.job?.state==="outcome-unknown"?"Job stop confirmed; command outcome unknown.":"Job stop confirmed."):"Cancellation requested. Waiting for confirmed stop."):"Saved by the host."});
         await api.refresh();return result;
-      }catch(error){if(!disposed){const denied=["full_presentation_permission_denied","full_desktop_authorization_unavailable"].includes(typeof error==="string"?error:error?.message);update({actionError:errorMessage(error),...(denied?{connection:"disconnected",snapshot:null,output:null}:{})});}return null;}
+      }catch(error){if(!disposed&&scope===state.snapshot?.scopeId){if(authorityDenied(error))denyAccess(error);else if(state.selectedId===selected)update({actionError:errorMessage(error)});}return null;}
       finally{update({busy:false});}
     },
     async loadOutput(jobId,{reset=false}={}){
       if(!id(jobId)||!state.selectedId||state.outputLoading||typeof command!=="function")return;
-      const taskSessionId=state.selectedId,request=++outputGeneration;
+      const taskSessionId=state.selectedId,scope=state.snapshot?.scopeId,request=++outputGeneration;
       const previous=!reset&&state.output?.jobId===jobId?state.output:null;
       update({outputLoading:true,actionError:null});
       try{
         const result=await command("job.output",{taskSessionId,jobId,afterSeq:previous?.nextSeq??0});
-        if(disposed||request!==outputGeneration||taskSessionId!==state.selectedId)return;
+        if(disposed||request!==outputGeneration||taskSessionId!==state.selectedId||scope!==state.snapshot?.scopeId)return;
         const joined=(previous?.text??"")+str(result.text,LIMITS.outputChars);
         update({output:{jobId,text:joined.slice(-LIMITS.outputChars),nextSeq:result.nextSeq??0,hasMore:result.hasMore===true,truncated:result.truncated===true||previous?.truncated===true||joined.length>LIMITS.outputChars,unavailable:result.outputAvailable!==true},outputLoading:false});
-      }catch(error){if(!disposed&&request===outputGeneration)update({outputLoading:false,actionError:errorMessage(error)});}
+      }catch(error){if(!disposed&&request===outputGeneration&&scope===state.snapshot?.scopeId){if(authorityDenied(error))denyAccess(error);else update({outputLoading:false,actionError:errorMessage(error)});}}
     },
-    disconnected(){generation++;outputGeneration++;update({connection:"disconnected",loading:false,outputLoading:false,error:"Host disconnected. Any displayed data is stale."});},
+    disconnected(){generation++;outputGeneration++;update({connection:state.connection==="denied"?"denied":"disconnected",loading:false,outputLoading:false,error:state.connection==="denied"?state.error:"Host disconnected. Any displayed data is stale."});},
     events(message){
       if(disposed||!message||message.kind!=="events")return false;
       const cursor=message.cursor,previous=state.snapshot?.cursor;

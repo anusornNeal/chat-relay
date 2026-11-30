@@ -50,6 +50,36 @@ Run seed-navigation to create 36 additional test sessions, then inspect both pag
 
 The optional restart-runtime action restarts the entire CLI only after both jobs finish and verifies persisted evidence/selection. It is a separate durability check and does not satisfy independent GUI reopening.
 
+## Explicit choice between duplicate titles
+
+For a focused acceptance run without repeating the job lifecycle, add --scenario selection:
+
+```powershell
+node scripts/full-packaging/gui-demo.mjs "<gui-candidate-directory>" --scenario selection --runtime-root "<short-writable-directory>"
+```
+
+Use seed-selection through the control helper. It creates two actual same-title/project sessions through authenticated MCP, verifies an ambiguous hint returns both candidates without choosing, and runs a short unassigned Core terminal. The response prints both full IDs, expectedResumeTaskId and sharedPath.
+
+1. Refresh the GUI, select the exact expectedResumeTaskId by its row hint and full ID in details, then click **Resume**.
+2. Run verify-selection. It checks the account-scoped selection file and the native GUI's durable request receipt for that exact session. The alternative receives no resume; the unassigned terminal creates no job, history, workspace or binding in either session.
+3. Create **GUI shared P0**, project **gui-duplicate-p0**, in the GUI. Choose **Code / Git → Shared checkout**. Paste repositoryPath and sharedPath from the fixture and save.
+4. Run verify-shared-gui. It checks the durable shared binding, a scoped read through the real Core, and that both duplicate tasks remain unchanged.
+5. Finish with **ambiguous-selection,shared-workspace,unassigned-isolation** as observations. This focused report makes no claim about the omitted lifecycle phases.
+
+The same three selection actions may also run in a full demo before seed-navigation. If started, the full finish gate requires the selection checks and observations as well.
+
+## Deterministic native rendering states
+
+```powershell
+node scripts/full-packaging/native-state-smoke.mjs "<chat-relay-full-desktop.exe>" --output .workspace/p0-verification/native-state-smoke.json
+```
+
+This separate fixture launches the actual native binary and its authenticated presentation endpoint with synthetic snapshots and command results. It drives only its own HWND controls with bounded Windows messages; no foreground desktop or physical input is required. It reads the real control text, row selection and enabled state. No extra npm dependencies or production credentials are needed.
+
+Coverage includes duplicate IDs with overlapping prefixes/suffixes, explicit selection, accepted/running/cancel-requested/failed/unknown states, stale index/history, offline versus read-only versus denied access, failed save with retained input, redacted bounded output and pruning gaps, UTF-16 display truncation, and responses from an old selection. The fixture exits the window normally and tears down its private endpoint and files.
+
+These results prove native rendering and fencing for deterministic provider inputs. They supplement actual Core integration and broker authorization tests; they do not pretend to crash real jobs, fill the disk, revoke a real account or run another operating system.
+
 ## Read-only Windows accessibility checks
 
 While the window is stable, inspect the actual OS UI Automation properties with the GUI PID emitted by the fixture or its reopen response:

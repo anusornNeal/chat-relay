@@ -6,6 +6,7 @@ import {fileURLToPath,pathToFileURL} from "node:url";
 import {parseArgs} from "node:util";
 import {FULL_PACKAGE,FULL_API_VERSION,parseManifest} from "../../packages/full-contracts/index.mjs";
 import {REMOTE_FULL_CAPABILITIES} from "../../packages/full-contracts/remote-session.mjs";
+import {nativeJobPlatform} from "../../packages/full-contracts/native-job.mjs";
 import {STORE_SCHEMA_VERSION} from "../../packages/full-runtime/src/session/schema.mjs";
 import {digest,portablePath,MAX_ARTIFACT_BYTES} from "../../cli/mod-manifest.mjs";
 import {readArchive} from "../../cli/mod-cache.mjs";
@@ -53,7 +54,7 @@ async function collect(root,relative="",result=[],budget={bytes:1024}){
     const stat=await fs.lstat(path.join(root,name));
     assert(stat.isFile()&&!stat.isSymbolicLink(),"unsafe_packaging_source");
     budget.bytes+=BLOCK+Math.ceil(stat.size/BLOCK)*BLOCK;assert(budget.bytes<=MAX_ARTIFACT_BYTES,"full_artifact_too_large");
-    result.push({name,data:await fs.readFile(path.join(root,name)),executable:name==="gui/chat-relay-full-desktop"||name==="gui/chat-relay-full-desktop.exe"||name==="native/relay-full-job.exe"});
+    result.push({name,data:await fs.readFile(path.join(root,name)),executable:name==="gui/chat-relay-full-desktop"||name==="gui/chat-relay-full-desktop.exe"||name==="native/relay-full-job.exe"||name==="native/relay-full-job"});
   }
   return result;
 }
@@ -77,13 +78,62 @@ export function checkNativeHeader(header,platform,arch){
     assert(header.toString("ascii",0,2)==="MZ"&&offset<=header.length-24&&header.toString("hex",offset,offset+4)==="50450000","invalid_native_pe");
     assert(header.readUInt16LE(offset+4)===(arch==="x64"?0x8664:0xaa64),"native_arch_mismatch");
   }else if(platform==="linux"){
-    assert(header.toString("hex",0,4)==="7f454c46"&&header[4]===2&&header[5]===1,"invalid_native_elf");
+    assert(header.toString("hex",0,4)==="7f454c46"&&header[4]===2&&header[5]===1&&header[6]===1&&[0,3].includes(header[7])&&header.readUInt32LE(20)===1&&[2,3].includes(header.readUInt16LE(16))&&header.readBigUInt64LE(24)>0n&&header.readUInt16LE(52)===64,"invalid_native_elf");
     assert(header.readUInt16LE(18)===(arch==="x64"?62:183),"native_arch_mismatch");
   }else if(platform==="darwin"){
     assert(header.readUInt32LE(0)===0xfeedfacf,"invalid_native_macho");
     assert(header.readUInt32LE(4)===(arch==="x64"?0x01000007:0x0100000c),"native_arch_mismatch");
   }else throw Error("invalid_packaging_target");
 }
+
+export function nativeJobBinary(platform){
+  const provider=nativeJobPlatform(platform);
+  return provider?"native/"+provider.helper:null;
+}
+function declaredNativeBinaries(manifest){
+  const mode=manifest.metadata?.mode;
+  assert(mode===undefined||["headless","gui"].includes(mode),"invalid_packaging_mode");
+  const names=[];
+  if(mode==="gui")names.push("gui/"+(manifest.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop"));
+  const jobs=manifest.capabilities?.includes("full.jobs")===true;
+  assert(!manifest.capabilities?.includes("full.jobs.recovery")||jobs,"native_recovery_requires_jobs");
+  if(jobs){const helper=nativeJobBinary(manifest.platform);assert(helper,"native_jobs_platform_unavailable");names.push(helper);}
+  return names;
+}
+export function checkNativeArchive(manifest,archive){
+  assert(archive?.records instanceof Map,"invalid_native_archive");
+  const expected=new Set(declaredNativeBinaries(manifest));
+  const binaries=manifest.metadata?.binaries??{};
+  assert(binaries&&typeof binaries==="object"&&!Array.isArray(binaries),"invalid_native_fingerprints");
+  for(const [name,record] of archive.records){
+    // Only explicitly declared GUI/job helpers may be executable. A helper for
+    // another target is not made safe by omitting its executable bit.
+    if(record.executable||name.startsWith("native/")||name.startsWith("gui/")){
+      assert(expected.has(name),"undeclared_native_binary");
+    }
+  }
+  for(const name of Object.keys(binaries))assert(expected.has(name),"undeclared_native_fingerprint");
+  for(const name of expected){
+    const record=archive.records.get(name);
+    assert(record&&!record.directory,"native_binary_missing");
+    assert(record.executable,"native_binary_not_executable");
+    assert(typeof binaries[name]==="string"&&digest(record.data)===binaries[name],"candidate_binary_fingerprint_mismatch");
+    checkNativeHeader(record.data,manifest.platform,manifest.arch);
+  }
+  return [...expected];
+}
+export async function checkInstalledNativeClosure(root,manifest){
+  for(const name of declaredNativeBinaries(manifest)){
+    const file=path.join(root,name),stat=await fs.lstat(file);
+    assert(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<=MAX_ARTIFACT_BYTES,"unsafe_installed_native_binary");
+    if(process.platform!=="win32")assert(Boolean(stat.mode&0o111),"native_binary_not_executable");
+    const bytes=await fs.readFile(file);
+    assert(bytes.length===stat.size,"installed_native_binary_changed");
+    assert(digest(bytes)===manifest.metadata?.binaries?.[name],"candidate_binary_fingerprint_mismatch");
+    checkNativeHeader(bytes,manifest.platform,manifest.arch);
+  }
+}
+
 async function verifyNativeBinary(file){
   const handle=await fs.open(file,"r");
   try{
@@ -132,21 +182,37 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
       const native=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
       await copyRegular(path.resolve(binary),native);await verifyNativeBinary(native);
     }else assert(!binary,"headless_must_not_include_gui");
-    // Native helper is optional and built only for the actual Windows target.
-    // It is covered by the same signed artifact digest as the runtime.
-    const nativeJobs=process.platform==="win32"&&["x64","arm64"].includes(process.arch);
+    // Helpers are built for this actual target only and covered by the signed
+    // archive. Runtime availability additionally requires the provider probe.
+    const helperName=nativeJobBinary(process.platform);
+    const nativeJobs=Boolean(helperName)&&["x64","arm64"].includes(process.arch);
+    let linuxNativeMetadata;
     if(nativeJobs){
-      const native=path.join(root,"native","relay-full-job.exe");
+      const native=path.join(root,helperName);
       await fs.mkdir(path.dirname(native),{recursive:true});
-      execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort","-C","strip=symbols",path.join(root,"packages/full-runtime/src/resources/windows-job.rs"),"-o",native],{timeout:120000,stdio:"inherit",windowsHide:true});
+      if(process.platform==="win32"){
+        execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort","-C","strip=symbols",path.join(root,"packages/full-runtime/src/resources/windows-job.rs"),"-o",native],{timeout:120000,stdio:"inherit",windowsHide:true});
+      }else{
+        const flags=["-std=c11","-O2","-Wall","-Wextra","-Werror","-D_FORTIFY_SOURCE=2","-fstack-protector-strong","-Wl,-z,relro,-z,now","-s"];
+        const compiler=(...args)=>execFileSync("gcc",args,{encoding:"utf8",timeout:10000,maxBuffer:4096}).trim();
+        const version=compiler("-dumpfullversion","-dumpversion"),target=compiler("-dumpmachine");
+        assert(/^\d+(?:\.\d+){0,3}$/.test(version)&&/^[A-Za-z0-9_.-]{1,128}$/.test(target),"invalid_native_compiler_metadata");
+        const source="packages/full-runtime/src/resources/linux-job.c";
+        execFileSync("gcc",[...flags,path.join(root,source),"-o",native],{timeout:120000,stdio:"inherit"});
+        const hostLibc=process.report?.getReport?.().header?.glibcVersionRuntime;
+        linuxNativeMetadata={binary:helperName,protocol:nativeJobPlatform(process.platform).protocol,source,compiler:{name:"gcc",version,target,flags},
+          buildHostLibc:typeof hostLibc==="string"?{name:"glibc",version:hostLibc,scope:"builder-runtime-not-minimum-compatibility"}:{name:"unknown",scope:"target-validation-required"},
+          prerequisites:["Matching target system libc","Unprivileged user, PID and private mount namespaces permitted","Private procfs mount permitted inside the owned PID namespace","Provider pidfd/namespace containment probe must pass"],staticLibc:false};
+      }
       await verifyNativeBinary(native);
     }
     const core=JSON.parse(await fs.readFile(path.join(repo,"package.json"),"utf8"));
     const sourceAfter=[];for(const name of files)sourceAfter.push([name,digest(await fs.readFile(path.join(repo,name)))]);
     assert(sourceCommit===git("rev-parse","HEAD").trim()&&sourceStatus===git("status","--porcelain","--untracked-files=normal")&&workingFingerprint===digest(Buffer.from(JSON.stringify(sourceAfter))),"source_changed_during_packaging");
     const binaries={};
-    for(const name of [...(mode==="gui"?["gui/"+(process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop")]:[]),...(nativeJobs?["native/relay-full-job.exe"]:[])])binaries[name]=digest(await fs.readFile(path.join(root,name)));
+    for(const name of [...(mode==="gui"?["gui/"+(process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop")]:[]),...(nativeJobs?[helperName]:[])])binaries[name]=digest(await fs.readFile(path.join(root,name)));
     const metadata={version:artifactVersion,sourceFingerprint,sourceFingerprintScope:"tracked-runtime-and-contracts",sourceCommit,sourceDirty:!!sourceStatus.trim(),binaries,guiSourceProvenance:mode==="gui"?"externally-built-binary-requires-build-evidence":"not-applicable",guiRenderer:mode!=="gui"?"none":process.platform==="win32"?"win32-native-controls":"tauri-webview",platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",parser:{name:"typescript",version:parser.version,integrity:lock.packages["node_modules/typescript"].integrity},prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:process.platform==="win32"?["Compatible Node.js with node:sqlite","Windows native controls"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
+    if(linuxNativeMetadata)metadata.nativeJobProvider=linuxNativeMetadata;
     await fs.writeFile(path.join(root,"release-metadata.json"),JSON.stringify(metadata,null,2)+"\n");
     await checkInstalledClosure(root);
     const archive=encodeArchive(await collect(root));
@@ -154,6 +220,8 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     // providers. All other module implementations remain private.
     const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:REMOTE_FULL_CAPABILITIES.filter(cap=>(!cap.startsWith("full.jobs")||nativeJobs)&&(cap!=="full.desktop"||["win32","darwin"].includes(process.platform))),entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
     parseManifest(raw);
+    checkNativeArchive(raw,readArchive(archive));
+    await checkInstalledNativeClosure(root,raw);
     const destination=path.resolve(output,artifactVersion+"-"+process.platform+"-"+process.arch);
     await fs.mkdir(path.resolve(output),{recursive:true});
     const stage=await fs.mkdtemp(path.join(path.resolve(output),".candidate-"));

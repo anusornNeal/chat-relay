@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { POWERSHELL_UTF8_SETUP, powerShellUtf8Script, powerShellStdinEnvelope } from "./windows-powershell.mjs";
 import {
   createTerminalSessionId,
   terminalContinuityConfig,
@@ -73,8 +74,10 @@ export function shellForPlatform(platform, preferredShell) {
     return {
       file: "powershell.exe",
       displayName: "powershell",
-      commandArgs: (command) => ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
-      interactiveArgs: ["-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"],
+      commandArgs: (command) => ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-Command", powerShellUtf8Script(command)],
+      // Initialize before the native REPL reads input. write() must remain raw:
+      // its bytes can belong to a multiline command or a running child process.
+      interactiveArgs: ["-NoLogo", "-NoProfile", "-NoExit", "-OutputFormat", "Text", "-Command", POWERSHELL_UTF8_SETUP],
       persistentArgs: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
     };
   }
@@ -134,7 +137,7 @@ function persistentExecScript(platform, command, cwd, marker) {
     const psBegin = quotePowerShell(begin);
     const psEndPrefix = quotePowerShell(endPrefix);
     const psEndSuffix = quotePowerShell(endSuffix);
-    return [
+    const script = [
       "& {",
       "  [Console]::Out.Write(" + psBegin + ")",
       "  [Console]::Error.Write(" + psBegin + ")",
@@ -142,6 +145,7 @@ function persistentExecScript(platform, command, cwd, marker) {
       "  $global:LASTEXITCODE = $null",
       "  $__ChatRelayExitCode = 0",
       "  try {",
+      "    " + POWERSHELL_UTF8_SETUP,
       "    Set-Location -LiteralPath " + psCwd,
       "    & ([ScriptBlock]::Create(" + psCommand + "))",
       "    $__ChatRelaySucceeded = $?",
@@ -161,6 +165,7 @@ function persistentExecScript(platform, command, cwd, marker) {
       "  [Console]::Error.Write($__ChatRelayEnd)",
       "}",
     ].join("\n");
+    return powerShellStdinEnvelope(script);
   }
 
   const shCommand = quotePosix(command);
@@ -1022,6 +1027,9 @@ export class TerminalManager {
     };
 
     this.sessions.set(session.id, session);
+    // Preserve multibyte characters split across OS pipe reads.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", (data) => this.#append(session, "stdout", data));
     child.stderr.on("data", (data) => this.#append(session, "stderr", data));
     child.on("error", (error) => {

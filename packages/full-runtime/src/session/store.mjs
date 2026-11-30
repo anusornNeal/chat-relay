@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { applyJobEvent, newJob, validateWorkspaceBinding, validateRevision, validateResourceClaim, validateConsumerCursor } from "../../../full-contracts/index.mjs";
+import { applyJobEvent, newJob, jobIsSettled, validateWorkspaceBinding, validateRevision, validateResourceClaim, validateConsumerCursor } from "../../../full-contracts/index.mjs";
+import { NATIVE_RECOVERY_PROTOCOLS, validNativeRecovery } from "../../../full-contracts/native-job.mjs";
 import { STORE_APPLICATION_ID, STORE_SCHEMA_VERSION, MIGRATIONS } from "./schema.mjs";
 import { StoreError, requireStore, id, identifier, boundedText, principal as scopePrincipal, status as validStatus, closed, EMPTY_FACTS, normalizeFacts, normalizeHistory } from "./metadata.mjs";
 
@@ -226,7 +227,7 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       const nextStatus=status===undefined?row.status:validStatus(status);
       if(closed(nextStatus)) {
         for(const job of db.prepare("SELECT value FROM jobs WHERE session_id=?").all(row.id))
-          requireStore(["exited","cancelled"].includes(parse(job.value).state),"full_jobs_unresolved");
+          requireStore(jobIsSettled(parse(job.value)),"full_jobs_unresolved");
         for(const claim of db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id))
           requireStore(parse(claim.value).state==="released","full_resources_unresolved");
       }
@@ -398,7 +399,7 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
   function reserveOwnedJob({principal,taskSessionId,workspaceId,jobId,attemptId,requestFingerprint,claims,verification,recovery}){
     const value=asContract(newJob,{jobId,attemptId,ownerEpoch});
     requireStore(typeof requestFingerprint==="string"&&/^[a-f0-9]{64}$/.test(requestFingerprint),"full_invalid_job_request");
-    if(recovery!==undefined)requireStore(recovery?.protocol==="windows-job-guard-v1"&&typeof recovery.token==="string"&&/^[a-f0-9]{64}$/.test(recovery.token)&&Object.keys(recovery).length===2,"full_invalid_job_recovery");
+    if(recovery!==undefined)requireStore(validNativeRecovery(recovery),"full_invalid_job_recovery");
     requireStore(Array.isArray(claims)&&claims.length>0&&claims.length<=16,"full_invalid_claims");
     const normalized=claims.map(claim=>asContract(validateResourceClaim,claim));
     requireStore(new Set(normalized.map(c=>c.resourceId)).size===normalized.length&&normalized.every(c=>c.taskSessionId===taskSessionId&&c.attemptId===attemptId&&c.ownerEpoch===ownerEpoch&&c.state==="reserved"),"full_invalid_claims");
@@ -436,19 +437,23 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       requireStore(claims.length>0,"full_claim_not_active");
       // A lost finish ACK is reconciled from already committed terminal data,
       // never by replaying an OS action.
-      if(["exited","cancelled"].includes(previous.state)){
+      if(jobIsSettled(previous)){
+        const sameOutcome=previous.state==="exited"?previous.exitCode===event.exitCode:
+          previous.state==="cancelled"?event.stopConfirmed===true&&previous.stopReason===event.stopReason:event.stopConfirmed===true;
         requireStore(event.jobId===previous.jobId&&event.attemptId===previous.attemptId&&event.ownerEpoch===previous.ownerEpoch&&event.state===previous.state&&
-          (previous.state==="exited"?previous.exitCode===event.exitCode:event.stopConfirmed===true&&previous.stopReason===event.stopReason)&&claims.every(c=>c.state==="released"),"full_job_outcome_conflict");
+          sameOutcome&&claims.every(c=>c.state==="released"),"full_job_outcome_conflict");
         return {acknowledged:true,job:previous,released:true};
       }
       const next=applyJobEvent(previous,event);
       requireStore(next!==previous,"full_invalid_job_event");
-      const terminal=["exited","cancelled"].includes(next.state);
+      const terminal=jobIsSettled(next);
       if(next.state==="cancelled"){
         requireStore(["cancelled","timed-out"].includes(event.stopReason),"full_invalid_job_outcome");
         next.stopReason=event.stopReason;
       }
-      if(previous.verification&&terminal){
+      if(previous.verification&&terminal&&next.state==="outcome-unknown"){
+        next.verification={...previous.verification,observationState:"unknown",observedAt:now()};
+      }else if(previous.verification&&terminal){
         requireStore(verificationOutcome&&["stable","changed","unknown"].includes(verificationOutcome.observationState)&&typeof verificationOutcome.observedAt==="string"&&Number.isFinite(Date.parse(verificationOutcome.observedAt)),"full_verification_observation_required");
         next.verification={...previous.verification,observationState:verificationOutcome.observationState,observedAt:verificationOutcome.observedAt};
       }
@@ -463,7 +468,8 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
   function listRecoverableJobs({after="",limit=32}={}) {
     requireStore((after===""||identifier(after))&&Number.isSafeInteger(limit)&&limit>=1&&limit<=32,"full_invalid_page");
     return read(()=>{
-      const rows=db.prepare("SELECT j.job_id,j.session_id,j.value,s.account_id,s.agent_id FROM jobs j JOIN sessions s ON s.id=j.session_id WHERE j.job_id>? AND json_extract(j.value,'$.requestFingerprint') IS NOT NULL AND json_extract(j.value,'$.recovery.protocol')='windows-job-guard-v1' AND json_extract(j.value,'$.state') NOT IN ('exited','cancelled') ORDER BY j.job_id LIMIT ?").all(after,limit+1);
+      const protocols=NATIVE_RECOVERY_PROTOCOLS.map(()=>"?").join(",");
+      const rows=db.prepare("SELECT j.job_id,j.session_id,j.value,s.account_id,s.agent_id FROM jobs j JOIN sessions s ON s.id=j.session_id WHERE j.job_id>? AND json_extract(j.value,'$.requestFingerprint') IS NOT NULL AND json_extract(j.value,'$.recovery.protocol') IN ("+protocols+") AND json_extract(j.value,'$.state') NOT IN ('exited','cancelled') AND NOT (json_extract(j.value,'$.state')='outcome-unknown' AND COALESCE(json_extract(j.value,'$.stopConfirmed'),0)=1) ORDER BY j.job_id LIMIT ?").all(after,...NATIVE_RECOVERY_PROTOCOLS,limit+1);
       return {items:rows.slice(0,limit).map(row=>{const job=parse(row.value);return {accountId:row.account_id,agentId:row.agent_id,taskSessionId:row.session_id,jobId:job.jobId,attemptId:job.attemptId,ownerEpoch:job.ownerEpoch,recovery:job.recovery};}),next:rows.length>limit?rows[limit-1].job_id:null};
     });
   }
@@ -473,15 +479,17 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       requireStore(row,"full_unauthorized");
       const entry=db.prepare("SELECT value FROM jobs WHERE job_id=? AND session_id=?").get(id(jobId),row.id);
       requireStore(entry,"full_unauthorized");const previous=parse(entry.value);
-      requireStore(previous.requestFingerprint&&previous.attemptId===attemptId&&previous.ownerEpoch===previousOwnerEpoch&&previous.recovery?.protocol==="windows-job-guard-v1","full_job_owner_mismatch");
-      requireStore(proof?.treeStopped===true&&proof.protocol===previous.recovery.protocol&&proof.token===previous.recovery.token&&["exited","cancelled","timed-out"].includes(proof.reason)&&Number.isSafeInteger(proof.exitCode)&&proof.exitCode>=0&&proof.exitCode<=0xffffffff,"full_job_reconciliation_required");
+      requireStore(previous.requestFingerprint&&previous.attemptId===attemptId&&previous.ownerEpoch===previousOwnerEpoch&&validNativeRecovery(previous.recovery),"full_job_owner_mismatch");
+      const stoppedUnknown=previous.recovery.protocol==="linux-pidns-guard-v1"&&proof?.reason==="outcome-unknown"&&proof.exitCode===undefined;
+      requireStore(proof?.treeStopped===true&&proof.protocol===previous.recovery.protocol&&proof.token===previous.recovery.token&&
+        (stoppedUnknown||(["exited","cancelled","timed-out"].includes(proof.reason)&&Number.isSafeInteger(proof.exitCode)&&proof.exitCode>=0&&proof.exitCode<=0xffffffff)),"full_job_reconciliation_required");
       const claims=db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id).map(x=>parse(x.value)).filter(c=>c.attemptId===attemptId&&c.ownerEpoch===previousOwnerEpoch);
       requireStore(claims.length>0,"full_claim_not_active");
-      if(["exited","cancelled"].includes(previous.state)){
+      if(jobIsSettled(previous)){
         requireStore(claims.every(c=>c.state==="released"),"full_job_outcome_conflict");
         return {acknowledged:true,released:true,job:previous};
       }
-      const event={jobId,attemptId,ownerEpoch:previousOwnerEpoch,sequence:previous.lastSequence+1,...(proof.reason==="exited"?{state:"exited",exitCode:proof.exitCode}:{state:"cancelled",stopConfirmed:true})};
+      const event={jobId,attemptId,ownerEpoch:previousOwnerEpoch,sequence:previous.lastSequence+1,...(proof.reason==="exited"?{state:"exited",exitCode:proof.exitCode}:stoppedUnknown?{state:"outcome-unknown",stopConfirmed:true}:{state:"cancelled",stopConfirmed:true})};
       const next=applyJobEvent(previous,event);requireStore(next!==previous,"full_invalid_job_event");
       if(next.state==="cancelled")next.stopReason=proof.reason;
       next.recoveredAt=now();
@@ -515,6 +523,8 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
   function getJob({principal,taskSessionId,jobId}){return read(()=>jobRow(principal,taskSessionId,jobId,"read"));}
   function cancellationTarget({principal,taskSessionId,jobId}){return read(()=>jobRow(principal,taskSessionId,jobId,"terminal"));}
   function recordJobEvent({principal,taskSessionId,jobId,event}){
+    // Stopped-unknown proof must use atomic finish/recover with claim release.
+    requireStore(!(event?.state==="outcome-unknown"&&event.stopConfirmed===true),"full_invalid_job_event");
     return write(()=>{
       const previous=jobRow(principal,taskSessionId,jobId,"terminal");
       const value=applyJobEvent(previous,event);
@@ -548,6 +558,8 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       const workspace=db.prepare("SELECT value FROM workspaces WHERE session_id=?").get(row.id);
       const jobs=db.prepare("SELECT value FROM jobs WHERE session_id=? ORDER BY job_id").all(row.id).map(x=>parse(x.value));
       const claims=db.prepare("SELECT value FROM claims WHERE session_id=? ORDER BY resource_id").all(row.id).map(x=>parse(x.value));
+      // An unknown outcome still needs attention even after containment is
+      // settled. Claim summary separately reports whether effects are fenced.
       const unresolvedJob=job=>!["exited","cancelled"].includes(job.state);
       const unresolvedClaim=claim=>claim.state!=="released";
       jobs.sort((a,b)=>Number(unresolvedJob(b))-Number(unresolvedJob(a)));
@@ -613,7 +625,7 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     return write(()=>{
       const row=owned(principal,taskSessionId,"write");
       requireStore(closed(row.status),"full_session_active");
-      for(const job of db.prepare("SELECT value FROM jobs WHERE session_id=?").all(row.id))requireStore(["exited","cancelled"].includes(parse(job.value).state),"full_jobs_unresolved");
+      for(const job of db.prepare("SELECT value FROM jobs WHERE session_id=?").all(row.id))requireStore(jobIsSettled(parse(job.value)),"full_jobs_unresolved");
       for(const claim of db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id))requireStore(parse(claim.value).state==="released","full_resources_unresolved");
       db.prepare("DELETE FROM sessions WHERE id=?").run(row.id);return {acknowledged:true};
     });

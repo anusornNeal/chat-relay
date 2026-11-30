@@ -5,7 +5,7 @@ import {spawn} from "node:child_process";
 import {pathToFileURL} from "node:url";
 import {createHash,randomUUID} from "node:crypto";
 import {performance} from "node:perf_hooks";
-import {FULL_API_VERSION,FullContractError} from "../packages/full-contracts/index.mjs";
+import {FULL_API_VERSION,FullContractError,jobIsSettled} from "../packages/full-contracts/index.mjs";
 import {createAuthorizedFullInvocation,parseRemoteFullRequest} from "../packages/full-contracts/remote-session.mjs";
 
 const id=v=>typeof v==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v);
@@ -13,7 +13,6 @@ const record=v=>v!==null&&typeof v==="object"&&!Array.isArray(v);
 const exact=(v,keys)=>record(v)&&Object.keys(v).every(k=>keys.includes(k));
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const text=(v,n=512)=>typeof v==="string"?v.slice(0,n).toWellFormed():"";
-const terminalStates=new Set(["exited","cancelled"]);
 export function redactPresentationText(value,max=12000){
   // Best-effort display redaction, not a claim to recognize arbitrary secrets.
   return text(value,max).replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,"[private key redacted]")
@@ -94,9 +93,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     let detail=null;
     if(input.selectedId){
       const source=await call("full.session.snapshot",{taskSessionId:input.selectedId,consumerId},signal);
-      const facts=source.session.facts??{},jobs=(source.jobs??[]).map(jobView);
+      const facts=source.session.facts??{},rawJobs=source.jobs??[],jobs=rawJobs.map(jobView);
       detail={...safeSession(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
-        job:jobs.find(j=>!terminalStates.has(j.state))??jobs[0]??null,jobs,
+        job:jobView(rawJobs.find(j=>!jobIsSettled(j))??rawJobs[0]),jobs,
         activity:(activities.get(input.selectedId)??[]).slice(-32),
         changes:(facts.changedFiles??[]).slice(0,100).map(p=>redactPresentationText(p,512)),
         evidence:(facts.evidence??[]).slice(-16).map(e=>({evidenceId:e.evidenceId,checkId:e.checkId,kind:e.kind,outcome:e.outcome,observedAt:e.observedAt})),
@@ -135,7 +134,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     require(exact(input,action==="job.output"?["taskSessionId","jobId","afterSeq"]:["taskSessionId","jobId"]),"full_invalid_presentation_input");
     if(action==="job.cancel"){
       const result=await call("full.job.cancel",input,signal);
-      return {job:jobView(result.job),requested:result.requested===true,stopConfirmed:terminalStates.has(result.job?.state)};
+      return {job:jobView(result.job),requested:result.requested===true,stopConfirmed:jobIsSettled(result.job)};
     }
     const result=await call("full.job.read",input,signal);
     // Chunks are joined before redaction so common credentials split across

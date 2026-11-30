@@ -127,22 +127,30 @@ export function newJob({ jobId, attemptId, ownerEpoch }) {
   requireContract([jobId, attemptId, ownerEpoch].every(validId), "full_invalid_job");
   return { jobId, attemptId, ownerEpoch, state: "accepted", lastSequence: 0 };
 }
+export function jobIsSettled(job) {
+  return ["exited","cancelled"].includes(job?.state)||(job?.state==="outcome-unknown"&&job.stopConfirmed===true);
+}
 export function applyJobEvent(job, event) {
   // Only a trusted job producer may supply authoritative completion evidence.
   if (!record(event) || event.jobId !== job.jobId || event.attemptId !== job.attemptId || event.ownerEpoch !== job.ownerEpoch ||
       !positiveInt(event.sequence) || event.sequence <= job.lastSequence) return job;
-  if (["exited", "cancelled"].includes(job.state)) return job;
+  if (jobIsSettled(job)) return job;
   const allowed = {
     accepted: ["running", "cancel-requested", "exited", "cancelled", "outcome-unknown"],
     running: ["cancel-requested", "exited", "cancelled", "outcome-unknown"],
     "cancel-requested": ["exited", "cancelled", "outcome-unknown"],
-    "outcome-unknown": ["exited", "cancelled"],
+    "outcome-unknown": ["exited", "cancelled", "outcome-unknown"],
   };
   if (!allowed[job.state]?.includes(event.state)) return job;
   if (event.state === "exited" && (!(Number.isSafeInteger(event.exitCode) || (event.exitCode === null && validId(event.signal))) ||
       (event.signal !== undefined && event.signal !== null && !validId(event.signal)))) return job;
   if (event.state === "cancelled" && event.stopConfirmed !== true) return job;
+  // Private trusted producer proof may settle containment while the command
+  // result remains unknown. Ordinary unknown events still retain admission.
+  if (event.state === "outcome-unknown" && ((event.stopConfirmed !== undefined && event.stopConfirmed !== true) ||
+      (job.state === "outcome-unknown" && event.stopConfirmed !== true))) return job;
   return { ...job, state: event.state, lastSequence: event.sequence,
+    ...(event.state === "outcome-unknown" && event.stopConfirmed === true ? {stopConfirmed:true} : {}),
     ...(event.state === "exited" ? { exitCode: event.exitCode, ...(event.signal ? { signal: event.signal } : {}) } : {}) };
 }
 export function jobSucceeded(job) {
