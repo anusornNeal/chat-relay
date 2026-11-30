@@ -37,12 +37,26 @@ function queryResult(service,kind,options){
   if(kind==="dependencies")return boundedResult(observed(service.dependencies({...options,maxNodes:32,maxEdges:48})),["edges","nodes"]);
   throw new FullContractError("full_capability_unavailable");
 }
-function batchQueries(service,input,result){
+async function batchQueries(service,input,result){
   // Reserve the exact encoded space Core needs for explicit per-file errors.
   // Successful source reads may replace those placeholders within the same cap.
   const reserve=input.readPaths?size({reads:input.readPaths.map(relativePath=>({relativePath,ok:false,error:{code:"full_response_too_large"}}))})+256:0;
   const limit=MAX_RESPONSE-reserve;
   const response={...result,batchComplete:result.published===true};
+  if(input.taskContext){
+    let context;
+    try{
+      assert(result.published===true,"full_index_refresh_required");
+      const {budgetBytes=12000,...options}=input.taskContext;
+      context={ok:true,pack:await service.compose({...options,budgetBytes,focused:true})};
+    }catch(error){context={ok:false,error:{code:cleanError(error).code}};}
+    response.taskContext=context;
+    if(size(response)>limit){
+      response.taskContext={ok:false,error:{code:"full_response_too_large"}};
+      response.truncated=true;response.coverage="partial";
+    }
+    if(!response.taskContext.ok||response.taskContext.pack.requiredContextUnavailable||!["current","partial"].includes(response.taskContext.pack.taskFocus?.state))response.batchComplete=false;
+  }
   if(input.queries){
     response.queries=input.queries.map(({kind})=>batchError(kind,"full_response_too_large"));
     assert(size(response)<=limit,"full_response_too_large");
@@ -75,7 +89,7 @@ function baselineOf(view){
  * publication. The parent Core must already hold the authenticated workspace
  * read reservation for each call. No independent scheduler or caller-supplied
  * filesystem root is accepted on the public wire. */
-export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled=false}){
+export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled=false,taskContextEnabled=false}){
   const engines=new Map(),activeScopes=new Map(),forgetting=new Set();
   const scopeKeyOf=(principal,taskSessionId)=>JSON.stringify([principal.accountId,principal.agentId,taskSessionId]);
   let closing=false;
@@ -108,6 +122,7 @@ export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled
     const {operation,input,principal}=call;
     const batch=operation==="full.intelligence.refresh"&&(input.queries!==undefined||input.readPaths!==undefined);
     assert(!batch||batchEnabled,"full_capability_unavailable");
+    assert(input.taskContext===undefined||taskContextEnabled,"full_capability_unavailable");
     const taskSessionId=input.taskSessionId;
     const task=taskRuntime.read({principal,taskSessionId}),binding=task.workspace;
     assert(binding?.state==="ready"&&binding.workspaceId===workspaceId,"full_workspace_conflict");
@@ -171,7 +186,7 @@ export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled
           return {revision:view.files.revision,inputs};
         }
         const response=observed({...result,baselineRevision:entry.baseline?.files.revision??null});
-        return batch?batchQueries(service,input,response):response;
+        return batch||input.taskContext!==undefined?await batchQueries(service,input,response):response;
       }
       if(operation==="full.intelligence.context"){
         const pack=await service.compose(options);

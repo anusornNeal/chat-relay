@@ -32,6 +32,8 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
   const verification=artifact.capabilities.includes("full.verification")&&["full.verification.plan","full.verification.record",VERIFICATION_ASSESS_OPERATION].every(op=>host.operations.includes(op));
   const intelligence=artifact.capabilities.includes("full.intelligence")&&host.operations.includes(INTELLIGENCE_BROKER_OPERATION);
   const intelligenceBatch=intelligence&&artifact.capabilities.includes("full.intelligence.batch");
+  const taskContext=intelligence&&artifact.capabilities.includes("full.intelligence.task-context");
+  const readBatchEnabled=artifact.capabilities.includes("full.workspace.read-batch");
   const isolation=terminalEnabled===true&&artifact.capabilities.includes("full.workspace.isolated")&&host.operations.includes(ISOLATION_BROKER_OPERATION)&&["planOwned","assertOwnedFresh","provisionOwned","inspectOwned"].every(key=>typeof git?.[key]==="function");
   const artifacts=artifact.capabilities.includes("full.workspace.artifacts")&&host.operations.includes(ARTIFACT_BROKER_OPERATION);
   const sharedGit=["planShared","inspectShared"].every(key=>typeof git?.[key]==="function");
@@ -140,6 +142,23 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
       return {workspaceId:binding.workspaceId,relativePath,content,bytes:used,fingerprint:"sha256:"+createHash("sha256").update(bytes).digest("hex"),coverage:"partial",provenance:"core-observed-file-read",readOnly:true};
     }finally{await handle.close();}
   }
+  async function readBatch(root,binding,paths,base={}){
+    // One scoped read admission. All started operations settle before
+    // releasing the lease, and every omitted/failed file is explicit.
+    const reads=await Promise.allSettled(paths.map(relativePath=>readObservedFile(root,binding,relativePath)));
+    const response={...base,reads:paths.map(relativePath=>batchReadError(relativePath,"full_response_too_large")),batchComplete:base.batchComplete??true};
+    for(let i=0;i<reads.length;i++){
+      const read=reads[i],relativePath=paths[i];
+      response.reads[i]=read.status==="fulfilled"?{ok:true,...read.value}:batchReadError(relativePath,readErrorCode(read.reason));
+      if(encodedSize(response)>MAX_BATCH_RESPONSE){
+        response.reads[i]=batchReadError(relativePath,"full_response_too_large");
+        response.truncated=true;response.coverage="partial";
+      }
+      if(!response.reads[i].ok)response.batchComplete=false;
+    }
+    require(encodedSize(response)<=MAX_BATCH_RESPONSE,"full_response_too_large");
+    return response;
+  }
   const dispatchOperation=async (invocation,parsed)=>{
     if(REMOTE_JOB_OPERATIONS.includes(parsed.operation)){
       require(jobs,"full_capability_unavailable");
@@ -148,6 +167,8 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     const {principal,input,operation}=parsed;
     const batch=operation==="full.intelligence.refresh"&&(input.queries!==undefined||input.readPaths!==undefined);
     require(!batch||intelligenceBatch,"full_capability_unavailable");
+    require(input.taskContext===undefined||taskContext,"full_capability_unavailable");
+    require(input.relativePaths===undefined||readBatchEnabled,"full_capability_unavailable");
     const taskSessionId=input.taskSessionId;
     const request=(name,fields={})=>host.request(name,{invocation,...fields},{taskSessionId,timeoutMs:10000});
     const snapshot=()=>snapshotFor(invocation,parsed);
@@ -187,7 +208,7 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     const keys=new Map(targets.map((target,i)=>[target,results[i].value]));
     if(code)claims.push({key:"git:"+keys.get(binding.primaryRootRef),mode:"read"});
     if(needsFiles)claims.push({key:keys.get(binding.rootRef),mode});
-    return admission({owner:{accountId:principal.accountId,agentId:principal.agentId,taskSessionId},ownerEpoch:host.ownerEpoch,attemptId,claims,priority:operation==="full.intelligence.refresh"?"background":"task",dependenciesReady:true},async(_meta,lease)=>{
+    return admission({owner:{accountId:principal.accountId,agentId:principal.agentId,taskSessionId},ownerEpoch:host.ownerEpoch,attemptId,claims,priority:operation==="full.intelligence.refresh"&&input.taskContext===undefined?"background":"task",dependenciesReady:true},async(_meta,lease)=>{
       const {workspace:current}=await snapshot();
       require(current?.state==="ready"&&["workspaceId","workspaceKind","mode","rootRef","primaryRootRef","branch","baseCommit"].every(key=>current[key]===binding[key]),"full_workspace_conflict");
       const root=needsFiles?await verifyWorkspace(current):null;
@@ -214,24 +235,9 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
           throw error;
         }
         if(!batch||!input.readPaths)return result;
-        // All started reads settle under this same authenticated lease. File
-        // failures are explicit per-path results, not early lease release.
-        const reads=await Promise.allSettled(input.readPaths.map(relativePath=>readObservedFile(root,current,relativePath)));
-        const response={...result,reads:input.readPaths.map(relativePath=>batchReadError(relativePath,"full_response_too_large")),batchComplete:result.batchComplete??result.published===true};
-        for(let i=0;i<reads.length;i++){
-          const read=reads[i],relativePath=input.readPaths[i];
-          const item=read.status==="fulfilled"?{ok:true,...read.value}:batchReadError(relativePath,readErrorCode(read.reason));
-          response.reads[i]=item;
-          if(encodedSize(response)>MAX_BATCH_RESPONSE){
-            response.reads[i]=batchReadError(relativePath,"full_response_too_large");
-            response.truncated=true;response.coverage="partial";
-          }
-          if(!response.reads[i].ok)response.batchComplete=false;
-        }
-        require(encodedSize(response)<=MAX_BATCH_RESPONSE,"full_response_too_large");
-        return response;
+        return readBatch(root,current,input.readPaths,result);
       }
-      return readObservedFile(root,current,input.relativePath);
+      return input.relativePaths?readBatch(root,current,input.relativePaths,{workspaceId:current.workspaceId,readOnly:true}):readObservedFile(root,current,input.relativePath);
     });
   };
   async function dispatch(invocation,parsed){
@@ -240,5 +246,5 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     scopedWriteStarts++;
     try{return await dispatchOperation(invocation,parsed);}finally{scopedWriteStarts--;}
   }
-  return Object.freeze({dispatch,assertSessionIdle:owner=>jobs?.assertSessionIdle(owner),forgetSession:owner=>jobs?.forgetSession(owner),close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(isolation?["full.workspace.isolated"]:[]),...(artifacts?["full.workspace.artifacts"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence",...(intelligenceBatch?["full.intelligence.batch"]:[])]:[]),...(verification?["full.verification"]:[]),...(jobs?["full.jobs",...(jobs.recoveryEnabled?["full.jobs.recovery"]:[]),...(jobs.waitEnabled?["full.jobs.wait"]:[])]:[])]});
+  return Object.freeze({dispatch,assertSessionIdle:owner=>jobs?.assertSessionIdle(owner),forgetSession:owner=>jobs?.forgetSession(owner),close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(readBatchEnabled?["full.workspace.read-batch"]:[]),...(isolation?["full.workspace.isolated"]:[]),...(artifacts?["full.workspace.artifacts"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence",...(intelligenceBatch?["full.intelligence.batch"]:[]),...(taskContext?["full.intelligence.task-context"]:[])]:[]),...(verification?["full.verification"]:[]),...(jobs?["full.jobs",...(jobs.recoveryEnabled?["full.jobs.recovery"]:[]),...(jobs.waitEnabled?["full.jobs.wait"]:[])]:[])]});
 }

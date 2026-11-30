@@ -1,0 +1,57 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {taskFocus} from "../../packages/full-runtime/src/context/task-focus.mjs";
+import {createHash} from "node:crypto";
+const file=(path,text)=>({path,text,fingerprint:"sha256:"+createHash("sha256").update(text).digest("hex")});
+const revision={workspaceId:"fixture",generation:1,fingerprint:"sha256:"+"a".repeat(64),coverage:"complete"};
+const shared=file("noti/src/main/kotlin/example/TodoRouter.kt","package example\nclass TodoRouter { fun route() = Unit }\n");
+const home=file("home/src/main/kotlin/home/HomeViewModel.kt","package home\nimport example.TodoRouter\nclass HomeViewModel { val todo = TodoRouter() }\n");
+const testFile=file("noti/src/test/kotlin/example/TodoRouterTest.kt","package example\nclass TodoRouterTest\n");
+const otherTest=file("other/src/test/kotlin/example/TodoRouterTest.kt","package example\nclass TodoRouterTest\n");
+const account=file("account/src/main/kotlin/account/AccountViewModel.kt","package account\nclass AccountViewModel {\nfun deleteAccount() { repository.deleteAccount() }\n}\n");
+const layout=file("account/src/main/res/values/strings.xml","<resources><string name=\"delete_account\">Delete account</string></resources>");
+const unrelated=Array.from({length:40},(_,i)=>file("unrelated/src/main/kotlin/Noise"+i+".kt","package unrelated\nclass Noise"+i+"\n"));
+const files={state:"current",revision,files:[...unrelated,otherTest,layout,home,account,testFile,shared]};
+const sym=(f,name,kind="class")=>({name,kind,confidence:"lexical",source:{path:f.path,fingerprint:f.fingerprint,line:2,offset:f.text.indexOf(name)}});
+const graph={state:"partial",coverage:"partial",revision,symbols:[sym(shared,"TodoRouter"),sym(home,"HomeViewModel"),sym(testFile,"TodoRouterTest"),sym(otherTest,"TodoRouterTest"),sym(account,"AccountViewModel"),sym(account,"deleteAccount","fun")],edges:[{from:home.path,to:null,candidates:[shared.path],resolution:"candidate",source:{fingerprint:home.fingerprint,line:2}}]};
+test("mixed Thai Jira text ranks shared Android declarations and consumer/test candidates before unrelated files",()=>{
+ const result=taskFocus({files,graph,query:"QCA-4321 ใช้ TodoRouter ของ Noti ร่วมกับ Home",requirements:["Reuse existing TodoRouter; preserve route behavior"],phase:"implement"});
+ assert.equal(result.rows[0].content.path,shared.path);
+ const row=result.rows[0];
+ assert.equal(row.content.declaration.name,"TodoRouter");
+ assert.match(row.content.excerpt.preview,/class TodoRouter/);
+ assert.equal(row.source.fingerprint,shared.fingerprint);
+ assert.ok(row.content.related.some(x=>x.path===home.path&&x.direction==="consumer"&&x.resolution==="candidate"&&x.sourcePath===home.path));
+ assert.deepEqual(row.content.testCandidates.map(x=>x.path),[testFile.path]);
+ assert.equal(result.meta.graphCoverage,"partial");
+ assert.ok(result.rows.every(r=>!r.content.path.startsWith("unrelated/")));
+ assert.equal(new Set(result.rows.map(r=>r.content.path)).size,result.rows.length);
+});
+test("bug task finds source body even without graph and resource path without claiming semantic precision",()=>{
+ const result=taskFocus({files,graph:{...graph,revision:{...revision,generation:2}},query:"QCA-4470 แก้ deleteAccount API ไม่ถูกเรียก",requirements:["AccountViewModel invokes deleteAccount"],phase:"implement"});
+ assert.equal(result.rows[0].content.path,account.path);
+ assert.match(result.rows[0].content.excerpt.preview,/deleteAccount/);
+ assert.equal(result.rows[0].content.declaration,undefined);
+ assert.equal(result.rows[0].content.related,undefined);
+ assert.equal(result.meta.graphCoverage,"unknown");
+ const resource=taskFocus({files,graph,query:"delete_account",phase:"implement"});
+ assert.ok(resource.rows.some(r=>r.content.path===layout.path));
+});
+test("review preserves changed paths, stale observations are suppressed and candidate limit is deterministic",()=>{
+ const review=taskFocus({files,graph,query:"แก้บัค",changedFiles:[account.path],phase:"review"});
+ assert.equal(review.rows[0].content.path,account.path);
+ const stale=taskFocus({files:{...files,state:"stale"},graph,query:"TodoRouter",phase:"implement"});
+ assert.deepEqual(stale.rows,[]);assert.equal(stale.meta.state,"stale");
+ const candidates=Array.from({length:20},(_,i)=>file("a/Noise"+String(i).padStart(2,"0")+".kt","class Noise\n"));
+ const one=taskFocus({files:{...files,files:candidates},graph,query:"Noise",phase:"implement"});
+ const two=taskFocus({files:{...files,files:[...candidates].reverse()},graph,query:"Noise",phase:"implement"});
+ assert.equal(one.rows.length,6);assert.equal(one.meta.omittedBySelection,14);
+ assert.deepEqual(one.rows,two.rows);
+});
+test("identifier with regex punctuation is literal; no text match means no invented candidate",()=>{
+ const dollar=file("src/handler.ts","const $route = 1;\n");
+ const result=taskFocus({files:{...files,files:[dollar]},graph,query:"$route",phase:"implement"});
+ assert.equal(result.rows.length,1);
+ assert.match(result.rows[0].content.excerpt.preview,/\$route/);
+ assert.deepEqual(taskFocus({files,graph,query:"QCA-4321 แก้บัค",phase:"implement"}).rows,[]);
+});

@@ -46,3 +46,16 @@ test("E2E optimizations negotiate as optional capabilities without retiring olde
   assert.deepEqual(negotiateManifest(next,target).capabilities,next.capabilities);
   assert.deepEqual(negotiateManifest(next,{...target,supportedCapabilities:older}).capabilities,older);
 });
+
+test("task-focused refresh validates a bounded data-only request and preserves authority",()=>{
+ const taskContext={consumerId:"instant",query:"QCA-4321 Reuse TodoRouter",phase:"implement",requirements:["Preserve route"],budgetBytes:10000};
+ const request=parse("full.intelligence.refresh",{taskContext});
+ assert.deepEqual(request.input.taskContext,taskContext);
+ assert.deepEqual(request.requiredScopes,["read","write"]);
+ for(const invalid of [null,{}, {...taskContext,consumerId:"../escape"},{...taskContext,query:" "},{...taskContext,query:"x".repeat(513)},{...taskContext,phase:"unknown"},{...taskContext,budgetBytes:16001},{...taskContext,requirements:Array(33).fill("x")},{...taskContext,learn:[{memoryId:"m",content:"x",principal:{accountId:"foreign"}}]},{...taskContext,taskSessionId:"foreign"},{...taskContext,command:"whoami"},{...taskContext,cursor:{deliveryId:"other"}}])
+   assert.throws(()=>parse("full.intelligence.refresh",{taskContext:invalid}),{code:"full_invalid_task_context"});
+ assert.ok(REMOTE_FULL_CAPABILITIES.includes("full.intelligence.task-context"));
+ const reads=parse("full.workspace.read",{relativePaths:["src.ts","test.ts"]});
+ assert.deepEqual(reads.requiredScopes,["read"]);
+ for(const input of [{relativePaths:[]},{relativePaths:["../escape"]},{relativePaths:["A.ts","a.ts"]},{relativePath:"src.ts",relativePaths:["src.ts"]},{relativePaths:Array(5).fill("src.ts")},{relativePaths:[".workspace/private"]}])assert.throws(()=>parse("full.workspace.read",input));
+});

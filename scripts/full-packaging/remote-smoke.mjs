@@ -262,6 +262,25 @@ try{
     await denied(owner,"full.intelligence.refresh",{...batchInput,readPaths:["../secrets.json"]});
     console.log("PASS installed MCP batch retrieval, bounded fresh sources, ACL and traversal denial");
   }
+  if(raw.capabilities.includes("full.intelligence.task-context")){
+    const taskContext={consumerId:"instant-smoke",query:"Reuse relayValue",requirements:["Preserve relayValue behavior"],phase:"implement"};
+    const focused=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext});
+    assert.equal(focused.batchComplete,true);
+    assert.equal(focused.taskContext.pack.deliveryId,null);
+    assert.equal(focused.taskContext.pack.taskFocus.acknowledgmentSupported,false);
+    const source=focused.taskContext.pack.items.find(row=>row.kind==="code-candidate"&&row.content.path==="src.ts");
+    assert.ok(source?.content.excerpt.preview.includes("relayValue"));
+    assert.ok(source.content.related.some(item=>item.path==="src.test.ts"&&item.direction==="consumer"));
+    assert.ok(Buffer.byteLength(JSON.stringify(focused.taskContext.pack))<=12000);
+    if(raw.capabilities.includes("full.workspace.read-batch")){
+      const reads=await call(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["src.ts","src.test.ts"]});
+      assert.equal(reads.batchComplete,true);assert.ok(reads.reads.every(r=>r.ok));
+      await denied(reader.token,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["src.ts"]});
+      await denied(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["../secrets.json"]});
+    }
+    await denied(reader.token,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext});
+    console.log("PASS installed task-focused one-shot MCP retrieval, evidence and ACL");
+  }
   if(raw.capabilities.includes("full.jobs.wait")){
     const waitInput={taskSessionId:isolatedId,idempotencyKey:"installed-wait",command:"node -e \"process.stdout.write('bounded-wait-proof'); process.exit(17)\"",timeoutMs:10000,waitMs:8000};
     const waited=await call(owner,"full.job.start",waitInput);

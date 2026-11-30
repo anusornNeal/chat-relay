@@ -18,7 +18,7 @@ const source="export function value0(){ return 1; }\n";
 const consumer='import {value0} from "./source.ts";\nexport const value1 = value0();\n';
 const queries=[{kind:"symbols",query:"value0"},{kind:"dependencies",files:["source.ts"],direction:"consumers"}];
 const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
-async function fixture(t,{batch=true}={}){
+async function fixture(t,{batch=true,focus=batch}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-batch-")),root=await fs.realpath(directory),repo=path.join(root,"repo"),outside=path.join(root,"outside");
   let runtime,allowed=[repo],admissions=0,inspections=0,revokeAtAdmission=false;
   t.after(async()=>{await runtime?.dispose();await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
@@ -32,7 +32,7 @@ async function fixture(t,{batch=true}={}){
   const runFull=scheduler.runFull.bind(scheduler),inspectShared=manager.inspectShared.bind(manager);
   scheduler.runFull=(action,work,options)=>{admissions++;return runFull(action,(...args)=>{if(revokeAtAdmission){allowed=[];revokeAtAdmission=false;}return work(...args);},options);};
   manager.inspectShared=async(...args)=>{inspections++;return inspectShared(...args);};
-  const capabilities=["full.host","full.sessions","full.workspace.readonly","full.intelligence",...(batch?["full.intelligence.batch"]:[])];
+  const capabilities=["full.host","full.sessions","full.workspace.readonly","full.intelligence",...(batch?["full.intelligence.batch"]:[]),...(focus?["full.intelligence.task-context","full.workspace.read-batch"]:[])];
   const artifact={artifactId:"c".repeat(64),executablePath:fileURLToPath(new URL("../../packages/full-runtime/src/host/bootstrap.mjs",import.meta.url)),capabilities};
   runtime=await startRemoteFull({agentId,bootstrap:{headless:true,artifact,sessionDirectory:path.join(root,"state"),coreRunnerId:randomUUID()},
     workspaceBroker:{git:manager,roots:()=>allowed,scheduler,files,terminalEnabled:false}});
@@ -118,4 +118,46 @@ test("batch capability is optional and current authority still fences foreign ac
   const revoked=await f.request("full.intelligence.refresh",{taskSessionId,readPaths:["source.ts"]});
   assert.equal(revoked.ok,false);assert.equal(revoked.error,"full_unauthorized");
   assert.equal(f.scheduler.snapshot().fullResources.active,0);
+});
+
+test("task-focused refresh delivers one-shot scoped code evidence and exact criteria in one admission", {timeout:30000}, async t=>{
+ const f=await fixture(t),taskSessionId=f.taskSessionId;
+ assert.ok(f.runtime.capabilities.includes("full.intelligence.task-context"));
+ const before={admissions:f.admissions,inspections:f.inspections};
+ const taskContext={consumerId:"instant",query:"Reuse value0",phase:"implement",requirements:["Preserve value0 output","Preserve value0 output"],budgetBytes:8000};
+ const result=await f.call("full.intelligence.refresh",{taskSessionId,taskContext});
+ assert.equal(result.published,true);assert.equal(result.batchComplete,true);
+ assert.equal(f.admissions-before.admissions,1);assert.equal(f.inspections-before.inspections,1);
+ const pack=result.taskContext.pack;
+ assert.equal(result.taskContext.ok,true);assert.equal(pack.requiredContextUnavailable,false);
+ assert.equal(pack.deliveryId,null);assert.equal(pack.deliveryCursor,null);assert.equal(pack.taskFocus.acknowledgmentSupported,false);
+ assert.equal(pack.items.filter(x=>x.kind==="user-requirement").length,1);
+ const candidate=pack.items.find(x=>x.kind==="code-candidate"&&x.content.path==="source.ts");
+ assert.ok(candidate);assert.match(candidate.content.excerpt.preview,/function value0/);
+ assert.ok(candidate.content.related.some(x=>x.path==="consumer.ts"&&x.direction==="consumer"));
+ assert.equal(candidate.source.fingerprint,"sha256:"+createHash("sha256").update(source).digest("hex"));
+ assert.ok(Buffer.byteLength(JSON.stringify(pack))<=8000);
+ assert.equal(pack.taskFocus.deliveredFiles,pack.items.filter(x=>x.kind==="code-candidate").length);
+ assert.equal(JSON.stringify(result).includes(f.root),false);
+ assert.equal((await f.request("full.intelligence.refresh",{taskSessionId,taskContext},foreign)).ok,false);
+ const beforeRead={admissions:f.admissions,inspections:f.inspections};
+ const reads=await f.call("full.workspace.read",{taskSessionId,relativePaths:["source.ts","consumer.ts","missing.ts"]});
+ assert.equal(f.admissions-beforeRead.admissions,1);assert.equal(f.inspections-beforeRead.inspections,1);
+ assert.equal(reads.batchComplete,false);assert.equal(reads.reads[0].content,source);assert.equal(reads.reads[1].content,consumer);assert.equal(reads.reads[2].ok,false);
+ assert.equal((await f.request("full.workspace.read",{taskSessionId,relativePaths:["source.ts"]},foreign)).ok,false);
+ const mixed=await f.call("full.intelligence.refresh",{taskSessionId,taskContext,queries,readPaths:["source.ts"]});
+ assert.equal(mixed.batchComplete,true);assert.equal(mixed.taskContext.ok,true);assert.ok(mixed.queries.every(x=>x.ok));assert.equal(mixed.reads[0].content,source);
+ const tight=await f.call("full.intelligence.refresh",{taskSessionId,taskContext:{...taskContext,budgetBytes:4096,requirements:Array.from({length:32},(_,i)=>"Requirement "+i+" "+ "x".repeat(450))}});
+ assert.equal(tight.batchComplete,false);assert.equal(tight.taskContext.ok,true);assert.equal(tight.taskContext.pack.requiredContextUnavailable,true);
+ assert.ok(tight.taskContext.pack.omissions.essential>0);
+ assert.ok(Buffer.byteLength(JSON.stringify(tight.taskContext.pack))<=4096);
+ assert.equal(f.scheduler.snapshot().fullResources.active,0);
+});
+test("older providers reject focused retrieval before workspace admission", {timeout:30000}, async t=>{
+ const old=await fixture(t,{batch:true,focus:false}),before=old.admissions;
+ assert.equal(old.runtime.capabilities.includes("full.intelligence.task-context"),false);
+ const result=await old.request("full.intelligence.refresh",{taskSessionId:old.taskSessionId,taskContext:{consumerId:"instant",query:"value0"}});
+ assert.equal(result.error,"full_capability_unavailable");assert.equal(old.admissions,before);
+ assert.equal((await old.request("full.workspace.read",{taskSessionId:old.taskSessionId,relativePaths:["source.ts"]})).error,"full_capability_unavailable");
+ assert.equal(old.admissions,before);
 });

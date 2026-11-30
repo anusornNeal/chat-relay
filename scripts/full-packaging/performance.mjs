@@ -20,7 +20,8 @@ const candidate=path.resolve(args.shift()||"");
 const option=name=>{const index=args.indexOf(name);return index===-1?null:args[index+1];};
 const guiArgument=option("--gui"),guiCandidate=guiArgument?path.resolve(guiArgument):null;
 const outputArgument=option("--output"),output=outputArgument?path.resolve(outputArgument):null;
-const codingWorkflow=args.includes("--coding-workflow");
+const taskContextWorkflow=args.includes("--task-context-workflow");
+const codingWorkflow=taskContextWorkflow||args.includes("--coding-workflow");
 const idleMs=Number(option("--idle-ms")??(codingWorkflow?2000:5000)),samples=Number(option("--samples")??(codingWorkflow?20:40));
 const trials=Number(option("--trials")??7),transport=option("--transport")??(codingWorkflow?"mcp":"relay");
 assert.ok(Number.isSafeInteger(trials)&&trials>=3&&trials<=20,"3–20 workflow trials required");
@@ -167,8 +168,8 @@ try{
   workerRootIdentity=workerIdentities.find(row=>row.pid===worker.pid)??null;
   const specs=[{kind:"lite",mode:"normal",label:"lite-before"},
     ...(codingWorkflow?[
-      {kind:gui?"gui":"headless",mode:"normal",label:"full-serial",optimized:false},
-      {kind:gui?"gui":"headless",mode:"normal",label:"full-optimized",optimized:true}
+      {kind:gui?"gui":"headless",mode:"normal",label:taskContextWorkflow?"full-discovery-serial":"full-serial",optimized:false},
+      {kind:gui?"gui":"headless",mode:"normal",label:taskContextWorkflow?"full-task-focused":"full-optimized",optimized:true}
     ]:[...["normal","debug","profile"].map(mode=>({kind:"headless",mode,label:"headless-"+mode})),
       ...(gui?["normal","debug","profile"].map(mode=>({kind:"gui",mode,label:"gui-"+mode})):[])]),
     {kind:"lite",mode:"normal",label:"lite-after"}];
@@ -219,7 +220,7 @@ try{
         if(!alive(runner))throw Object.assign(new Error("fixture runner exited: "+runner.exitCode),{fatal:true});
         const result=await direct({action:"agent.config"});
         const capabilities=result?.protocol?.capabilities??[];
-        return spec.kind==="lite"?!capabilities.includes("full.sessions"):capabilities.includes("full.diagnostics")&&(!spec.optimized||["full.intelligence.batch","full.jobs.wait"].every(cap=>capabilities.includes(cap)));
+        return spec.kind==="lite"?!capabilities.includes("full.sessions"):capabilities.includes("full.diagnostics")&&(!spec.optimized||["full.intelligence.batch","full.jobs.wait"].every(cap=>capabilities.includes(cap)))&&(!taskContextWorkflow||["full.intelligence.task-context","full.workspace.read-batch","full.jobs.wait"].every(cap=>capabilities.includes(cap)));
       });
       const guiIdentity=spec.kind==="gui"?await waitFor("native GUI process readiness",async()=>{
         if(!alive(runner))throw Object.assign(new Error("fixture runner exited before GUI readiness"),{fatal:true});
@@ -263,7 +264,37 @@ try{
         const mDirect=(label,payload)=>measured(label,()=>legacy(payload));
         const mFull=(action,input)=>measured(action,()=>full(action,{taskSessionId,...input}));
         try{
-          if(taskSessionId&&spec.optimized){
+          if(taskSessionId&&taskContextWorkflow){
+            // Start with a task identifier, not the source/consumer file paths.
+            // Both Full patterns use the same durable short-job wait.
+            let sourcePath,consumerPath;
+            if(spec.optimized){
+              const result=await mFull("full.intelligence.refresh",{taskContext:{consumerId:"instant-benchmark",query:"Fix value0",phase:"implement",requirements:["Preserve value0 consumer chain"]}});
+              assert.equal(result.batchComplete,true);
+              const candidate=result.taskContext.pack.items.find(r=>r.kind==="code-candidate"&&r.content.declaration?.name==="value0");
+              assert.ok(candidate);
+              sourcePath=candidate.content.path;
+              consumerPath=candidate.content.related.find(r=>r.direction==="consumer")?.path;
+              assert.equal(sourcePath,"source-0.ts");assert.equal(consumerPath,"source-1.ts");
+              const reads=await mFull("full.workspace.read",{relativePaths:[sourcePath,consumerPath]});
+              assert.equal(reads.batchComplete,true);assert.ok(reads.reads.every(r=>r.ok&&r.content.includes("value0")));
+            }else{
+              const refresh=await mFull("full.intelligence.refresh",{});assert.equal(refresh.published,true);
+              const symbols=await mFull("full.intelligence.symbols",{query:"value0"});
+              sourcePath=symbols.results.find(r=>r.name==="value0")?.source.path;assert.equal(sourcePath,"source-0.ts");
+              const deps=await mFull("full.intelligence.dependencies",{files:[sourcePath],direction:"consumers",depth:1});
+              consumerPath=deps.nodes.find(n=>n.level===1)?.file;assert.equal(consumerPath,"source-1.ts");
+              for(const relativePath of [sourcePath,consumerPath]){
+                const read=await mFull("full.workspace.read",{relativePath});assert.ok(read.content.includes("value0"));
+              }
+            }
+            const edit=await mFull("full.workspace.edit",{operations:[{op:"edit",relativePath:sourcePath,edits:[{oldText:"return 1",newText:"return 2"}]}]});
+            assert.equal(edit.succeeded,1);
+            const tested=await mFull("full.job.start",{command:"node --test bench.test.mjs",idempotencyKey:"bench-"+trial,timeoutMs:10000,waitMs:8000});
+            assert.equal(tested.settled,true);assert.equal(tested.liveOwner,false);assert.equal(tested.job.state,"exited");assert.equal(tested.job.exitCode,0);
+            assert.ok(tested.chunks.some(x=>x.text.includes("chain propagates change")));
+            assert.equal(steps.length,spec.optimized?4:7);
+          }else if(taskSessionId&&spec.optimized){
             const context=await mFull("full.intelligence.refresh",{
               queries:[{kind:"symbols",query:"value0"},{kind:"dependencies",files:["source-0.ts"],direction:"consumers"}],
               readPaths:["source-0.ts","source-1.ts"]});
@@ -345,11 +376,11 @@ try{
     source:{head:gitOutput("rev-parse","HEAD"),dirty:gitOutput("status","--porcelain").length>0},
     environment:{node:process.version,platform:process.platform,arch:process.arch,osRelease:os.release(),logicalCpus:os.cpus().length,totalMemoryBytes:os.totalmem()},
     artifacts:{headless:{version:headless.raw.version,sha256:headless.archiveSha256},gui:gui?{version:gui.raw.version,sha256:gui.archiveSha256}:null,ephemeralTestTrust:true},
-    procedure:{idleMs,samples,trials,transport,variantOrder:rows.filter(row=>row.launch==="initial-install").map(row=>row.variant),fixtureSourceFiles:codingWorkflow?65:64,workflow:codingWorkflow?"identical 64-source chain: retrieve symbol/consumer/source, exact edit, actual node --test, assert exit/output, restore bytes between trials; serial Full polls status every25ms; optimized Full fuses retrieval and waits up to8s; Lite grep is lexical rather than semantic graph":null,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
+    procedure:{idleMs,samples,trials,transport,variantOrder:rows.filter(row=>row.launch==="initial-install").map(row=>row.variant),fixtureSourceFiles:codingWorkflow?65:64,workflow:taskContextWorkflow?"identifier-only discovery: Full serial refresh/symbol/dependency/two scoped reads versus one task context + multi-read; both edit and wait for real test; same 64-source chain; Lite lexical baseline":codingWorkflow?"identical 64-source chain: retrieve symbol/consumer/source, exact edit, actual node --test, assert exit/output, restore bytes between trials; serial Full polls status every25ms; optimized Full fuses retrieval and waits up to8s; Lite grep is lexical rather than semantic graph":null,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
       startup:"Core capabilities ready; GUI variants additionally require observed named GUI process; initial-install vs verified-cache; OS page cache is not flushed; identical fixture-only CLI IPC lifecycle entry adapter",legacyToolComparison:"difference of P95s, bounded by Lite observations before and after variants"},
     rows,budgets,limitations:[
       "This is an authenticated loopback "+transport+" -> Worker -> actual CLI/Core -> installed Full host scripted workflow; it excludes production WAN and model planning/tool-selection time.",
-      ...(codingWorkflow?["Full serial and optimized use the same candidate; serial is the old call pattern control. The 25ms polling delay belongs to this harness, not a required Full API behavior.",
+      ...(codingWorkflow?[taskContextWorkflow?"Both Full discovery patterns use the same candidate and bounded job wait; source and consumer paths are derived from query results.":"Full serial and optimized use the same candidate; serial is the old call pattern control. The 25ms polling delay belongs to this harness, not a required Full API behavior.",
       "Lite lexical grep and Full semantic symbol/dependency queries solve this same fixture, but are not equivalent retrieval algorithms on arbitrary repositories.",
       "Startup includes an additional GUI process observation; it is not a clean Lite/Full startup comparison.",
       "Trial0 includes first command setup. Warm statistics should use trials1 onward; small samples do not establish a production SLO."]:[]),

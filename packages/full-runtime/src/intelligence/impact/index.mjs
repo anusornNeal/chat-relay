@@ -4,10 +4,10 @@ const sameScope=(a,b)=>["accountId","agentId","projectId","workspaceId"].every(k
 const sameRevision=(a,b)=>a&&b&&a.workspaceId===b.workspaceId&&a.generation===b.generation&&a.fingerprint===b.fingerprint;
 const assert=(ok,code)=>{if(!ok)throw Error(code);};
 const bound=(v,d,m)=>Number.isSafeInteger(v)&&v>0&&v<=m?v:d;
-const testPath=p=>/(^|\/)(?:test|tests|__tests__|androidTest|spec|testFixtures)(\/|$)|\.(?:test|spec)\.[^.]+$|(?:Test|Tests)\.(?:kt|java)$/.test(p);
+export const testPath=p=>/(^|\/)(?:test|tests|__tests__|androidTest|spec|testFixtures)(\/|$)|\.(?:test|spec)\.[^.]+$|(?:Test|Tests)\.(?:kt|java)$/.test(p);
 // Conservative naming fallback for same-package Android tests and
 // colocated JS/TS tests, distinct from an observed dependency edge.
-function testAssociation(p,isTest){
+export function testAssociation(p,isTest){
   const android=p.match(/^((?:.*\/)?src)\/(?:main|test|androidTest|testFixtures)\/(?:java|kotlin)\/(.+)\.(?:kt|java)$/);
   if(android)return "android:"+android[1]+"/"+(isTest?android[2].replace(/Tests?$/,""):android[2]);
   if(/\.(?:[cm]?[jt]s|jsx|tsx)$/.test(p)){

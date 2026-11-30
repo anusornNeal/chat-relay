@@ -33,7 +33,7 @@ export async function createLocalIntelligence({store,principal,taskSessionId,adm
     readRevision:()=>{assertBinding();return store.readWorkspaceRevision(authority);},
     publishRevision:({expectedGeneration,revision})=>{assertBinding();return store.publishWorkspaceRevision({...authority,expectedGeneration,revision});}});
   const graph=createSymbolGraph({scope,fileIndex:index,checkPressure,limits:limits.graph});
-  const context=createContextService({scope,store,taskRuntime,graph});
+  const context=createContextService({scope,store,taskRuntime,graph,fileIndex:index});
   const verification=createVerificationService({store,taskRuntime,broker});
   const controller=new AbortController();
   let inFlight=null,inFlightFilesOnly=false;
