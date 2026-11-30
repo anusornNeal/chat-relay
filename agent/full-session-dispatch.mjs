@@ -20,7 +20,7 @@ export function takeFullBootstrap(env=process.env){
   }
   return data;
 }
-export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspaceBroker,authorizePrincipal}){
+export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspaceBroker,authorizePrincipal,monitorSnapshot,requestQuit}){
   if(!bootstrap)return null;
   const {startFullHost}=await import("./full-host.mjs");
   // Presentation runs in Core and calls the same authorized dispatcher. The
@@ -63,7 +63,7 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
       require(bootstrap.localPrincipal?.agentId===agentId,"full_unauthorized");
       const {createFullDesktopBroker}=await import("./full-desktop-broker.mjs");
       desktop=await createFullDesktopBroker({host,artifact:bootstrap.artifact,sessionDirectory:bootstrap.sessionDirectory,
-        principal:bootstrap.localPrincipal,dispatch,authorizePrincipal,allowTerminal:workspaceBroker?.terminalEnabled===true});
+        principal:bootstrap.localPrincipal,dispatch,authorizePrincipal,allowTerminal:workspaceBroker?.terminalEnabled===true,monitorSnapshot,requestQuit});
     }
   }catch(error){
     try{await desktop?.close();desktopActions?.close();await workspace?.close();diagnostics?.close();}finally{await host.dispose();}
@@ -126,6 +126,7 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
     get desktopStatus(){return desktop?.status??null;},
     get capabilities(){return !closed&&host.available?["full.sessions",...(sessionLifecycle?["full.sessions.lifecycle"]:[]),...(workspace?.capabilities??[]),...(diagnostics?["full.diagnostics"]:[]),...(desktopActions?.capabilities??[])]:[];},
     dispatch,
+    monitorChanged(){try{desktop?.invalidate();}catch{/* monitoring never changes execution */}},
     async openDesktop(input){
       require(!closed&&host.available&&desktop,"full_unavailable");
       pending++;

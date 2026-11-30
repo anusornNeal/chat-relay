@@ -1,6 +1,28 @@
 import path from "node:path";
 import { humanizeToolCall } from "./toolcall-summary.mjs";
 
+export function activityCategory(item) {
+  if (item.category) return String(item.category);
+  const action = String(item.action || "");
+  if (action.startsWith("fs.")) return "Filesystem";
+  if (action.startsWith("terminal.")) return "Terminal";
+  if (action.startsWith("desktop.")) return "Desktop";
+  if (action.startsWith("learn")) return "Learn";
+  return "Agent";
+}
+
+export function activityIcon(item) {
+  const action = String(item.action || "").toLowerCase();
+  const title = String(item.operation || item.summary || "").toLowerCase();
+  if (/search/.test(action) || /^(start|search)\b/.test(title)) return "🔎";
+  if (/(^|\.)(read|readmany|getcontent)(_|$|\.)/.test(action) || /^read\b/.test(title)) return "📖";
+  if (/(^|\.)(write|edit|move|mkdir|delete)(_|$|\.)/.test(action) || /^(write|edit|create|delete|move)\b/.test(title)) return "✏️";
+  if (activityCategory(item) === "Terminal") return "📟";
+  if (activityCategory(item) === "Filesystem") return "📁";
+  return "";
+}
+
+
 // Derive concise local UI labels, not raw commands or full request payloads.
 const WORKSPACE_DIR = /^(projects?|workspaces?|repos?|repositories|code|src)$/i;
 

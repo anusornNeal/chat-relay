@@ -20,6 +20,16 @@ public static class GuiStateWindow {
   [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode,SetLastError=true)]
   static extern IntPtr SetText(IntPtr hwnd,uint msg,UIntPtr w,string l,uint flags,uint timeout,out UIntPtr value);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,UIntPtr w,IntPtr l);
+  public delegate bool EnumProc(IntPtr hwnd,IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback,IntPtr l);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,StringBuilder name,int size);
+  public static IntPtr FindOwned(uint pid,string cls){
+    IntPtr found=IntPtr.Zero;
+    EnumWindows((h,l)=>{uint owner;GetWindowThreadProcessId(h,out owner);if(owner!=pid)return true;
+      var name=new StringBuilder(128);GetClassName(h,name,128);
+      if(name.ToString()!=cls)return true;found=h;return false;},IntPtr.Zero);
+    return found;
+  }
   public static long Send(IntPtr hwnd,uint msg,long w,long l) {
     UIntPtr value; if(Number(hwnd,msg,(UIntPtr)(ulong)w,(IntPtr)l,2,1500,out value)==IntPtr.Zero)throw new Exception("owned window message timeout");
     return unchecked((long)value.ToUInt64());
@@ -49,7 +59,7 @@ public static class GuiStateWindow {
 '@
 $process=Get-Process -Id ([int]$plan.pid) -ErrorAction Stop
 if(-not [String]::Equals($process.MainModule.FileName,[IO.Path]::GetFullPath($plan.binary),[StringComparison]::OrdinalIgnoreCase)){throw "fixture process image mismatch"}
-$window=$process.MainWindowHandle
+$window=[GuiStateWindow]::FindOwned([uint32]$process.Id,"ChatRelayFullNative")
 if($window -eq [IntPtr]::Zero -or -not [GuiStateWindow]::IsWindow($window)){throw "fixture window unavailable"}
 [uint32]$windowPid=0
 [void][GuiStateWindow]::GetWindowThreadProcessId($window,[ref]$windowPid)
@@ -61,16 +71,31 @@ function Control([int]$id){
 }
 foreach($action in @($plan.actions)){
   $id=[int]$action.id
-  if($action.type -eq "close"){
-    if(-not [GuiStateWindow]::PostMessageW($window,0x10,[UIntPtr]::Zero,[IntPtr]::Zero)){throw "fixture close failed"}
-    [pscustomobject]@{ok=$true;closeRequested=$true;pid=$process.Id}|ConvertTo-Json -Compress
+  if($action.type -in @("close","tray-open","quit","visible","hidden")){
+    $kind=[string]$action.type
+    if($kind -eq "quit"){
+      [void][GuiStateWindow]::PostMessageW($window,0x111,[UIntPtr]::new([uint64]133),[IntPtr]::Zero)
+      $until=[DateTime]::UtcNow.AddSeconds(5)
+      do{$dialog=[GuiStateWindow]::FindOwned([uint32]$process.Id,"#32770");if($dialog -ne [IntPtr]::Zero){break};Start-Sleep -Milliseconds 50}while([DateTime]::UtcNow -lt $until)
+      if($dialog -eq [IntPtr]::Zero -or [GuiStateWindow]::Read($dialog) -ne "Quit Chat Relay"){throw "expected owned quit confirmation"}
+      [void][GuiStateWindow]::PostMessageW($dialog,0x111,[UIntPtr]::new([uint64]1),[IntPtr]::Zero)
+      [pscustomobject]@{ok=$true;quitConfirmed=$true;pid=$process.Id}|ConvertTo-Json -Compress
+      exit 0
+    }
+    if($kind -eq "close"){[void][GuiStateWindow]::PostMessageW($window,0x10,[UIntPtr]::Zero,[IntPtr]::Zero)}
+    if($kind -eq "tray-open"){[void][GuiStateWindow]::PostMessageW($window,0x8003,[UIntPtr]::new([uint64]1),[IntPtr]::new([int64]0x202))}
+    $visible=$kind -in @("tray-open","visible")
+    $until=[DateTime]::UtcNow.AddSeconds(8)
+    do{if(-not [GuiStateWindow]::IsWindow($window)){throw "monitor process/window disappeared"};if([GuiStateWindow]::IsWindowVisible($window) -eq $visible){break};Start-Sleep -Milliseconds 50}while([DateTime]::UtcNow -lt $until)
+    if([GuiStateWindow]::IsWindowVisible($window) -ne $visible){throw "monitor visibility mismatch: $kind"}
+    [pscustomobject]@{ok=$true;visible=$visible;pid=$process.Id}|ConvertTo-Json -Compress
     exit 0
   }
   $handle=Control $id
   if(-not [GuiStateWindow]::IsWindowEnabled($handle) -or -not [GuiStateWindow]::IsWindowVisible($handle)){throw "fixture action requires an enabled visible control: $id"}
   switch($action.type){
     "click" {
-      if($id -notin @(100,103,104,110,111,112,113,114,120,121,122,123,131,132,154,155)){throw "fixture button is not allowlisted"}
+      if($id -notin @(100,103,104,114,120,121,122,123,132)){throw "fixture button is not allowlisted"}
       [void][GuiStateWindow]::Send($handle,0xF5,0,0)
     }
     "select" {
@@ -81,12 +106,12 @@ foreach($action in @($plan.actions)){
       [void][GuiStateWindow]::Send($window,0x111,$id -bor (1 -shl 16),$handle.ToInt64())
     }
     "combo" {
-      if($id -notin @(130,146,148) -or [int]$action.index -lt 0 -or [int]$action.index -gt 24){throw "fixture combo out of bounds"}
+      if($id -notin @(130) -or [int]$action.index -lt 0 -or [int]$action.index -gt 24){throw "fixture combo out of bounds"}
       [void][GuiStateWindow]::Send($handle,0x14E,[int]$action.index,0)
       [void][GuiStateWindow]::Send($window,0x111,$id -bor (1 -shl 16),$handle.ToInt64())
     }
     "edit" {
-      if($id -notin @(101,142,144,150,152,157)){throw "fixture edit is not allowlisted"}
+      if($id -notin @(101)){throw "fixture edit is not allowlisted"}
       [GuiStateWindow]::Write($handle,[string]$action.value)
     }
     default {throw "unsupported fixture action"}
@@ -101,6 +126,7 @@ do{
   foreach($value in @($plan.expect.detailContains)){if($value -and -not $detail.Contains([string]$value)){$errors.Add("missing detail: "+$value)}}
   foreach($value in @($plan.expect.detailAbsent)){if($value -and $detail.Contains([string]$value)){$errors.Add("unexpected detail: "+$value)}}
   foreach($value in @($plan.expect.statusContains)){if($value -and -not $status.Contains([string]$value)){$errors.Add("missing status: "+$value)}}
+  foreach($id in @($plan.expect.missing)){if($null -ne $id -and [GuiStateWindow]::GetDlgItem($window,[int]$id) -ne [IntPtr]::Zero){$errors.Add("unexpected mutation control: "+$id)}}
   foreach($id in @($plan.expect.enabled)){if($null -ne $id -and -not [GuiStateWindow]::IsWindowEnabled((Control $id))){$errors.Add("disabled control: "+$id)}}
   foreach($id in @($plan.expect.disabled)){if($null -ne $id -and [GuiStateWindow]::IsWindowEnabled((Control $id))){$errors.Add("enabled control: "+$id)}}
   foreach($id in @($plan.expect.visible)){if($null -ne $id -and -not [GuiStateWindow]::IsWindowVisible((Control $id))){$errors.Add("hidden control: "+$id)}}

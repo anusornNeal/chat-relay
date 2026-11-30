@@ -12,54 +12,44 @@ import {createDesktopService,createFullDesktopBroker,redactPresentationText} fro
 
 const principal={accountId:"owner-a",agentId:"agent-a",scopes:["read","write","terminal"]};
 const cursor={consumerId:"gui-a",producerEpoch:"host-a",sequence:1};
-const createInput={title:"Task",idempotencyKey:"request-a"};
 
-test("desktop commands bind local authority and never expose a generic Core proxy",async()=>{
-  const calls=[];
-  const service=createDesktopService({principal:{...principal,scopes:["read","write"]},allowTerminal:false,dispatch:async p=>{calls.push(p);return {ok:true,result:{acknowledged:true,session:{taskSessionId:"s-a",title:"Task"}}};}});
-  for(const [action,input] of [
-    ["terminal.exec",{command:"whoami"}],
-    ["session.create",{...createInput,principal:{accountId:"other"}}],
-    ["workspace.ensure",{taskSessionId:"s-a",kind:"git",repoPath:"C:\\repo",mode:"isolated"}],
-    ["job.output",{taskSessionId:"s-a",jobId:"job-a"}]
-  ])await assert.rejects(service.command({action,input}),/full_/);
-  assert.equal(calls.length,0);
-  const result=await service.command({action:"session.create",input:createInput});
-  assert.equal(result.session.taskSessionId,"s-a");
-  assert.deepEqual(calls[0].principal,{accountId:"owner-a",agentId:"agent-a",scopes:["read","write"]});
-  assert.equal(calls[0].operation,"full.session.ensure");
+test("GUI exposes only owned output and confirmed local Quit, never task mutations",async()=>{
+  const calls=[];let quits=0;
+  const service=createDesktopService({principal,allowTerminal:true,requestQuit:()=>quits++,dispatch:async p=>{calls.push(p);return {ok:true,result:{chunks:[],outputAvailable:true}};}});
+  for(const action of ["terminal.exec","session.create","session.resume","session.new-attempt","workspace.ensure","job.cancel","session.delete"])await assert.rejects(service.command({action,input:{}}),/full_invalid_presentation_input/);
+  assert.deepEqual(Object.keys(service.commands),["job.output","agent.quit"]);
+  for(const input of [{},{confirmed:false},{confirmed:true,taskSessionId:"s-a"}])await assert.rejects(service.command({action:"agent.quit",input}),/full_/);
+  assert.equal(quits,0);assert.equal(calls.length,0);
+  assert.deepEqual(await service.command({action:"agent.quit",input:{confirmed:true}}),{acknowledged:true});
+  assert.equal(quits,1);assert.equal(calls.length,0);
+  await service.command({action:"job.output",input:{taskSessionId:"s-a",jobId:"job-a"}});
+  assert.equal(calls[0].operation,"full.job.read");
+  assert.equal(calls[0].principal.accountId,principal.accountId);
 });
-
-test("artifact workspace choice keeps a separate root and does not require terminal authority",async()=>{
-  const calls=[];
-  const service=createDesktopService({principal:{...principal,scopes:["read","write"]},allowTerminal:false,dispatch:async invocation=>{calls.push(invocation);return {ok:true,result:{binding:{workspaceKind:"artifact",mode:"isolated",state:"ready"}}};}});
-  const input={taskSessionId:"s-artifact",kind:"artifact",mode:"isolated",artifactRoot:"C:\\Artifacts"};
-  const result=await service.command({action:"workspace.ensure",input});
-  assert.equal(result.binding.workspaceKind,"artifact");
-  assert.deepEqual(calls[0].input,input);
-  assert.deepEqual(calls[0].principal.scopes,["read","write"]);
-  await assert.rejects(service.command({action:"workspace.ensure",input:{...input,repoPath:"C:\\repo"}}),/full_/);
-  await assert.rejects(service.command({action:"workspace.ensure",input:{...input,kind:"research",mode:"none"}}),/full_/);
-  assert.equal(calls.length,1);
-});
-
-test("out-of-order authorization cannot resurrect a revoked grant",async()=>{
+test("out-of-order output authorization cannot resurrect revoked grants",async()=>{
   const pending=[];let effects=0;
   const service=createDesktopService({principal,allowTerminal:true,authorizePrincipal:()=>new Promise(resolve=>pending.push(resolve)),dispatch:async()=>{effects++;return {ok:true,result:{}};}});
-  const first=assert.rejects(service.command({action:"session.create",input:createInput}),/full_presentation_permission_denied/);
-  const second=assert.rejects(service.command({action:"session.create",input:{...createInput,idempotencyKey:"request-b"}}),/full_presentation_permission_denied/);
+  const input={taskSessionId:"s-a",jobId:"job-a"};
+  const first=assert.rejects(service.command({action:"job.output",input}),/full_presentation_permission_denied/);
+  const second=assert.rejects(service.command({action:"job.output",input}),/full_presentation_permission_denied/);
   assert.equal(pending.length,2);
   pending[1]({...principal,scopes:["read"]});await second;
-  pending[0](principal);await first;
-  assert.equal(effects,0);
+  pending[0](principal);await first;assert.equal(effects,0);
 });
-
-test("cancelled authorization never dispatches a late GUI mutation",async()=>{
-  let finish,effects=0;
-  const controller=new AbortController();
+test("cancelled authorization never dispatches a late output read",async()=>{
+  let finish,effects=0;const controller=new AbortController();
   const service=createDesktopService({principal,allowTerminal:true,authorizePrincipal:()=>new Promise(resolve=>{finish=resolve;}),dispatch:async()=>{effects++;return {ok:true,result:{}};}});
-  const done=assert.rejects(service.command({action:"session.create",input:createInput,signal:controller.signal}),/full_cancelled_before_start/);
+  const done=assert.rejects(service.command({action:"job.output",input:{taskSessionId:"s-a",jobId:"job-a"},signal:controller.signal}),/full_cancelled_before_start/);
   controller.abort();finish(principal);await done;assert.equal(effects,0);
+});
+test("offline monitor stays available without exposing account task data",async()=>{
+  let quits=0,effects=0;const monitor={connection:"reconnecting"};
+  const service=createDesktopService({principal,allowTerminal:true,monitorSnapshot:()=>monitor,requestQuit:()=>quits++,authorizePrincipal:async()=>{throw Object.assign(Error("offline"),{code:"full_desktop_authorization_unavailable"});},dispatch:async()=>{effects++;return {ok:true,result:{}};}});
+  const view=await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:"s-a"}});
+  assert.deepEqual(view.sessions,[]);assert.equal(view.detail,null);assert.equal(view.sessionAccess,"unavailable");
+  assert.deepEqual(view.monitor,{...monitor,activity:[]});assert.equal(view.commands["job.output"].available,false);
+  assert.equal(view.commands["agent.quit"].available,true);assert.equal(effects,0);
+  await service.command({action:"agent.quit",input:{confirmed:true}});assert.equal(quits,1);
 });
 
 test("projection is UTF-8 bounded and selected detail preserves explicit omission",async()=>{
@@ -82,30 +72,23 @@ test("owned output is bounded and common credentials spanning chunks are redacte
 });
 
 
-test("stopped-unknown proof affects active-job selection and cancel ACK without claiming success",async()=>{
+test("stopped-unknown proof affects active-job selection without exposing job cancellation",async()=>{
   let stopped=false,effects=0;
   const unknown=()=>({jobId:"unknown-job",state:"outcome-unknown",...(stopped?{stopConfirmed:true}:{})});
   const service=createDesktopService({principal,allowTerminal:true,dispatch:async invocation=>{
     effects++;
     if(invocation.operation==="full.session.list")return {ok:true,result:{items:[{taskSessionId:"s-a",title:"Task",status:"active"}],next:null}};
-    if(invocation.operation==="full.session.snapshot")return {ok:true,result:{session:{taskSessionId:"s-a",title:"Task",status:"active",facts:{}},jobs:[unknown(),{jobId:"live-job",state:"running"}]}};
-    assert.equal(invocation.operation,"full.job.cancel");return {ok:true,result:{job:unknown(),requested:!stopped}};
+    assert.equal(invocation.operation,"full.session.snapshot");
+    return {ok:true,result:{session:{taskSessionId:"s-a",title:"Task",status:"active",facts:{}},jobs:[unknown(),{jobId:"live-job",state:"running"}]}};
   }});
   let view=await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:"s-a"}});
-  assert.equal(view.detail.job.jobId,"unknown-job","unknown without stop proof remains unresolved");
-  let cancelled=await service.command({action:"job.cancel",input:{taskSessionId:"s-a",jobId:"unknown-job"}});
-  assert.equal(cancelled.stopConfirmed,false);assert.equal(cancelled.job.state,"outcome-unknown");
-  stopped=true;
-  view=await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:"s-a"}});
-  assert.equal(view.detail.job.jobId,"live-job","confirmed stopped unknown must not hide the live job");
-  assert.equal(view.detail.jobs[0].state,"outcome-unknown");
-  assert.equal(Object.hasOwn(view.detail.jobs[0],"stopConfirmed"),false,"private proof flag is not added to the GUI job schema");
-  cancelled=await service.command({action:"job.cancel",input:{taskSessionId:"s-a",jobId:"unknown-job"}});
-  assert.equal(cancelled.stopConfirmed,true);assert.equal(cancelled.job.state,"outcome-unknown");
-  assert.equal(cancelled.job.exitCode,null);
+  assert.equal(view.detail.job.jobId,"unknown-job");
+  stopped=true;view=await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:"s-a"}});
+  assert.equal(view.detail.job.jobId,"live-job");assert.equal(view.detail.jobs[0].state,"outcome-unknown");
+  assert.equal(Object.hasOwn(view.detail.jobs[0],"stopConfirmed"),false);
   const before=effects;
-  await assert.rejects(service.command({action:"job.cancel",input:{taskSessionId:"s-a",jobId:"unknown-job",stopConfirmed:true}}),/full_invalid_presentation_input/);
-  assert.equal(effects,before,"caller-supplied stop proof is never dispatched");
+  await assert.rejects(service.command({action:"job.cancel",input:{taskSessionId:"s-a",jobId:"unknown-job"}}),/full_invalid_presentation_input/);
+  assert.equal(effects,before);
 });
 
 test("snapshot and output reads cannot create an invalidation feedback loop",()=>{

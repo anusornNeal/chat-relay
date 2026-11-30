@@ -25,6 +25,9 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_FRAME: usize = 65_536;
 const WM_DELIVERY: u32 = 0x8001;
 const WM_INVALIDATE: u32 = 0x8002;
+const WM_TRAY: u32 = 0x8003;
+const WM_QUIT_MONITOR: u32 = 0x8004;
+const WM_SHOW_MONITOR: u32 = 0x8005;
 const WS_CHILD: u32 = 0x40000000;
 const WS_VISIBLE: u32 = 0x10000000;
 const WS_TABSTOP: u32 = 0x10000;
@@ -112,18 +115,32 @@ extern "system" {
     fn GetWindowLongPtrW(hwnd: H, index: i32) -> isize;
     fn GetClientRect(hwnd: H, rect: *mut Rect) -> i32;
     fn MoveWindow(hwnd: H, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
-    fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SetWindowTextW(hwnd: H, text: *const u16) -> i32;
     fn GetWindowTextW(hwnd: H, text: *mut u16, max: i32) -> i32;
     fn GetWindowTextLengthW(hwnd: H) -> i32;
     fn EnableWindow(hwnd: H, enabled: i32) -> i32;
-    fn SetFocus(hwnd: H) -> H;
     fn GetKeyState(key: i32) -> i16;
     fn LoadCursorW(instance: H, name: *const u16) -> H;
     fn InvalidateRect(hwnd: H, rect: *const Rect, erase: i32) -> i32;
     fn SetTimer(hwnd: H, id: usize, ms: u32, callback: *const c_void) -> usize;
     fn KillTimer(hwnd: H, id: usize) -> i32;
     fn MessageBoxW(hwnd: H, text: *const u16, title: *const u16, kind: u32) -> i32;
+    fn LoadIconW(instance: H, name: *const u16) -> H;
+    fn SetForegroundWindow(hwnd: H) -> i32;
+    fn CreatePopupMenu() -> H;
+    fn AppendMenuW(menu: H, flags: u32, id: usize, label: *const u16) -> i32;
+    fn TrackPopupMenu(
+        menu: H,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: H,
+        rect: *const Rect,
+    ) -> i32;
+    fn DestroyMenu(menu: H) -> i32;
+    fn GetCursorPos(point: *mut Point) -> i32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -145,6 +162,53 @@ extern "system" {
 #[link(name = "gdi32")]
 extern "system" {
     fn GetStockObject(index: i32) -> H;
+    fn CreateSolidBrush(color: u32) -> H;
+    fn SetTextColor(dc: H, color: u32) -> u32;
+    fn SetBkColor(dc: H, color: u32) -> u32;
+    fn SetDCBrushColor(dc: H, color: u32) -> u32;
+    fn SetBkMode(dc: H, mode: i32) -> i32;
+}
+#[repr(C)]
+struct NotifyIconData {
+    size: u32,
+    hwnd: H,
+    id: u32,
+    flags: u32,
+    callback: u32,
+    icon: H,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    version: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: [u8; 16],
+    balloon_icon: H,
+}
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconData) -> i32;
+}
+unsafe fn tray(hwnd: H, add: bool) -> bool {
+    let mut data: NotifyIconData = std::mem::zeroed();
+    data.size = std::mem::size_of::<NotifyIconData>() as u32;
+    data.hwnd = hwnd;
+    data.id = 1;
+    data.flags = 7;
+    data.callback = WM_TRAY;
+    data.icon = LoadIconW(0, 32512usize as *const u16);
+    for (slot, ch) in data
+        .tip
+        .iter_mut()
+        .zip("Chat Relay - Local Agent".encode_utf16())
+    {
+        *slot = ch;
+    }
+    Shell_NotifyIconW(if add { 0 } else { 2 }, &mut data) != 0
+}
+unsafe fn show_monitor(hwnd: H) {
+    ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE: reopen without interrupting other apps.
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -458,6 +522,13 @@ fn subscriber(
                     {
                         return Err("full_invalid_presentation_response".into());
                     }
+                    if event["events"].as_array().is_some_and(|events| {
+                        events.iter().any(|e| e["action"] == "presentation.open")
+                    }) {
+                        unsafe {
+                            PostMessageW(hwnd, WM_SHOW_MONITOR, 0, 0);
+                        }
+                    }
                     // Fence each authenticated event, including coalesced ones.
                     invalidation.fetch_add(1, Ordering::SeqCst);
                     if !dirty.swap(true, Ordering::Relaxed) {
@@ -489,6 +560,7 @@ struct App {
     snapshot: Value,
     selected: String,
     chosen_job: String,
+    show_sessions: bool,
     scope: String,
     tab: usize,
     after: String,
@@ -502,8 +574,8 @@ struct App {
     refresh_requested: bool,
     busy_action: bool,
     connected: bool,
-    form: u8,
-    form_order: u8,
+    tray_ready: bool,
+    taskbar_created: u32,
     detail_label_tab: usize,
     output: String,
     output_job: String,
@@ -511,7 +583,6 @@ struct App {
     output_gap: bool,
     output_unavailable: bool,
     notice: String,
-    keys: HashMap<String, (String, String)>,
 }
 impl App {
     fn control(&self, id: u32) -> H {
@@ -575,9 +646,12 @@ impl App {
             .or_else(|| s.get("job").filter(|v| v.is_object()))
     }
     fn allowed(&self, action: &str) -> bool {
-        self.connected
-            && !self.busy_action
-            && self.snapshot["commands"][action]["available"] == true
+        !self.busy_action
+            && if action == "agent.quit" {
+                true
+            } else {
+                self.connected && self.snapshot["commands"][action]["available"] == true
+            }
     }
     fn state_path(&self) -> Option<&PathBuf> {
         self.bootstrap.state_path.as_ref()
@@ -605,6 +679,7 @@ impl App {
                             let selected = value_str(&v, "selected");
                             if value_str(&v, "scope") == self.scope && id(selected) {
                                 self.selected = selected.into();
+                                self.show_sessions = true;
                                 self.tab = v["tab"].as_u64().unwrap_or(0).min(3) as usize;
                                 self.refresh_requested = true;
                             }
@@ -621,7 +696,9 @@ impl App {
         }
         // This request consumes the pending invalidation debounce. A timer
         // left armed here could queue a redundant refresh after this delivery.
-        unsafe { KillTimer(self.hwnd, 1); }
+        unsafe {
+            KillTimer(self.hwnd, 1);
+        }
         self.dirty.store(false, Ordering::Relaxed);
         self.refresh_requested = false;
         self.busy_snapshot = true;
@@ -652,6 +729,9 @@ impl App {
             return;
         }
         self.selected = selected;
+        if !self.selected.is_empty() {
+            self.show_sessions = true;
+        }
         self.chosen_job.clear();
         self.clear_output();
         self.generation += 1;
@@ -660,22 +740,14 @@ impl App {
         self.render();
         self.snapshot_request();
     }
-    fn submit(&mut self, action: &str, mut input: Value) {
+    fn submit(&mut self, action: &str, input: Value) {
         if !self.allowed(action) {
             self.notice = "Action unavailable with the current permissions.".into();
             self.render_status();
             return;
         }
-        if action.starts_with("session.") {
-            let fingerprint = input.to_string();
-            let entry = self
-                .keys
-                .entry(action.into())
-                .or_insert_with(|| (fingerprint.clone(), key()));
-            if entry.0 != fingerprint {
-                *entry = (fingerprint, key());
-            }
-            input["idempotencyKey"] = json!(entry.1);
+        if !["job.output", "agent.quit"].contains(&action) {
+            return;
         }
         let work = Work {
             generation: self.generation,
@@ -718,12 +790,25 @@ impl App {
         } else if self.busy_snapshot {
             "Refreshing host snapshot…".into()
         } else if self.connected {
-            if self.snapshot["commands"]["session.create"]["available"] != true {
-                "Host connected · read-only permission".into()
-            } else if self.snapshot["terminalEnabled"] != true {
-                "Host connected · terminal actions unavailable".into()
+            let monitor = &self.snapshot["monitor"];
+            if monitor.is_object() {
+                let access = if self.snapshot["sessionAccess"] == "unavailable" {
+                    " | Session access unavailable"
+                } else {
+                    ""
+                };
+                format!(
+                    "Host connected | Relay: {}{}
+{} | {} active | {} calls | {} errors",
+                    value_str(monitor, "connection"),
+                    access,
+                    value_str(monitor, "agentName"),
+                    monitor["active"].as_u64().unwrap_or(0),
+                    monitor["calls"].as_u64().unwrap_or(0),
+                    monitor["errors"].as_u64().unwrap_or(0)
+                )
             } else {
-                "Host connected · local companion".into()
+                "Host connected | Monitoring".into()
             }
         } else {
             "Disconnected · displayed data may be stale".into()
@@ -733,25 +818,26 @@ impl App {
     }
     fn render(&mut self) {
         self.render_status();
-        self.enable(110, self.allowed("session.create"));
-        self.enable(
-            111,
-            self.allowed("session.resume") && !self.selected.is_empty(),
+        let monitor = &self.snapshot["monitor"];
+        self.set_text(11, "RELAY FULL   /   MONITOR");
+        let active = monitor["active"].as_u64().unwrap_or(0);
+        let calls = monitor["calls"].as_u64().unwrap_or(0);
+        let errors = monitor["errors"].as_u64().unwrap_or(0);
+        self.set_text(12, &format!("{} ACTIVE   ·   {} TOOL CALLS   ·   {} ERRORS", active, calls, errors));
+        self.set_text(204, "AGENT OVERVIEW");
+        let inspector = format!(
+            "AGENT\r\n{}\r\n\r\nCONNECTION\r\n{}\r\n\r\nUPTIME\r\n{}s\r\n\r\nRECONNECTS\r\n{}\r\n\r\nCAPABILITIES\r\nTerminal  {}\r\nDesktop   {}\r\nLearn     {}\r\n\r\nSESSION\r\n{}",
+            value_str(monitor, "agentName"),
+            value_str(monitor, "connection"),
+            monitor["uptimeSeconds"].as_u64().unwrap_or(0),
+            monitor["reconnects"].as_u64().unwrap_or(0),
+            if monitor["terminalEnabled"] == true { "Enabled" } else { "Disabled" },
+            if monitor["desktopEnabled"] == true { "Enabled" } else { "Disabled" },
+            monitor["learnEvents"].as_u64().unwrap_or(0),
+            if self.selected.is_empty() { "No session selected" } else { value_str(self.session().unwrap_or(&Value::Null), "status") }
         );
-        self.enable(
-            112,
-            self.allowed("session.new-attempt") && !self.selected.is_empty(),
-        );
-        let workspace_ready = self
-            .session()
-            .is_some_and(|s| ["ready", "pending"].contains(&value_str(&s["workspace"], "state")));
-        self.enable(
-            113,
-            self.allowed("workspace.ensure")
-                && !self.selected.is_empty()
-                && value_str(&self.snapshot["detail"], "taskSessionId") == self.selected
-                && !workspace_ready,
-        );
+        self.set_text(205, &inspector);
+        self.enable(133, !self.busy_action);
         self.enable(103, !self.pages.is_empty() && !self.busy_snapshot);
         self.enable(
             104,
@@ -840,14 +926,18 @@ impl App {
             .and_then(|s| s["jobs"].as_array())
             .cloned()
             .unwrap_or_default();
-        let ids: Vec<String> = jobs
+        let mut ids: Vec<String> = jobs
             .iter()
             .map(|j| value_str(j, "jobId").to_owned())
             .collect();
-        let job_rows: Vec<String> = jobs
+        let mut job_rows: Vec<String> = jobs
             .iter()
             .map(|j| format!("{} · {}", value_str(j, "jobId"), job_label(j)))
             .collect();
+        if !jobs.is_empty() {
+            ids.insert(0, String::new());
+            job_rows.insert(0, "Current job (automatic)".into());
+        }
         if job_rows != self.job_rows {
             unsafe {
                 SendMessageW(self.control(130), 0x14b, 0, 0);
@@ -866,10 +956,16 @@ impl App {
             self.job_rows = job_rows;
         }
         if !self.job_ids.contains(&self.chosen_job) {
-            self.chosen_job = self
-                .session()
-                .map(|s| value_str(&s["job"], "jobId").to_owned())
-                .unwrap_or_default();
+            self.chosen_job.clear();
+        }
+        // The empty selection follows the broker's current job. Do not pin
+        // the first observed job forever; only an explicit choice pins it.
+        let current_job = self
+            .job()
+            .map(|job| value_str(job, "jobId").to_owned())
+            .unwrap_or_default();
+        if !self.output_job.is_empty() && self.output_job != current_job {
+            self.clear_output();
         }
         let job_index = self
             .job_ids
@@ -879,11 +975,6 @@ impl App {
         unsafe {
             SendMessageW(self.control(130), CB_SETCURSEL, job_index, 0);
         }
-        let can_cancel = self
-            .job()
-            .is_some_and(|j| ["accepted", "running"].contains(&value_str(j, "state")))
-            && self.allowed("job.cancel");
-        self.enable(131, can_cancel);
         self.enable(132, self.allowed("job.output") && self.job().is_some());
         for (i, label) in ["Activity", "Changes", "Output", "Evidence"]
             .iter()
@@ -894,7 +985,19 @@ impl App {
                 &format!("{}{}", if i == self.tab { "• " } else { "" }, label),
             );
         }
-        let detail = self.detail_text();
+        self.set_text(
+            114,
+            if self.show_sessions {
+                "Overview"
+            } else {
+                "Sessions"
+            },
+        );
+        let detail = self
+            .detail_text()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
         if self.text(20) != detail {
             let h = self.control(20);
             let top = unsafe { SendMessageW(h, 0xce, 0, 0) }; // EM_GETFIRSTVISIBLELINE
@@ -917,9 +1020,94 @@ impl App {
         self.layout();
     }
     fn detail_text(&self) -> String {
+        if self.snapshot["sessionAccess"] == "unavailable" {
+            return "Session access unavailable. Private task data cleared. Local agent monitoring remains available.".into();
+        }
         let Some(s) = self.session() else {
             return if self.selected.is_empty() {
-                "Choose a session to inspect or resume.\r\n\r\nNew creates a task session. Workspace chooses Git, isolated artifacts, or a task without a worktree.\r\n\r\nClosing this window leaves Core and its jobs running.".into()
+                let monitor = &self.snapshot["monitor"];
+                let mut lines = vec![
+                    "LIVE ACTIVITY  ·  Latest first".to_owned(),
+                    "".into(),
+                    format!(
+                        "Local agent: {} | v{}",
+                        value_str(monitor, "agentName"),
+                        value_str(monitor, "version")
+                    ),
+                    format!(
+                        "Relay: {} | {}",
+                        value_str(monitor, "relayHost"),
+                        value_str(monitor, "connection")
+                    ),
+                    format!(
+                        "Uptime: {}s | Reconnects: {}",
+                        monitor["uptimeSeconds"].as_u64().unwrap_or(0),
+                        monitor["reconnects"].as_u64().unwrap_or(0)
+                    ),
+                    format!(
+                        "Terminal: {} | Desktop: {} | Learn events: {}",
+                        if monitor["terminalEnabled"] == true {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        if monitor["desktopEnabled"] == true {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        monitor["learnEvents"].as_u64().unwrap_or(0)
+                    ),
+                    "".into(),
+                    "Recent tool calls".into(),
+                ];
+                if let Some(activity) = self.snapshot["monitor"]["activity"].as_array() {
+                    for e in activity.iter().rev().take(40) {
+                        let project = value_str(e, "project");
+                        let operation = value_str(e, "operation");
+                        let time = value_str(e, "time");
+                        let status = if e["status"] == "running" {
+                            " · Running".into()
+                        } else if e["ok"] == false {
+                            format!(" · Failed · {} ms", e["durationMs"].as_u64().unwrap_or(0))
+                        } else if let Some(ms) = e["durationMs"].as_u64() {
+                            format!(" · {} ms", ms)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!(
+                            "{}  {}{}",
+                            if time.is_empty() {
+                                value_str(e, "at")
+                            } else {
+                                time
+                            },
+                            if project.is_empty() {
+                                "General"
+                            } else {
+                                project
+                            },
+                            status
+                        ));
+                        lines.push(format!(
+                            "{}  {}",
+                            value_str(e, "icon"),
+                            if operation.is_empty() {
+                                value_str(e, "action")
+                            } else {
+                                operation
+                            }
+                        ));
+                        lines.push(String::new());
+                    }
+                    if activity.is_empty() {
+                        lines.push("No tool activity yet.".into());
+                    }
+                }
+                lines.push(
+                    "\r\nChoose a session to inspect. ChatGPT manages all tasks.\r\nClosing the monitor leaves Core and its jobs running.".into(),
+                );
+                lines.join("\r\n")
             } else {
                 "Loading selected session…\r\n\r\nRefresh if the connection was interrupted.".into()
             };
@@ -1070,212 +1258,72 @@ impl App {
         }
     }
     fn layout(&mut self) {
-        // Stock MSAA/UIA proxies use the immediately preceding STATIC label.
-        // Update the separate label, preserving the detail control's text/value.
-        if self.detail_label_tab != self.tab {
-            self.set_text(
-                203,
-                [
-                    "Session activity",
-                    "Session changes",
-                    "Job output",
-                    "Verification evidence",
-                ][self.tab.min(3)],
-            );
-            self.detail_label_tab = self.tab;
+        // Desktop workspace: top status bar, session explorer, activity canvas
+        // and a compact inspector. Every pane is presentation-only.
+        let label_tab = if self.selected.is_empty() { 4 } else { self.tab.min(3) };
+        if self.detail_label_tab != label_tab {
+            self.set_text(203, [
+                "Session activity", "Session changes", "Job output",
+                "Verification evidence", "Live activity",
+            ][label_tab]);
+            self.detail_label_tab = label_tab;
         }
-        // Reused Project/Base field follows the visual form order. Reorder only
-        // on context changes; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE preserves focus.
-        if self.form_order != self.form {
-            let reordered = unsafe {
-                match self.form {
-                    1 => SetWindowPos(self.control(144), self.control(143), 0, 0, 0, 0, 0x13) != 0,
-                    2 => {
-                        SetWindowPos(self.control(153), self.control(150), 0, 0, 0, 0, 0x13) != 0
-                            && SetWindowPos(self.control(144), self.control(153), 0, 0, 0, 0, 0x13)
-                                != 0
-                    }
-                    _ => true,
-                }
-            };
-            if reordered {
-                self.form_order = self.form;
-            } else {
-                self.notice =
-                    "Keyboard navigation order could not be updated. Reopen the window.".into();
-                self.render_status();
-            }
+        let mut r = Rect { left: 0, top: 0, right: 1280, bottom: 800 };
+        unsafe { GetClientRect(self.hwnd, &mut r); }
+        let w = (r.right - r.left).max(760);
+        let h = (r.bottom - r.top).max(520);
+        let pad = 16;
+        let top = 58;
+        let bottom = h - 16;
+        let content_h = (bottom - top).max(240);
+        let inspector_w = if w >= 1120 { 224 } else { 0 };
+        let explorer_w = if self.show_sessions { if w >= 1120 { 264 } else { 230 } } else { 0 };
+        let gap = 12;
+        let content_x = pad + if explorer_w > 0 { explorer_w + gap } else { 0 };
+        let content_w = (w - content_x - pad - inspector_w - if inspector_w > 0 { gap } else { 0 }).max(300);
+        let inspector_x = content_x + content_w + gap;
+
+        self.position(11, pad, 12, 220, 28);
+        self.position(10, 250, 12, 360, 28);
+        self.position(12, 630, 16, (w - 850).max(180), 22);
+        self.position(100, w - 206, 10, 88, 30);
+        self.position(133, w - 108, 10, 92, 30);
+        self.position(114, pad, 42, 116, 24);
+
+        for id in [101, 102, 103, 104, 105] { self.show(id, self.show_sessions); }
+        let session_detail = !self.selected.is_empty();
+        for id in [130, 120, 121, 122, 123] { self.show(id, session_detail); }
+        self.show(132, session_detail && self.tab == 2);
+        self.show(204, inspector_w > 0);
+        self.show(205, inspector_w > 0);
+
+        if self.show_sessions {
+            self.position(201, pad, top, explorer_w, 24);
+            self.position(101, pad, top + 30, explorer_w, 28);
+            let list_y = top + 66;
+            let list_h = (content_h - 112).max(100);
+            self.position(102, pad, list_y, explorer_w, list_h);
+            let page_y = list_y + list_h + 8;
+            self.position(103, pad, page_y, 72, 26);
+            self.position(105, pad + 78, page_y + 4, (explorer_w - 164).max(30), 20);
+            self.position(104, pad + explorer_w - 72, page_y, 72, 26);
         }
-        let mut r = Rect {
-            left: 0,
-            top: 0,
-            right: 400,
-            bottom: 580,
-        };
-        unsafe {
-            GetClientRect(self.hwnd, &mut r);
-        }
-        let w = (r.right - r.left).max(300);
-        let h = (r.bottom - r.top).max(340);
-        let pad = 10;
-        let cw = w - 20;
-        self.enable(
-            154,
-            if self.form == 1 {
-                self.allowed("session.create")
-            } else {
-                self.allowed("workspace.ensure")
-                    && (self.combo(146) != 0
-                        || self.combo(148) != 0
-                        || self.snapshot["terminalEnabled"] == true)
-            },
-        );
-        self.position(10, pad, 10, cw - 84, 36);
-        self.position(100, w - 84, 10, 74, 28);
-        for id in [
-            101, 102, 103, 104, 105, 110, 111, 112, 113, 114, 120, 121, 122, 123, 130, 131, 132, 20,
-        ] {
-            self.show(id, self.form == 0 && (id != 132 || self.tab == 2));
-        }
-        let kind = self.combo(146);
-        let mode = self.combo(148);
-        for id in 140..=157 {
-            let visible = match self.form {
-                1 => [140, 141, 142, 143, 144, 154, 155].contains(&id),
-                2 => {
-                    [140, 141, 145, 146, 154, 155].contains(&id)
-                        || kind == 0
-                            && ([147, 148, 149, 150].contains(&id)
-                                || mode == 0 && [144, 153].contains(&id)
-                                || mode == 2 && [151, 152].contains(&id))
-                        || kind == 4 && [156, 157].contains(&id)
-                }
-                _ => false,
-            };
-            // Hide only fields that leave the form. Hiding and re-showing the
-            // active combobox/edit would lose keyboard focus during refresh.
-            self.show(id, visible);
-        }
-        if self.form != 0 {
-            self.show(140, true);
-            self.set_text(
-                140,
-                if self.form == 1 {
-                    "Create session"
-                } else {
-                    "Choose workspace"
-                },
-            );
-            self.position(140, pad, 52, cw, 22);
-            if self.form == 1 {
-                for id in [141, 142, 143, 144, 154, 155] {
-                    self.show(id, true);
-                }
-                self.set_text(141, "Task title");
-                self.position(141, pad, 84, cw, 20);
-                self.position(142, pad, 106, cw, 28);
-                self.set_text(143, "Project key (optional)");
-                self.position(143, pad, 146, cw, 20);
-                self.position(144, pad, 168, cw, 28);
-                self.position(154, pad, 216, 130, 30);
-                self.position(155, pad + 138, 216, 100, 30);
-            } else {
-                for id in [145, 146, 154, 155] {
-                    self.show(id, true);
-                }
-                self.set_text(145, "Task kind");
-                self.position(145, pad, 82, 110, 20);
-                self.position(146, pad + 116, 78, cw - 116, 170);
-                let git = self.combo(146) == 0;
-                let artifact = self.combo(146) == 4;
-                let mode = self.combo(148);
-                self.show(147, git);
-                self.show(148, git);
-                self.set_text(147, "Workspace mode");
-                self.position(147, pad, 120, 110, 20);
-                self.position(148, pad + 116, 116, cw - 116, 150);
-                let mut y = 158;
-                if git {
-                    self.show(149, true);
-                    self.show(150, true);
-                    self.set_text(149, "Absolute repository path");
-                    self.position(149, pad, y, cw, 20);
-                    self.position(150, pad, y + 22, cw, 28);
-                    y += 62;
-                    if mode == 2 {
-                        self.show(151, true);
-                        self.show(152, true);
-                        self.set_text(151, "Absolute shared checkout path");
-                        self.position(151, pad, y, cw, 20);
-                        self.position(152, pad, y + 22, cw, 28);
-                        y += 62;
-                    }
-                    if mode == 0 {
-                        self.show(153, true);
-                        self.show(144, true);
-                        self.set_text(153, "Base ref (optional; default HEAD)");
-                        self.position(153, pad, y, cw, 20);
-                        self.position(144, pad, y + 22, cw, 28);
-                        y += 62;
-                    }
-                    self.show(141, true);
-                    self.set_text(
-                        141,
-                        match mode {
-                            0 => "Isolated worktree · requires local terminal permission",
-                            1 => "Main checkout · edits share your existing checkout",
-                            _ => "Shared checkout · sessions share file changes",
-                        },
-                    );
-                    self.position(141, pad, y, cw, 40);
-                    y += 44;
-                } else if artifact {
-                    self.show(156, true);
-                    self.show(157, true);
-                    self.set_text(156, "Absolute artifact directory");
-                    self.position(156, pad, y, cw, 20);
-                    self.position(157, pad, y + 22, cw, 28);
-                    y += 62;
-                    self.show(141, true);
-                    self.set_text(141, "Separate artifact folder for this task. Git and terminal permission are not required.");
-                    self.position(141, pad, y, cw, 40);
-                    y += 44;
-                } else {
-                    self.show(141, true);
-                    self.set_text(141, "This task does not need a Git worktree.");
-                    self.position(141, pad, y, cw, 40);
-                    y += 44;
-                }
-                self.position(154, pad, y, 130, 30);
-                self.position(155, pad + 138, y, 100, 30);
-            }
-            return;
-        }
-        self.position(101, pad, 52, cw, 26);
-        let list_h = ((h - 330) / 2).clamp(58, 160);
-        self.position(102, pad, 84, cw, list_h);
-        let mut y = 90 + list_h;
-        self.position(103, pad, y, 72, 24);
-        self.position(105, pad + 80, y + 4, cw - 160, 20);
-        self.position(104, w - 82, y, 72, 24);
-        y += 32;
-        let bw = (cw - 18) / 4;
-        for (i, id) in [110, 111, 112, 113].iter().enumerate() {
-            self.position(*id, pad + i as i32 * (bw + 6), y, bw, 28);
-        }
-        y += 36;
-        self.position(130, pad, y, cw - 82, 170);
-        self.position(131, w - 84, y, 74, 26);
-        y += 34;
-        let tw = (cw - 12) / 4;
+
+        self.position(203, content_x, top, content_w, 24);
+        let tabs_y = top + 32;
+        if session_detail { self.position(130, content_x, tabs_y, content_w, 28); }
+        let tab_y = if session_detail { tabs_y + 36 } else { tabs_y };
+        let tab_w = ((content_w - 12) / 4).max(56);
         for i in 0..4 {
-            self.position(120 + i, pad + i as i32 * (tw + 4), y, tw, 27);
+            self.position(120 + i, content_x + i as i32 * (tab_w + 4), tab_y, tab_w, 28);
         }
-        y += 33;
-        self.position(20, pad, y, cw, (h - y - 42).max(60));
-        self.position(132, pad, h - 34, 120, 26);
-        self.show(132, self.tab == 2);
-        self.position(114, w - 130, h - 34, 120, 26);
+        let detail_y = tab_y + 36;
+        self.position(20, content_x, detail_y, content_w, (bottom - detail_y - 4).max(100));
+        if inspector_w > 0 {
+            self.position(204, inspector_x, top, inspector_w, 24);
+            self.position(205, inspector_x, top + 34, inspector_w, content_h - 34);
+        }
+        self.position(132, content_x, bottom - 30, 116, 26);
     }
     fn handle_delivery(&mut self, delivery: Delivery) {
         let work = delivery.work;
@@ -1300,6 +1348,11 @@ impl App {
                             self.connected = true;
                             self.notice.clear();
                             self.snapshot = value;
+                            if self.snapshot["sessionAccess"] == "unavailable" {
+                                self.clear_output();
+                                self.chosen_job.clear();
+                                self.tab = 0;
+                            }
                             if scope != self.scope {
                                 self.scope = scope;
                                 self.selected.clear();
@@ -1314,15 +1367,6 @@ impl App {
                                 self.chosen_job.clear();
                                 self.clear_output();
                                 self.generation += 1;
-                                self.keys.remove("session.resume");
-                                self.keys.remove("session.new-attempt");
-                                for id in [150, 152, 157] {
-                                    self.set_text(id, "");
-                                }
-                                if self.form == 2 {
-                                    self.form = 0;
-                                    self.set_text(144, "");
-                                }
                                 self.save_selection();
                                 self.notice = "Selected session is unavailable. Local view and saved selection cleared.".into();
                             }
@@ -1342,6 +1386,8 @@ impl App {
                         {
                             self.snapshot = json!({});
                             self.clear_output();
+                            self.chosen_job.clear();
+                            self.tab = 0;
                             self.notice = format!(
                                 "Access unavailable; displayed data cleared: {}",
                                 message(&error)
@@ -1382,30 +1428,11 @@ impl App {
                                 "Output loaded.".into()
                             };
                         }
-                    } else {
-                        self.keys.remove(&work.action);
-                        if work.selected == self.selected {
-                            self.notice = if work.action == "job.cancel" {
-                                if value["stopConfirmed"] != true {
-                                    "Cancellation requested; waiting for confirmed stop.".into()
-                                } else if value_str(&value["job"], "state") == "outcome-unknown" {
-                                    "Job stop confirmed; command outcome unknown.".into()
-                                } else {
-                                    "Job stop confirmed.".into()
-                                }
-                            } else {
-                                "Saved by the host.".into()
-                            };
-                            let selected = value_str(&value["session"], "taskSessionId");
-                            if id(selected) {
-                                self.selected = selected.into();
-                                self.chosen_job.clear();
-                                self.clear_output();
-                                self.save_selection();
-                            }
-                            self.form = 0;
+                    } else if work.action == "agent.quit" && value["acknowledged"] == true {
+                        self.notice = "Stopping local agent...".into();
+                        unsafe {
+                            PostMessageW(self.hwnd, WM_QUIT_MONITOR, 0, 0);
                         }
-                        self.refresh_requested = true;
                     }
                 }
                 Err(error) => {
@@ -1426,6 +1453,8 @@ impl App {
                         self.connected = false;
                         self.snapshot = json!({});
                         self.clear_output();
+                        self.chosen_job.clear();
+                        self.tab = 0;
                         self.notice = format!(
                             "Access unavailable; displayed data cleared: {}",
                             message(&error)
@@ -1437,6 +1466,22 @@ impl App {
         self.render();
         if self.refresh_requested && !self.busy_action {
             self.snapshot_request();
+        }
+    }
+    fn quit_agent(&mut self) {
+        if !self.allowed("agent.quit") {
+            return;
+        }
+        let confirmed = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                wide("Stop Chat Relay? Active jobs may be interrupted.").as_ptr(),
+                wide("Quit Chat Relay").as_ptr(),
+                0x131, // Default to Cancel.
+            )
+        };
+        if confirmed == 1 {
+            self.submit("agent.quit", json!({"confirmed":true}));
         }
     }
     fn command(&mut self, id: u32, notification: u32) {
@@ -1465,30 +1510,12 @@ impl App {
                     self.snapshot_request();
                 }
             }
-            (110, 0) => {
-                self.form = 1;
-                self.set_text(142, "");
-                self.set_text(144, "");
-                self.layout();
-                unsafe {
-                    SetFocus(self.control(142));
-                }
-            }
-            (111, 0) => self.submit("session.resume", json!({"taskSessionId":self.selected})),
-            (112, 0) => self.submit(
-                "session.new-attempt",
-                json!({"taskSessionId":self.selected}),
-            ),
-            (113, 0) => {
-                self.form = 2;
-                self.set_text(144, "");
-                self.layout();
-                unsafe {
-                    SetFocus(self.control(146));
-                }
-            }
             (114, 0) => {
-                self.change_selection(String::new());
+                self.show_sessions = !self.show_sessions;
+                if !self.show_sessions {
+                    self.change_selection(String::new());
+                }
+                self.render();
             }
             (120..=123, 0) => {
                 self.tab = (id - 120) as usize;
@@ -1509,58 +1536,8 @@ impl App {
                     }
                 }
             }
-            (131, 0) => {
-                if let Some(job) = self.job() {
-                    self.submit(
-                        "job.cancel",
-                        json!({"taskSessionId":self.selected,"jobId":value_str(job,"jobId")}),
-                    );
-                }
-            }
             (132, 0) => self.output_request(false),
-            (146 | 148, 1) => self.layout(),
-            (154, 0) => {
-                if self.form == 1 {
-                    let title = self.text(142).trim().to_owned();
-                    if title.is_empty() {
-                        self.notice = "Enter a task title.".into();
-                        self.render_status();
-                        return;
-                    }
-                    let mut input = json!({"title":title});
-                    let project = self.text(144).trim().to_owned();
-                    if !project.is_empty() {
-                        input["projectKey"] = json!(project);
-                    }
-                    self.submit("session.create", input);
-                } else if self.form == 2 {
-                    let kind = ["git", "research", "desktop", "read-only", "artifact"]
-                        [self.combo(146).min(4)];
-                    let mut input = json!({"taskSessionId":self.selected,"kind":kind});
-                    if kind == "git" {
-                        let mode = ["isolated", "main", "shared"][self.combo(148).min(2)];
-                        input["mode"] = json!(mode);
-                        input["repoPath"] = json!(self.text(150).trim());
-                        if mode == "shared" {
-                            input["sharedPath"] = json!(self.text(152).trim());
-                        }
-                        let base = self.text(144).trim().to_owned();
-                        if mode == "isolated" && !base.is_empty() {
-                            input["baseRef"] = json!(base);
-                        }
-                    } else if kind == "artifact" {
-                        input["mode"] = json!("isolated");
-                        input["artifactRoot"] = json!(self.text(157).trim());
-                    } else {
-                        input["mode"] = json!("none");
-                    }
-                    self.submit("workspace.ensure", input);
-                }
-            }
-            (155, 0) => {
-                self.form = 0;
-                self.render();
-            }
+            (133, 0) => self.quit_agent(),
             _ => {}
         }
     }
@@ -1595,17 +1572,74 @@ impl Drop for UiGuard {
     }
 }
 unsafe extern "system" fn window_proc(hwnd: H, msg: u32, w: usize, l: isize) -> isize {
-    // DestroyWindow synchronously sends WM_DESTROY. Handle close outside the
-    // mutable UI-state borrow so ordinary Alt-F4 always ends the message loop.
+    // Native controls use a quiet charcoal palette with readable warm-neutral text.
+    if matches!(msg, 0x133 | 0x134 | 0x135 | 0x138) {
+        let dc = w as H;
+        let (background, foreground) = match msg {
+            0x135 => (0x0040392f, 0x00f4f0e8),
+            0x133 | 0x134 => (0x002b2520, 0x00e8e1d8),
+            _ => (0x00231f1b, 0x00c9c2b8),
+        };
+        SetTextColor(dc, foreground);
+        SetBkColor(dc, background);
+        SetDCBrushColor(dc, background);
+        SetBkMode(dc, 1);
+        return GetStockObject(18);
+    }
+    // Closing hides the monitor when a tray icon exists. Only explicit Quit exits the agent.
+    if msg == WM_SHOW_MONITOR {
+        show_monitor(hwnd);
+        return 0;
+    }
+    if msg == WM_QUIT_MONITOR {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if msg == WM_TRAY {
+        if l as u32 == 0x202 || l as u32 == 0x203 {
+            show_monitor(hwnd);
+        } else if l as u32 == 0x205 {
+            let menu = CreatePopupMenu();
+            if menu != 0 {
+                AppendMenuW(menu, 0, 1, wide("Open monitor").as_ptr());
+                AppendMenuW(menu, 0, 2, wide("Quit Chat Relay").as_ptr());
+                let mut p = Point { x: 0, y: 0 };
+                GetCursorPos(&mut p);
+                SetForegroundWindow(hwnd);
+                let choice = TrackPopupMenu(menu, 0x102, p.x, p.y, 0, hwnd, null());
+                DestroyMenu(menu);
+                if choice == 1 {
+                    show_monitor(hwnd);
+                }
+                if choice == 2 {
+                    show_monitor(hwnd);
+                    PostMessageW(hwnd, 0x111, 133, 0);
+                }
+            }
+        }
+        return 0;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if !ptr.is_null() && msg == (*ptr).taskbar_created && msg != 0 {
+        if UI_BORROWED.with(Cell::get) {
+            PostMessageW(hwnd, msg, 0, 0);
+        } else {
+            (*ptr).tray_ready = tray(hwnd, true);
+        }
+        return 0;
+    }
     if msg == 0x10 {
         if UI_BORROWED.with(Cell::get) {
             PostMessageW(hwnd, 0x10, 0, 0);
+        } else if !ptr.is_null() && (*ptr).tray_ready {
+            ShowWindow(hwnd, 0);
         } else {
             DestroyWindow(hwnd);
         }
         return 0;
     }
     if msg == 0x02 {
+        tray(hwnd, false);
         KillTimer(hwnd, 1);
         PostQuitMessage(0);
         return 0;
@@ -1613,7 +1647,7 @@ unsafe extern "system" fn window_proc(hwnd: H, msg: u32, w: usize, l: isize) -> 
     if msg == 0x24 {
         // WM_GETMINMAXINFO
         let info = &mut *(l as *mut MinMaxInfo);
-        info.min_track = Point { x: 360, y: 460 };
+        info.min_track = Point { x: 760, y: 520 };
         return 0;
     }
     // System commands (maximize, move, DPI/layout changes) may synchronously
@@ -1711,6 +1745,7 @@ pub fn run() {
     unsafe {
         let instance = GetModuleHandleW(null());
         let name = wide("ChatRelayFullNative");
+        let background = CreateSolidBrush(0x00231f1b);
         let class = WndClass {
             style: 3,
             proc: Some(window_proc),
@@ -1719,7 +1754,7 @@ pub fn run() {
             instance,
             icon: 0,
             cursor: LoadCursorW(0, 32512usize as *const u16),
-            background: 16,
+            background,
             menu: null(),
             name: name.as_ptr(),
         };
@@ -1733,8 +1768,8 @@ pub fn run() {
             0x00cf0000 | 0x02000000,
             i32::MIN,
             0,
-            420,
-            620,
+            1280,
+            820,
             0,
             0,
             instance,
@@ -1746,6 +1781,8 @@ pub fn run() {
         let mut controls = HashMap::new();
         for (id, class, title, style) in [
             (10, "STATIC", "Connecting to host…", 0),
+            (11, "STATIC", "RELAY FULL   /   MONITOR", 0),
+            (12, "STATIC", "", 0),
             (100, "BUTTON", "Refresh", WS_TABSTOP),
             (200, "STATIC", "Find task or project on this page", 0),
             (101, "EDIT", "", WS_TABSTOP | 0x80),
@@ -1754,39 +1791,19 @@ pub fn run() {
             (103, "BUTTON", "Previous", WS_TABSTOP),
             (104, "BUTTON", "Next", WS_TABSTOP),
             (105, "STATIC", "Page 1", 0x1),
-            (110, "BUTTON", "New", WS_TABSTOP),
-            (111, "BUTTON", "Resume", WS_TABSTOP),
-            (112, "BUTTON", "New attempt", WS_TABSTOP),
-            (113, "BUTTON", "Workspace", WS_TABSTOP),
             (120, "BUTTON", "Activity", WS_TABSTOP),
             (121, "BUTTON", "Changes", WS_TABSTOP),
             (122, "BUTTON", "Output", WS_TABSTOP),
             (123, "BUTTON", "Evidence", WS_TABSTOP),
             (202, "STATIC", "Session jobs", 0),
             (130, "COMBOBOX", "Job", WS_TABSTOP | WS_VSCROLL | 0x3),
-            (131, "BUTTON", "Cancel job", WS_TABSTOP),
             (132, "BUTTON", "Read output", WS_TABSTOP),
-            (114, "BUTTON", "Clear selection", WS_TABSTOP),
+            (133, "BUTTON", "Quit Agent", WS_TABSTOP),
+            (114, "BUTTON", "Overview", WS_TABSTOP),
             (203, "STATIC", "Session activity", 0),
+            (204, "STATIC", "AGENT OVERVIEW", 0),
+            (205, "EDIT", "", WS_TABSTOP | WS_VSCROLL | 0x4 | 0x40 | 0x800),
             (20, "EDIT", "", WS_TABSTOP | WS_VSCROLL | 0x4 | 0x40 | 0x800),
-            (140, "STATIC", "", 0),
-            (141, "STATIC", "", 0),
-            (142, "EDIT", "", WS_TABSTOP | 0x80),
-            (143, "STATIC", "", 0),
-            (144, "EDIT", "", WS_TABSTOP | 0x80),
-            (145, "STATIC", "", 0),
-            (146, "COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | 0x3),
-            (147, "STATIC", "", 0),
-            (148, "COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | 0x3),
-            (149, "STATIC", "", 0),
-            (150, "EDIT", "", WS_TABSTOP | 0x80),
-            (156, "STATIC", "", 0),
-            (157, "EDIT", "", WS_TABSTOP | 0x80),
-            (151, "STATIC", "", 0),
-            (152, "EDIT", "", WS_TABSTOP | 0x80),
-            (153, "STATIC", "", 0),
-            (154, "BUTTON", "Save", WS_TABSTOP),
-            (155, "BUTTON", "Back", WS_TABSTOP),
         ] {
             controls.insert(id, make_control(hwnd, instance, id, class, title, style));
         }
@@ -1794,50 +1811,18 @@ pub fn run() {
         // labels stay hidden but precede their controls in native sibling order,
         // giving both standard MSAA and UIA proxies an explicit accessible name.
         // https://learn.microsoft.com/en-us/accessibility-tools-docs/items/win32/edit_name
-        for id in [200, 201, 202, 203] {
+        for id in [200, 202, 203] {
             ShowWindow(controls[&id], 0);
         }
-        for text in [
-            "Code / Git",
-            "Research",
-            "Desktop task",
-            "Read-only task",
-            "Artifact task",
-        ] {
-            SendMessageW(
-                controls[&146],
-                CB_ADDSTRING,
-                0,
-                wide(text).as_ptr() as isize,
-            );
-        }
-        for text in ["Isolated worktree", "Main checkout", "Shared checkout"] {
-            SendMessageW(
-                controls[&148],
-                CB_ADDSTRING,
-                0,
-                wide(text).as_ptr() as isize,
-            );
-        }
-        SendMessageW(controls[&146], CB_SETCURSEL, 0, 0);
-        SendMessageW(controls[&148], CB_SETCURSEL, 0, 0);
         SendMessageW(
             controls[&101],
             0x1501,
             0,
             wide("Find task or project on this page").as_ptr() as isize,
         ); // EM_SETCUEBANNER
-        for (id, limit) in [
-            (101, 200),
-            (142, 200),
-            (144, 256),
-            (150, 512),
-            (152, 512),
-            (157, 512),
-            (20, 24000),
-        ] {
+        for (id, limit) in [(101, 200), (20, 24000), (205, 3000)] {
             SendMessageW(controls[&id], 0xc5, limit, 0);
-        } // EM_SETLIMITTEXT
+        }
         let alive = Arc::new(AtomicBool::new(true));
         let dirty = Arc::new(AtomicBool::new(false));
         let invalidation = Arc::new(AtomicU64::new(0));
@@ -1853,6 +1838,7 @@ pub fn run() {
             snapshot: json!({}),
             selected: String::new(),
             chosen_job: String::new(),
+            show_sessions: true,
             scope: String::new(),
             tab: 0,
             after: String::new(),
@@ -1866,8 +1852,8 @@ pub fn run() {
             refresh_requested: false,
             busy_action: false,
             connected: false,
-            form: 0,
-            form_order: 0,
+            tray_ready: tray(hwnd, true),
+            taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             detail_label_tab: 0,
             output: String::new(),
             output_job: String::new(),
@@ -1875,7 +1861,6 @@ pub fn run() {
             output_gap: false,
             output_unavailable: false,
             notice: String::new(),
-            keys: HashMap::new(),
         });
         let ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -1883,7 +1868,8 @@ pub fn run() {
         (*ptr).render();
         (*ptr).snapshot_request();
         UI_BORROWED.with(|flag| flag.set(false));
-        ShowWindow(hwnd, 5);
+        // Opening the monitor must not steal the foreground from other apps.
+        ShowWindow(hwnd, 8); // SW_SHOWNA
         UpdateWindow(hwnd);
         subscriber(hwnd, b, alive, dirty, invalidation);
         let mut msg: Msg = std::mem::zeroed();
@@ -1892,7 +1878,7 @@ pub fn run() {
                 && msg.wparam == 0x41
                 && GetKeyState(0x11) < 0
                 && GetKeyState(0x12) >= 0 // Preserve AltGr / Ctrl+Alt shortcuts.
-                && [101, 142, 144, 150, 152, 157, 20]
+                && [101, 20]
                     .iter()
                     .any(|id| (*ptr).control(*id) == msg.hwnd)
             {

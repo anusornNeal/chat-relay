@@ -190,16 +190,7 @@ async fn presentation_command(
     action: String,
     input: Value,
 ) -> std::result::Result<Value, String> {
-    if ![
-        "session.create",
-        "session.resume",
-        "session.new-attempt",
-        "workspace.ensure",
-        "job.output",
-        "job.cancel",
-    ]
-    .contains(&action.as_str())
-    {
+    if !["job.output", "agent.quit"].contains(&action.as_str()) {
         return Err("full_presentation_permission_denied".into());
     }
     if !input.is_object() {

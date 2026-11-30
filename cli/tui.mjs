@@ -1,4 +1,5 @@
 import { humanizeToolCall } from "../agent/toolcall-summary.mjs";
+import { activityCategory, activityIcon } from "../agent/toolcall-context.mjs";
 
 const ESC = "\x1b[";
 const RESET = "\x1b[0m";
@@ -284,6 +285,7 @@ function normalizeRelay(value) {
 }
 
 export function shouldUseTui(options = {}, stdout = process.stdout) {
+  if (options.full === true) return false;
   if (options.tuiEnabled === false) return false;
   if (options.tuiEnabled === true) return true;
   return Boolean(stdout?.isTTY);
@@ -317,26 +319,6 @@ function cellPad(value, width) {
   return clipped + " ".repeat(Math.max(0, width - terminalCellWidth(clipped)));
 }
 
-function activityCategory(item) {
-  if (item.category) return String(item.category);
-  const action = String(item.action || "");
-  if (action.startsWith("fs.")) return "Filesystem";
-  if (action.startsWith("terminal.")) return "Terminal";
-  if (action.startsWith("desktop.")) return "Desktop";
-  if (action.startsWith("learn")) return "Learn";
-  return "Agent";
-}
-
-function activityIcon(item) {
-  const action = String(item.action || "").toLowerCase();
-  const title = String(item.operation || item.summary || "").toLowerCase();
-  if (/search/.test(action) || /^(start|search)\b/.test(title)) return "🔎";
-  if (/(^|\.)(read|readmany|getcontent)(_|$|\.)/.test(action) || /^read\b/.test(title)) return "📖";
-  if (/(^|\.)(write|edit|move|mkdir|delete)(_|$|\.)/.test(action) || /^(write|edit|create|delete|move)\b/.test(title)) return "✏️";
-  if (activityCategory(item) === "Terminal") return "📟";
-  if (activityCategory(item) === "Filesystem") return "📁";
-  return "";
-}
 
 function shortActivityDetail(value, project) {
   const normalized = String(value || "").replace(/\\/g, "/").replace(/\s+/g, " ").trim();

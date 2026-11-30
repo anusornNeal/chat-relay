@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$GuiProcessId,
-    [ValidateSet('dashboard','create','workspace-isolated','workspace-main','workspace-shared','workspace-artifact')][string]$Phase='dashboard',
+    [ValidateSet('overview','sessions','detail')][string]$Phase='overview',
     [ValidateSet('Activity','Changes','Output','Evidence')][string]$DetailTab='Activity',
     [string]$OutputPath
 )
@@ -19,29 +19,22 @@ $null=$root.Current.ProcessId
 # before registering proxies. Register only here; no machine/provider settings change.
 [System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly($provider.GetName())
 $expected=[ordered]@{}
-if ($Phase -eq 'dashboard') {
+if ($Phase -eq 'overview') {
+    $expected['20']=@('Live activity','ControlType.Document')
+    $expected['114']=@('Sessions','ControlType.Button')
+    $expected['133']=@('Quit Agent','ControlType.Button')
+} else {
     $expected['101']=@('Find task or project on this page','ControlType.Edit')
     $expected['102']=@('Task sessions','ControlType.List')
-    $expected['130']=@('Session jobs','ControlType.ComboBox')
-    $detailNames=@{Activity='Session activity';Changes='Session changes';Output='Job output';Evidence='Verification evidence'}
-    $expected['20']=@($detailNames[$DetailTab],'ControlType.Document')
-} elseif ($Phase -eq 'create') {
-    $expected['142']=@('Task title','ControlType.Edit')
-    $expected['144']=@('Project key (optional)','ControlType.Edit')
-} else {
-    $expected['146']=@('Task kind','ControlType.ComboBox')
-    if ($Phase -eq 'workspace-artifact') {
-        $expected['157']=@('Absolute artifact directory','ControlType.Edit')
+    if ($Phase -eq 'detail') {
+        $expected['130']=@('Session jobs','ControlType.ComboBox')
+        $detailNames=@{Activity='Session activity';Changes='Session changes';Output='Job output';Evidence='Verification evidence'}
+        $expected['20']=@($detailNames[$DetailTab],'ControlType.Document')
     } else {
-        $expected['148']=@('Workspace mode','ControlType.ComboBox')
-        $expected['150']=@('Absolute repository path','ControlType.Edit')
-        if ($Phase -eq 'workspace-isolated') {
-            $expected['144']=@('Base ref (optional; default HEAD)','ControlType.Edit')
-        } elseif ($Phase -eq 'workspace-shared') {
-            $expected['152']=@('Absolute shared checkout path','ControlType.Edit')
-        }
+        $expected['20']=@('Live activity','ControlType.Document')
     }
 }
+
 $rows=@(foreach ($id in $expected.Keys) {
     $condition=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty,$id)
     $element=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)

@@ -9,7 +9,7 @@ const jobStates=new Set(["accepted","running","cancel-requested","exited","cance
 const modes=new Set(["isolated","shared","main","none"]);
 const statusSet=new Set(["active","pending","running","blocked","ready-for-review","completed","failed","cancelled","outcome-unknown"]);
 const validCursor=v=>v&&id(v.consumerId)&&id(v.producerEpoch)&&Number.isSafeInteger(v.sequence)&&v.sequence>=0;
-const ACTIONS=["session.create","session.resume","session.new-attempt","workspace.ensure","job.output","job.cancel"];
+const ACTIONS=["job.output","agent.quit"];
 export const LIMITS=Object.freeze({sessions:100,activity:100,changes:100,outputChars:12000});
 export function jobLabel(job){
   if(!job||!jobStates.has(job.state))return "Unknown";
@@ -34,14 +34,14 @@ export function normalizeSnapshot(raw){
   if(!raw||raw.apiVersion!==FULL_API_VERSION||!id(raw.ownerEpoch)||!validCursor(raw.cursor)||raw.cursor.producerEpoch!==raw.ownerEpoch)throw new Error("Invalid presentation snapshot");
   if(new TextEncoder().encode(JSON.stringify(raw)).byteLength>FULL_LIMITS.frameBytes)throw new Error("Presentation snapshot too large");
   const sessions=[],seen=new Set();
-  for(const s of list(raw.sessions,LIMITS.sessions)){
+  for(const s of list(raw.sessionAccess==="unavailable"?[]:raw.sessions,LIMITS.sessions)){
     const session=normalizeSession(s);
     if(!session||seen.has(session.taskSessionId))continue;
     seen.add(session.taskSessionId);sessions.push(session);
   }
   const commands=Object.fromEntries(ACTIONS.map(action=>[action,{available:raw.commands?.[action]?.available===true,reason:str(raw.commands?.[action]?.reason,128)||"Unavailable from this host"}]));
   return {apiVersion:FULL_API_VERSION,ownerEpoch:raw.ownerEpoch,scopeId:id(raw.scopeId)?raw.scopeId:null,cursor:{consumerId:raw.cursor.consumerId,producerEpoch:raw.cursor.producerEpoch,sequence:raw.cursor.sequence},
-    sessions,detail:normalizeSession(raw.detail),selectedUnavailable:raw.selectedUnavailable===true,next:id(raw.next)?raw.next:null,commands,terminalEnabled:raw.terminalEnabled===true,activityRetention:str(raw.activityRetention,240),
+    sessions,sessionAccess:raw.sessionAccess==="unavailable"?"unavailable":"available",monitor:raw.monitor&&typeof raw.monitor==="object"?{agentName:str(raw.monitor.agentName,128),version:str(raw.monitor.version,64),relayHost:str(raw.monitor.relayHost,200),connection:str(raw.monitor.connection,64),calls:Number(raw.monitor.calls)||0,errors:Number(raw.monitor.errors)||0,active:Number(raw.monitor.active)||0,uptimeSeconds:Number(raw.monitor.uptimeSeconds)||0,reconnects:Number(raw.monitor.reconnects)||0,terminalEnabled:raw.monitor.terminalEnabled===true,desktopEnabled:raw.monitor.desktopEnabled===true,learnEvents:Number(raw.monitor.learnEvents)||0,activity:list(raw.sessionAccess==="unavailable"?[]:raw.monitor.activity,40).filter(e=>e&&typeof e==="object").map(e=>({at:str(e.at,40),time:str(e.time,16),type:str(e.type,32),action:str(e.action,100),category:str(e.category,32),icon:str(e.icon,8),operation:str(e.operation,128),project:str(e.project,64),status:str(e.status,16),ok:typeof e.ok==="boolean"?e.ok:null,durationMs:Number.isFinite(e.durationMs)?e.durationMs:null}))}:null,detail:raw.sessionAccess==="unavailable"?null:normalizeSession(raw.detail),selectedUnavailable:raw.selectedUnavailable===true,next:id(raw.next)?raw.next:null,commands,terminalEnabled:raw.terminalEnabled===true,activityRetention:str(raw.activityRetention,240),
     partial:raw.partial===true||(raw.sessions?.length??0)>LIMITS.sessions};
 }
 function errorMessage(error){
@@ -63,7 +63,7 @@ export function createPresentationModel({snapshot,command,notify=()=>{},restoreS
   const remember=selectedId=>{if(state.snapshot?.scopeId)try{rememberSelection(state.snapshot.scopeId,selectedId);}catch{}};
   const clearOutput=()=>{outputGeneration++;return {output:null,outputLoading:outputFlight};};
   const queueCurrent=()=>{if(refreshFlight||commandFlight)refreshAgain=true;};
-  const denyAccess=error=>{generation++;refreshAgain=false;update({connection:"denied",loading:!!refreshFlight,snapshot:null,...clearOutput(),error:"Current access was denied. Displayed data was cleared.",actionError:errorMessage(error),actionNotice:null});};
+  const denyAccess=error=>{generation++;refreshAgain=false;update({connection:"denied",loading:!!refreshFlight,snapshot:null,tab:"Activity",...clearOutput(),error:"Current access was denied. Displayed data was cleared.",actionError:errorMessage(error),actionNotice:null});};
   async function refreshOnce(){
     const request=++generation,selectedId=state.selectedId;
     try{
@@ -84,7 +84,7 @@ export function createPresentationModel({snapshot,command,notify=()=>{},restoreS
       // authenticated detail lookup may invalidate this exact selection.
       const unavailable=next.selectedUnavailable&&id(selectedId)&&chosen===selectedId;
       if(unavailable){chosen=null;next.detail=null;next.sessions=next.sessions.filter(s=>s.taskSessionId!==selectedId);}
-      const outputReset=changedScope||!sameEpoch||chosen!==state.selectedId||unavailable?clearOutput():{};
+      const outputReset=changedScope||!sameEpoch||chosen!==state.selectedId||unavailable||next.sessionAccess==="unavailable"?clearOutput():{};
       update({snapshot:next,selectedId:chosen,connection:"connected",error:null,gap:false,...outputReset,
         ...(state.connection==="denied"?{actionError:null}:{}),
         ...(unavailable?{actionError:null,actionNotice:"Selected session is unavailable. Its local view and saved selection were cleared."}:{})});
@@ -140,20 +140,10 @@ export function createPresentationModel({snapshot,command,notify=()=>{},restoreS
     async nextPage(){const next=state.snapshot?.next;if(!next||state.loading)return;update({pages:[...state.pages,state.after].slice(-100),after:next});await api.refresh();},
     async previousPage(){if(!state.pages.length||state.loading)return;const pages=state.pages.slice();const after=pages.pop();update({pages,after});await api.refresh();},
     async act(action,input){
-      if(commandFlight||disposed)return null;
-      if(typeof command!=="function"||!state.snapshot?.commands[action]?.available){update({actionError:"This action is unavailable from the current host."});return null;}
-      const selected=state.selectedId,scope=state.snapshot.scopeId;
+      if(action!=="agent.quit"||commandFlight||disposed||typeof command!=="function"||!state.snapshot?.commands[action]?.available)return null;
       update({actionError:null,actionNotice:null});
-      try{
-        const result=await runCommand(action,input);
-        if(disposed||scope!==state.snapshot?.scopeId)return null;
-        // Retain a definite ACK for idempotency-key cleanup, but never paint
-        // its notice or change selection after the user has moved elsewhere.
-        if(state.selectedId!==selected){await api.refresh();return result;}
-        if(result?.session?.taskSessionId)api.select(result.session.taskSessionId);
-        update({actionNotice:action==="job.cancel"?(result.stopConfirmed?(result.job?.state==="outcome-unknown"?"Job stop confirmed; command outcome unknown.":"Job stop confirmed."):"Cancellation requested. Waiting for confirmed stop."):"Saved by the host."});
-        await api.refresh();return result;
-      }catch(error){if(!disposed&&scope===state.snapshot?.scopeId){if(authorityDenied(error))denyAccess(error);else if(state.selectedId===selected)update({actionError:errorMessage(error)});}return null;}
+      try{return await runCommand(action,input);}
+      catch(error){if(!disposed)update({actionError:errorMessage(error)});return null;}
       finally{await drainAfterCommand();}
     },
     async loadOutput(jobId,{reset=false}={}){

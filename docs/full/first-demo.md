@@ -1,6 +1,6 @@
 # First Full demo — Windows x64
 
-**Ready for a scoped local Windows x64 demo with candidate.14.** This is an installed, authenticated loopback demonstration using disposable test trust. Complete cross-platform P0 and production release remain open; no production connector is activated.
+**Candidate.14 below is historical.** The local Windows production agent now uses unified Full candidate.16 with a monitoring-only native GUI. Actual production MCP `full.session.list`, `full.intelligence.refresh`, `full.workspace.read` and `full.intelligence.search` have been observed. For current monitor behavior see [GUI demo](../../scripts/full-packaging/gui-demo.md) and [integration status](integration-status.md). The older loopback instructions below use disposable test trust and are retained as historical evidence; GUI creation/cancel steps no longer apply. Cross-platform P0 and public distribution remain open.
 
 ## Verified local candidate
 

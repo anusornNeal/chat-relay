@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 type SnapshotInput={selectedId?:string|null;after?:string};
-type Command="session.create"|"session.resume"|"session.new-attempt"|"workspace.ensure"|"job.output"|"job.cancel";
+type Command="job.output"|"agent.quit";
 const decode=(value:unknown)=>typeof value==="string"?JSON.parse(value):value;
 // Native shell holds bootstrap credentials. JavaScript receives only a bounded
 // account-scoped projection and the fixed command set; no generic Core proxy.

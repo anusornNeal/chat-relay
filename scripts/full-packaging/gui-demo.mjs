@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import {watch} from "node:fs";
 import path from "node:path";
 import net from "node:net";
-import {spawn,execFileSync} from "node:child_process";
+import {spawn,execFileSync,execFile} from "node:child_process";
 import {once} from "node:events";
 import {randomUUID,generateKeyPairSync,sign,createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
@@ -43,7 +43,7 @@ assert.ok(process.argv[2],"GUI candidate directory required");
 const repo=fileURLToPath(new URL("../../",import.meta.url));
 const candidate=path.resolve(process.argv[2]),args=process.argv.slice(3);
 const option=name=>{const index=args.indexOf(name);return index<0?null:args[index+1];};
-const scenario=option("--scenario")??"full";
+const scenario=option("--scenario")??"full",automated=args.includes("--automated-monitor");
 assert.ok(["full","selection"].includes(scenario),"scenario must be full or selection");
 const maximumMs=Number(option("--minutes")??20)*60000;
 assert.ok(Number.isSafeInteger(maximumMs)&&maximumMs>=120000&&maximumMs<=1800000);
@@ -168,20 +168,25 @@ async function stopRunner(){
   runner=null;
 }
 async function selected(){
+  if(!taskSessionId){
+    const created=await full("full.session.ensure",{intent:"create",title,projectKey,idempotencyKey:"monitor-demo"});
+    assert.equal(created.acknowledged,true);taskSessionId=created.session.taskSessionId;
+    await full("full.workspace.ensure",{taskSessionId,kind:"git",mode:"isolated",repoPath:allowed});
+  }
   const listed=await full("full.session.list",{limit:32});
   assert.equal(listed.next,null,"fixture session set must fit one page");
   const matches=listed.items.filter(session=>session.title===title&&session.projectKey===projectKey);
-  assert.equal(matches.length,1,"create exactly one named session through the real GUI");
+  assert.equal(matches.length,1,"create exactly one named session through MCP");
   const selectedId=matches[0].taskSessionId;assert.ok(id(selectedId));
   if(taskSessionId)assert.equal(selectedId,taskSessionId);else taskSessionId=selectedId;
   const snapshot=await full("full.session.snapshot",{taskSessionId});
-  assert.equal(snapshot.workspace?.mode,"isolated","GUI must explicitly bind the default isolated worktree");
+  assert.equal(snapshot.workspace?.mode,"isolated","MCP must explicitly bind the default isolated worktree");
   assert.equal(snapshot.workspace?.state,"ready");
   workspaceId=snapshot.workspace.workspaceId;assert.ok(id(workspaceId));
   workspaceRoot=path.join(allowed,".workspace","worktrees","full-"+workspaceId);
   assert.equal(await fs.readFile(path.join(workspaceRoot,"fixture.txt"),"utf8"),"GUI fixture\n");
   if(initialEpoch)assert.equal(snapshot.cursor.producerEpoch,initialEpoch);else initialEpoch=snapshot.cursor.producerEpoch;
-  report.checks.sessionCreatedInGui=true;report.checks.isolatedWorkspaceBoundInGui=true;
+  report.checks.sessionCreatedThroughMcp=true;report.checks.isolatedWorkspaceBoundThroughMcp=true;
   report.session={taskSessionId,workspaceId,mode:"isolated",revision:snapshot.session.revision};
   return snapshot;
 }
@@ -197,17 +202,31 @@ async function legacyStatus(){
   assert.ok(report.legacy?.sessionId,"start the legacy terminal phase first");
   return direct({action:"terminal.read.compact",sessionId:report.legacy.sessionId,afterSeq:0,maxChars:1000,outputMode:"tail",outputChars:1000,waitMs:0});
 }
+async function nativeDrive(actions=[],expect={}){
+  const gui=initialChildren[1];
+  const matches=(await fs.readdir(path.join(home,"full-cache"),{recursive:true})).filter(name=>name.replaceAll("\\","/").endsWith("/gui/chat-relay-full-desktop.exe"));
+  assert.equal(matches.length,1,"unique installed GUI image");
+  const plan=path.join(root,"native-plan-"+randomUUID()+".json");
+  await fs.writeFile(plan,JSON.stringify({pid:gui.pid,binary:path.join(home,"full-cache",matches[0]),actions,expect}));
+  try{
+    const observed=await new Promise((resolve,reject)=>execFile("powershell.exe",["-NoProfile","-NonInteractive","-File",path.join(repo,"scripts/full-packaging/native-state-driver.ps1"),"-PlanPath",plan],{encoding:"utf8",windowsHide:true,timeout:22000},(error,stdout,stderr)=>{if(error)reject(Error("native observation: "+stdout+" "+stderr));else resolve(JSON.parse(stdout));}));
+    assert.equal(observed.ok,true);(report.nativeObservations??=[]).push(observed);return observed;
+  }finally{await fs.rm(plan,{force:true});}
+}
+async function selectMonitor(taskId){
+  const listed=await full("full.session.list",{limit:32});
+  await nativeDrive([{type:"click",id:114}],{rowsCount:listed.items.length,visible:[102],missing:[110,111,112,113,131,140,142,144,146,148,150,154]});
+  const index=listed.items.findIndex(s=>s.taskSessionId===taskId);assert.ok(index>=0);
+  await nativeDrive([{type:"select",id:102,index}],{detailContains:[taskId]});
+}
 async function reopenCompanion(which){
   const deleted=which==="deleted";
   if(deleted){
     assert.equal(report.checks.deletedSelectionCleared,true);
-    await waitFor("deleted selection GUI normal exit",async()=>{
-      const tree=await sameCore(),previousGui=initialChildren[1];
-      return !tree.processes.some(process=>process.pid===previousGui.pid&&process.birth===previousGui.birth);
-    },15000);
+    await nativeDrive([{type:"hidden"}]);
   }
   const before=await sameCore(),[host,previousGui]=initialChildren;
-  assert.ok(!before.processes.some(process=>process.pid===previousGui.pid&&process.birth===previousGui.birth),"close the current GUI before reopening");
+  assert.ok(before.processes.some(process=>process.pid===previousGui.pid&&process.birth===previousGui.birth),"hidden monitor must remain alive");
   const beforeJob=deleted?null:which==="legacy"?await legacyStatus():await statusOf("continuity");
   if(!deleted){
     assert.equal(which==="legacy"?beforeJob.status:beforeJob.state,"running");
@@ -218,13 +237,12 @@ async function reopenCompanion(which){
     stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
   await waitFor("explicit existing-owner GUI reopen",()=>!alive(companionRequest),15000);
   assert.equal(companionRequest.exitCode,0,"second CLI must acknowledge reopening and exit");
-  const tree=await waitFor("replacement GUI under the original Core",async()=>{
-    const value=await sameCore(),guis=value.processes.filter(process=>process.ppid===currentCore.pid&&process.imageName?.toLowerCase()==="chat-relay-full-desktop.exe");
-    return guis.length===1&&!(guis[0].pid===previousGui.pid&&guis[0].birth===previousGui.birth)?value:null;
-  },15000);
-  assert.ok(tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth),"Full host birth identity changed during GUI reopen");
-  const gui=tree.processes.find(process=>process.ppid===currentCore.pid&&process.imageName?.toLowerCase()==="chat-relay-full-desktop.exe");
-  initialChildren=[host,{pid:gui.pid,birth:gui.birth,imageName:gui.imageName}];
+  await nativeDrive([{type:"visible"}]);
+  const tree=await sameCore();
+  assert.ok(tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth),"Full host changed");
+  const gui=tree.processes.find(process=>process.pid===previousGui.pid&&process.birth===previousGui.birth);
+  assert.ok(gui,"show the same GUI, not another process");
+  assert.equal(tree.processes.filter(process=>process.ppid===currentCore.pid&&process.imageName?.toLowerCase()==="chat-relay-full-desktop.exe").length,1);
   const snapshot=await full("full.session.snapshot",{taskSessionId:deleted?report.selection.ids[0]:taskSessionId});
   assert.equal(snapshot.cursor.producerEpoch,deleted?report.deletion.ownerEpoch:initialEpoch);
   const afterJob=deleted?null:which==="legacy"?await legacyStatus():await statusOf("continuity");
@@ -253,7 +271,7 @@ async function launchJob(which){
   await selected();
   if(report.jobs[which])return {...await statusOf(which),retry:true};
   const isContinuity=which==="continuity";
-  if(isContinuity)assert.equal(report.checks.cancelConfirmed,true,"observe GUI cancellation before starting continuity job");
+  if(isContinuity)assert.equal(report.checks.cancelConfirmed,true,"observe MCP cancellation before starting continuity job");
   const command="node demo-job.mjs "+(isContinuity?"continuity":"cancel")+"; exit $LASTEXITCODE";
   if(isContinuity){
     const refreshed=await full("full.intelligence.refresh",{taskSessionId});assert.equal(refreshed.published,true);
@@ -318,24 +336,24 @@ async function selectionCommand(action){
     report.selection.baseline=before;report.selection.unassignedTerminal={sessionId:launched.sessionId,status:terminal.status,exitCode:terminal.exitCode};
     report.checks.ambiguousHintRequiresChoice=true;
     return {ids,expectedResumeTaskId:ids[1],title:"GUI duplicate P0",projectKey:"gui-duplicate-p0",sharedPath,ambiguousDisposition:"choose-session",
-      next:"Select the exact expected ID in the GUI and click Resume; then use verify-selection."};
+      next:"Select the exact expected ID in the monitor; then use verify-selection."};
   }
   assert.ok(report.selection,"seed-selection is required");
   if(action==="verify-selection"){
     await selectionState(report.selection.expectedResumeTaskId);
     const rows=selectionRows(),chosen=rows.find(row=>row.taskSessionId===report.selection.expectedResumeTaskId),other=rows.find(row=>row.taskSessionId!==report.selection.expectedResumeTaskId);
-    assert.equal(chosen.guiResumeRequests,1,"one explicit Resume must be acknowledged through the native GUI");
-    assert.equal(other.guiResumeRequests,0,"same-title alternative must not receive the GUI resume");
-    assert.deepEqual(rows.map(({guiResumeRequests,...row})=>row),report.selection.baseline.map(({guiResumeRequests,...row})=>row));
-    report.checks.explicitGuiResumePersisted=true;report.checks.unassignedActivityNotAdopted=true;report.selection.afterResume=rows;
-    return {selectedTaskSessionId:chosen.taskSessionId,otherTaskSessionId:other.taskSessionId,explicitResumeRequests:1,unassignedActivityNotAdopted:true,
-      next:"Create GUI shared P0 / gui-duplicate-p0 in the GUI, choose Git / Shared checkout, enter the emitted repository and sharedPath, then save."};
+    assert.deepEqual(rows,report.selection.baseline,"GUI selection must not mutate tasks");
+    report.checks.explicitGuiSelectionPersisted=true;report.checks.unassignedActivityNotAdopted=true;report.selection.afterResume=rows;
+    const created=await full("full.session.ensure",{intent:"create",title:"GUI shared P0",projectKey:"gui-duplicate-p0",idempotencyKey:"monitor-shared"});
+    await full("full.workspace.ensure",{taskSessionId:created.session.taskSessionId,kind:"git",mode:"shared",repoPath:allowed,sharedPath:report.selection.sharedPath});
+    return {selectedTaskSessionId:chosen.taskSessionId,otherTaskSessionId:other.taskSessionId,explicitResumeRequests:0,sharedTaskSessionId:created.session.taskSessionId,unassignedActivityNotAdopted:true,
+      next:"MCP created the shared task. Select it in the monitor, then verify-shared-gui."};
   }
   if(action==="verify-shared-gui"){
-    assert.equal(report.checks.explicitGuiResumePersisted,true);
+    assert.equal(report.checks.explicitGuiSelectionPersisted,true);
     const listed=await full("full.session.list",{limit:32});
     const matches=listed.items.filter(session=>session.title==="GUI shared P0"&&session.projectKey==="gui-duplicate-p0");
-    assert.equal(matches.length,1,"create exactly one new shared task through the GUI");
+    assert.equal(matches.length,1,"create exactly one new shared task through MCP");
     const sharedId=matches[0].taskSessionId;
     assert.ok(!report.selection.ids.includes(sharedId));
     await selectionState(sharedId);
@@ -345,13 +363,13 @@ async function selectionCommand(action){
     assert.equal(read.content,"GUI fixture\n");assert.equal(read.provenance,"core-observed-file-read");
     assert.deepEqual(selectionRows(),report.selection.afterResume,"shared task creation must not bind or adopt activity into either duplicate");
     report.selection.shared={taskSessionId:sharedId,workspaceId:snapshot.workspace.workspaceId,kind:"git",mode:"shared",state:"ready"};
-    report.checks.sharedWorkspaceChosenInGui=true;
+    report.checks.sharedWorkspaceBoundThroughMcp=true;
     return {...report.selection.shared,scopedReadPassed:true,duplicateTasksUnchanged:true};
   }
   throw new Error("unsupported selection fixture action");
 }
 async function deletionCommand(action){
-  assert.equal(report.checks.sharedWorkspaceChosenInGui,true,"complete the actual shared-workspace selection journey first");
+  assert.equal(report.checks.sharedWorkspaceBoundThroughMcp,true,"complete the actual shared-workspace selection journey first");
   const selectedId=report.selection.shared.taskSessionId;
   if(action==="prepare-delete-selected"){
     assert.ok(!report.deletion,"deletion fixture already prepared; inspect its recorded receipt instead of replaying it");
@@ -429,22 +447,24 @@ async function command(action,input){
   if(action==="inspect"){
     const snapshot=await selected(),diagnostics=await full("full.diagnostics.snapshot",{taskSessionId});
     return {taskSessionId,revision:snapshot.session.revision,workspace:report.session,jobCount:snapshot.jobs?.length??0,gates:diagnostics.gates,
-      selection:await selectionState()};
+      selection:"Select the task in the monitor to inspect it"};
   }
   if(action==="start-cancel-job")return launchJob("cancel");
   if(action==="verify-cancelled"){
-    const stopped=await waitFor("GUI requested cancellation",async()=>{const state=await statusOf("cancel");return state.state==="cancelled"&&!state.liveOwner?state:null;},20000);
+    await full("full.job.cancel",{taskSessionId,jobId:report.jobs.cancel.jobId});
+    const stopped=await waitFor("MCP requested cancellation",async()=>{const state=await statusOf("cancel");return state.state==="cancelled"&&!state.liveOwner?state:null;},20000);
     report.checks.cancelConfirmed=true;report.jobs.cancel.final=stopped;return stopped;
   }
   if(action==="start-continuity-job")return launchJob("continuity");
   if(action==="verify-window-closed"){
     assert.ok(report.jobs.continuity,"continuity job required");
     if(report.checks.windowClosedWhileOwnedJobRunning)return {...report.continuity,retry:true};
-    const tree=await waitFor("GUI process normal exit",async()=>{
+    await nativeDrive([{type:"hidden"}]);
+    const tree=await waitFor("hidden GUI remains alive",async()=>{
       const observed=await sameCore();
       const [host,gui]=initialChildren;
       const remains=before=>observed.processes.some(after=>after.pid===before.pid&&after.birth===before.birth);
-      return remains(host)&&!remains(gui)?observed:null;
+      return remains(host)&&remains(gui)?observed:null;
     },15000);
     const state=await statusOf("continuity");
     assert.equal(state.state,"running");assert.equal(state.liveOwner,true);
@@ -490,9 +510,10 @@ async function command(action,input){
   if(action==="verify-legacy-window-closed"){
     assert.equal(report.checks.legacyStartedWithGui,true);
     const [host,gui]=initialChildren;
-    await waitFor("GUI closed while independent Core terminal remains",async()=>{
+    await nativeDrive([{type:"hidden"}]);
+    await waitFor("GUI hidden while independent Core terminal remains",async()=>{
       const tree=await sameCore();
-      return tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth)&&!tree.processes.some(process=>process.pid===gui.pid&&process.birth===gui.birth);
+      return tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth)&&tree.processes.some(process=>process.pid===gui.pid&&process.birth===gui.birth);
     },15000);
     const state=await legacyStatus();assert.equal(state.status,"running");
     const snapshot=await full("full.session.snapshot",{taskSessionId});assert.equal(snapshot.cursor.producerEpoch,initialEpoch);
@@ -527,13 +548,15 @@ async function command(action,input){
     return report.runtimeRestart;
   }
   if(action==="verify-artifact-gui"){
+    const created=await full("full.session.ensure",{intent:"create",title:"GUI artifact P0",projectKey:"gui-artifact-p0",idempotencyKey:"monitor-artifact"});
+    await full("full.workspace.ensure",{taskSessionId:created.session.taskSessionId,kind:"artifact",mode:"isolated",artifactRoot:artifactDirectory});
     const listed=await full("full.session.list",{limit:32});
     const matches=listed.items.filter(session=>session.title==="GUI artifact P0"&&session.projectKey==="gui-artifact-p0");
-    assert.equal(matches.length,1,"create the artifact task through the real GUI");
+    assert.equal(matches.length,1,"create the artifact task through MCP");
     const snapshot=await full("full.session.snapshot",{taskSessionId:matches[0].taskSessionId});
     assert.equal(snapshot.workspace?.workspaceKind,"artifact");assert.equal(snapshot.workspace.mode,"isolated");assert.equal(snapshot.workspace.state,"ready");
     assert.ok((await fs.readdir(artifactDirectory)).length>0,"artifact folder must be provisioned under the selected local directory");
-    report.checks.artifactBoundInGui=true;
+    report.checks.artifactBoundThroughMcp=true;
     return {taskSessionId:matches[0].taskSessionId,workspaceId:snapshot.workspace.workspaceId,kind:"artifact",mode:"isolated",state:"ready"};
   }
   if(action==="seed-navigation"){
@@ -549,17 +572,17 @@ async function command(action,input){
     return {seeded:36,visiblePage:page.items.length,hasNext:true};
   }
   if(action==="finish"){
-    const lifecycleChecks=["sessionCreatedInGui","isolatedWorkspaceBoundInGui","cancelConfirmed","windowClosedWhileOwnedJobRunning","sameCoreDuringWindowClose",
+    const lifecycleChecks=["sessionCreatedThroughMcp","isolatedWorkspaceBoundThroughMcp","cancelConfirmed","windowClosedWhileOwnedJobRunning","sameCoreDuringWindowClose",
       "sameHostDuringWindowClose","windowReopenedWhileOwnedJobRunning","sameCoreDuringWindowReopen","sameHostDuringWindowReopen",
       "ownedJobCompletedAfterClose","noJobReplay","durableEvidenceRecorded","selectionFilePreserved","legacyStartedWithGui",
       "legacySurvivedWindowClose","legacyControlRemainedUsable","legacyReopenedWhileRunning","legacyCompletedAfterReopen"];
-    const selectionChecks=["ambiguousHintRequiresChoice","explicitGuiResumePersisted","unassignedActivityNotAdopted","sharedWorkspaceChosenInGui"];
+    const selectionChecks=["ambiguousHintRequiresChoice","explicitGuiSelectionPersisted","unassignedActivityNotAdopted","sharedWorkspaceBoundThroughMcp"];
     const deletionChecks=["deletionFixtureOutputProduced","sessionExportedBeforeDelete","sessionDeletedWithExplicitConfirmation",
       "deletedWorkspaceFilesPreserved","deletedSelectionCleared","sameCoreDuringDeletedSelectionReopen","sameHostDuringDeletedSelectionReopen","deletedSelectionPreservedOnReopen"];
     const requiredChecks=[...(scenario==="selection"?selectionChecks:report.selection?[...lifecycleChecks,...selectionChecks]:lifecycleChecks),
       ...(report.deletion?deletionChecks:[])];
     assert.ok(requiredChecks.every(key=>report.checks[key]===true),"required observed checks remain incomplete");
-    const lifecycleObservations=["create","bind","running","output","cancel","normal-close","reopened-active","restored-selection","evidence","legacy-reopened"];
+    const lifecycleObservations=["mcp-task","workspace-visible","running","output","cancelled","hidden-active","reopened-active","restored-selection","evidence","legacy-reopened"];
     const selectionObservations=["ambiguous-selection","shared-workspace","unassigned-isolation"];
     const requiredObservations=[...(scenario==="selection"?selectionObservations:report.selection?[...lifecycleObservations,...selectionObservations]:lifecycleObservations),
       ...(report.deletion?["deleted-output","deleted-selection-cleared","deleted-selection-reopened"]:[])];
@@ -617,6 +640,28 @@ try{
   report.instructions={scenario,title,projectKey,repositoryPath:allowed,artifactDirectoryPath:artifactDirectory,workspaceMode:"isolated",commandDirectory:commands,responseDirectory:responses};
   report.status="awaiting-ui";await saveReport();
   console.log(JSON.stringify({ready:true,reportFile:output,...report.instructions,...report.initialProcesses}));
+  if(automated){
+    assert.equal(scenario,"full");
+    step="monitor-mcp-task";await command("inspect",{});await selectMonitor(taskSessionId);
+    step="monitor-cancel";await command("start-cancel-job",{});
+    await nativeDrive([],{detailContains:["Job: Running"]});
+    await nativeDrive([{type:"click",id:122}],{detailContains:["gui job started: cancel","[redacted]"],detailAbsent:["fixture-display-marker"]});
+    await command("verify-cancelled",{});await nativeDrive([],{detailContains:["Cancelled"]});
+    await nativeDrive([{type:"click",id:120}]);
+    step="monitor-continuity";await command("start-continuity-job",{});
+    await nativeDrive([],{detailContains:["Job: Running"]});
+    await nativeDrive([{type:"close"}]);await command("verify-window-closed",{});
+    await command("reopen-gui",{});await nativeDrive([],{detailContains:[taskSessionId,"Job: Running"]});
+    await command("await-complete",{});await nativeDrive([{type:"click",id:123}],{detailContains:["pass"]});
+    step="monitor-legacy";await command("start-legacy-job",{});
+    await nativeDrive([{type:"close"}]);await command("verify-legacy-window-closed",{});
+    await command("reopen-legacy-gui",{});await command("complete-legacy-job",{});
+    step="monitor-quit";await nativeDrive([{type:"quit"}]);
+    await waitFor("confirmed local Quit stops supervisor",()=>!alive(runner),25000);
+    assert.equal(runner.exitCode,0);report.checks.guiQuitStoppedRunner=true;
+    await command("finish",{uiObserved:["mcp-task","workspace-visible","running","output","cancelled","hidden-active","reopened-active","restored-selection","evidence","legacy-reopened"]});
+    report.uiObservation.source="owned native HWND controls and actual authenticated MCP fixture";
+  }
   watcher=watch(commands,notify);watcher.on("error",()=>{quit=true;notify();});
   const deadline=performance.now()+maximumMs;
   while(!finished&&!quit&&performance.now()<deadline){

@@ -20,6 +20,7 @@ import {
 } from "./lifecycle.mjs";
 import { humanizeToolCall } from "./toolcall-summary.mjs";
 import { describeToolActivity } from "./toolcall-context.mjs";
+import { createMonitorActivity } from "./monitor-activity.mjs";
 import { toolErrorGuidance } from "./tool-error-guidance.mjs";
 import {
   HeartbeatAckWatchdog,
@@ -43,7 +44,21 @@ const fullEvents = process.env.CHAT_RELAY_FULL_EVENTS === "1" && typeof process.
   ? createCoreEventBridge({ enabled: true, send: (message, done) => process.send(message, done) })
   : null;
 
+const monitorEnabled=fullBootstrap?.headless===false;
+const monitorAccountId=monitorEnabled?fullBootstrap.localPrincipal?.accountId:null;
+const monitorActivity=monitorEnabled?createMonitorActivity():null;
+function monitorSnapshot(){
+  const connection=connectionState.snapshot();
+  let relayHost="";try{relayHost=new URL(relayUrl).host.slice(0,200);}catch{}
+  return {agentName:String(agentName).slice(0,128).toWellFormed(),agentId,version:agentHello.agentVersion,
+    relayHost,connection:connection.state,reconnects:connection.reconnectCount,uptimeSeconds:Math.floor(process.uptime()),
+    terminalEnabled,desktopEnabled:desktopEnabled&&desktopAdapter.supported,
+    ...monitorActivity?.snapshot(),work:currentWorkSummary()};
+}
 function emitUi(event, payload = {}) {
+  if(monitorEnabled&&fullRuntime){
+    if(monitorActivity.accept(event,payload)||event==="connection"||event==="system")fullRuntime.monitorChanged();
+  }
   if (!ipcUiEnabled || typeof process.send !== "function") return;
   try { process.send({ type: "chat-relay-ui", event, at: new Date().toISOString(), ...payload }); } catch {}
 }
@@ -53,10 +68,7 @@ function plainLog(...args) {
 }
 
 function plainError(...args) {
-  if (!ipcUiEnabled) {
-    console.error(...args);
-    return;
-  }
+  if (!ipcUiEnabled) console.error(...args);
   emitUi("system", { level: "error", message: args.map((item) => String(item)).join(" ") });
 }
 const desktopAdapter = createDesktopPlatformAdapter({ platform: process.platform });
@@ -590,7 +602,8 @@ function connect() {
     const callSummary = humanizeToolCall(message.payload);
     const uiActivity = describeToolActivity(message.payload, files.getRoots(), recentToolProjects);
     const requestBytes = Buffer.byteLength(JSON.stringify(message), "utf8");
-    emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes });
+    emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes,
+      ...(action==="full.invoke"&&monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId?{monitorAction:message.payload.operation}: {}) });
     fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);
     let scheduleMeta = { lane: "unknown", queueWaitMs: 0, queueDepthAtStart: 0, activeAtStart: 0 };
     let handlerDurationMs = 0;
@@ -813,7 +826,7 @@ if(fullBootstrap){
   const desktopAuthorization=fullBootstrap.headless?null:createParentAuthorizationClient();
   if(desktopAuthorization)process.once("exit",()=>desktopAuthorization.close());
   try {
-    fullStarting=startSupervisedFull({bootstrap:fullBootstrap,agentId,authorizePrincipal:desktopAuthorization?.authorize,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),files,scheduler,terminalEnabled,legacyBusy,desktop},onState:state=>{
+    fullStarting=startSupervisedFull({bootstrap:fullBootstrap,agentId,authorizePrincipal:desktopAuthorization?.authorize,monitorSnapshot,requestQuit:()=>{setTimeout(()=>shutdown("local_gui_quit"),250);},workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),files,scheduler,terminalEnabled,legacyBusy,desktop},onState:state=>{
       if(stopping||reauthorizationRequired)return;
       plainError("Full host: "+state.state+" ("+state.reason+"). Core remains connected; unknown effects remain fenced.");
       if(activeSocket?.readyState===WebSocket.OPEN)try{activeSocket.send(JSON.stringify({...agentHello,capabilities:[...agentHello.capabilities,...(fullRuntime?.capabilities??[])]}));}catch{}
@@ -822,6 +835,9 @@ if(fullBootstrap){
     fullStarting=null;
     fullBootstrap=null;
     if(!fullRuntime.available&&!stopping)throw new Error("full_unavailable");
+    if(monitorEnabled&&process.connected&&fullRuntime.desktopStatus?.state==="running"){
+      try{process.send({type:"chat-relay-runner",event:"full-gui-ready"},()=>{});}catch{}
+    }
   } catch(error) {
     plainError("Full runtime unavailable: "+(typeof error?.code==="string"?error.code:"full_startup_failed")+". No Core fallback was started.");
     process.exit(FULL_STARTUP_EXIT_CODE);

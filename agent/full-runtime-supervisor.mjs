@@ -53,6 +53,7 @@ export async function startSupervisedFull(options){
     get available(){return !closed&&!blocked&&!!current?.available;},
     get capabilities(){return !closed&&!blocked?current?.capabilities??[]:[];},
     get desktopStatus(){return current?.desktopStatus??null;},
+    monitorChanged:()=>current?.monitorChanged(),
     dispatch:(payload,metadata)=>closed||blocked?Promise.resolve(fullUnavailable()):current.dispatch(payload,metadata),
     openDesktop:input=>closed||blocked?Promise.reject(new FullContractError("full_unavailable")):current.openDesktop(input),
     blocksLegacyEffects:()=>blocked||!!current?.blocksLegacyEffects(),

@@ -11,6 +11,7 @@ import { FULL_STARTUP_EXIT_CODE } from "../agent/full-session-dispatch.mjs";
 import { attachDesktopAuthorization } from "../agent/full-desktop-auth.mjs";
 import { RemoteTui, shouldUseTui } from "./tui.mjs";
 import { startRelayHealthMonitor } from "./relay-health.mjs";
+import {createBackgroundHandoff,launchFullBackground,shouldLaunchFullBackground} from "./full-background.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let stopping = false;
@@ -137,6 +138,7 @@ function openDesktopOnChild(child, accountId) {
 }
 
 export async function remote(options = {}) {
+  const background=createBackgroundHandoff();
   let fullSettings=null, prepareFullLaunch=null, localFullPrincipal=null;
   if (options.full === true) {
     try {
@@ -158,6 +160,7 @@ export async function remote(options = {}) {
   let config = loadConfig(), authentication=null;
   const authenticated=data=>{authentication=data;};
   if (needsRelayLogin(config, options.relayUrl) || !(await validateConfig(config,{onVerified:authenticated}))) {
+    if(background){console.error("Background Full requires a valid saved login.");return 1;}
     console.log("No valid Chat Relay login found. Starting sign in...");
     config = await login(options);
   }
@@ -171,6 +174,8 @@ export async function remote(options = {}) {
   }
   let ownership, activeDesktopChild = null;
   const desktopMode = fullSettings?.headless === false;
+  if(background&&!process.connected)return 1;
+  if(shouldLaunchFullBackground(options))return launchFullBackground({entrypoint:path.join(packageRoot,"bin","chat-relay.js"),args:options.launchArgs});
   try {
     ownership = await acquireRunnerOwnership({
       relayUrl: config.relayUrl, agentId: config.agentId,
@@ -199,7 +204,7 @@ export async function remote(options = {}) {
         console.log(opened.alreadyOpen
           ? "Full desktop is already open. The existing Core runner remains connected."
           : "Full desktop reopened on the existing Core runner.");
-        return 0;
+        return background && !(await background.announce()) ? 1 : 0;
       }
       console.error("Full desktop reopen unavailable: " + opened.error + ". The existing runner was not changed.");
     }
@@ -219,7 +224,7 @@ export async function remote(options = {}) {
       saveConfig(config);
     }
 
-    const useTui = shouldUseTui(options);
+    const useTui = options.full !== true && shouldUseTui(options);
     tui = useTui ? new RemoteTui({ config, version: getAgentVersion() }) : null;
     if (tui) {
       tui.start();
@@ -229,14 +234,16 @@ export async function remote(options = {}) {
         onStatus: (health) => tui?.setRelayHealth(health),
       });
     }
-    else printSummary(config);
+    else if(!desktopMode) printSummary(config);
 
     while (!stopping) {
+      if(background&&!background.acknowledged&&!process.connected){supervisorCode=1;break;}
       let fullBootstrap=null;
       if(fullSettings){
         try{fullBootstrap=await prepareFullLaunch({settings:fullSettings,config,principal:fullPrincipal});}
         catch(error){console.error("Full runtime unavailable: "+(error?.code||"full_startup_failed")+". No Core fallback was started.");supervisorCode=1;break;}
       }
+      if(background&&!background.acknowledged&&!process.connected){supervisorCode=1;break;}
       const child = spawnAgent(config, {
         tui, fullBootstrap,
         authorizeDesktop:async()=>{
@@ -262,13 +269,20 @@ export async function remote(options = {}) {
           catch{clearTimeout(forceStopTimer);terminateChildTree(child);}
         }else terminateChildTree(child);
       };
+      const backgroundReady=message=>{
+        if(message?.type==="chat-relay-runner"&&message.event==="full-gui-ready"&&background&&!background.acknowledged){
+          void background.announce().then(ok=>{if(!ok)stop();});
+        }
+      };
+      if(background&&!background.acknowledged)child.on("message",backgroundReady);
+      const parentDisconnected=()=>{if(!background?.acknowledged)stop();};
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
       // A managed Full runner may have its own supervisor IPC. A normal
       // parent disconnect requests the same bounded graceful shutdown.
-      if(fullBootstrap&&typeof process.send==="function"){
-        process.once("disconnect",stop);
-        if(!process.connected)stop();
+      if(fullBootstrap&&typeof process.send==="function"&&!background?.acknowledged){
+        process.once("disconnect",parentDisconnected);
+        if(!process.connected)parentDisconnected();
       }
 
       const result = await new Promise((resolve) => {
@@ -280,12 +294,14 @@ export async function remote(options = {}) {
 
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
-      process.removeListener("disconnect", stop);
+      process.removeListener("disconnect", parentDisconnected);
+      child.removeListener("message",backgroundReady);
       if (stopping) {
         if(fullBootstrap && result.code !== 0)supervisorCode=1;
         break;
       }
 
+      if (fullBootstrap && result.code === 0) { stopping=true; break; }
       if (result.code === FULL_STARTUP_EXIT_CODE) {
         stopping=true;
         supervisorCode=1;

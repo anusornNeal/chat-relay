@@ -25,12 +25,11 @@ export function redactPresentationText(value,max=12000){
 const jobView=job=>job?{jobId:job.jobId,state:job.state,exitCode:job.exitCode??null,signal:job.signal??null}:null;
 const safeSession=s=>({taskSessionId:s.taskSessionId,title:redactPresentationText(s.title,200),project:redactPresentationText(s.projectKey,200),status:s.status,revision:s.revision,activity:[],changes:[]});
 
-/** Account-bound local GUI adapter. UI input never selects principal or scopes.
- * All effects still use Core's current roots, scheduler and durable host. */
-export function createDesktopService({principal,dispatch,allowTerminal=false,authorizePrincipal}){
+/** Account-bound local monitor. Only owned output reads and explicit local agent Quit are allowed. */
+export function createDesktopService({principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot=()=>null,requestQuit}){
   require(principal&&id(principal.accountId)&&id(principal.agentId)&&Array.isArray(principal.scopes)&&principal.scopes.includes("read")&&typeof dispatch==="function","full_invalid_presentation_configuration");
   principal={accountId:principal.accountId,agentId:principal.agentId,scopes:[...principal.scopes]};
-  const activities=new Map();
+  const activities=new Map(),lastObservedJobs=new Map();
   let currentScopes=[...principal.scopes],authorizedAt=-Infinity,authorityVersion=0;
   async function refreshAuthority(force,signal){
     require(!signal?.aborted,"full_cancelled_before_start");
@@ -60,15 +59,12 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     return result.result;
   }
   function commandAvailability(){
-  const writable=currentScopes.includes("write"),terminal=allowTerminal&&currentScopes.includes("terminal");
-  return {
-    "session.create":{available:writable,reason:writable?null:"Write permission unavailable"},
-    "session.resume":{available:writable,reason:writable?null:"Write permission unavailable"},
-    "session.new-attempt":{available:writable,reason:writable?null:"Write permission unavailable"},
-    "workspace.ensure":{available:writable,reason:writable?null:"Write permission unavailable"},
-    "job.output":{available:terminal,reason:terminal?null:"Local terminal permission unavailable"},
-    "job.cancel":{available:writable&&terminal,reason:writable&&terminal?null:"Local terminal permission unavailable"}
-  };}
+    const terminal=allowTerminal&&currentScopes.includes("terminal");
+    return {
+      "job.output":{available:terminal,reason:terminal?null:"Local terminal permission unavailable"},
+      "agent.quit":{available:typeof requestQuit==="function",reason:typeof requestQuit==="function"?null:"Local agent lifecycle unavailable"}
+    };
+  }
   const scopeId=createHash("sha256").update(JSON.stringify([principal.accountId,principal.agentId])).digest("hex").slice(0,32);
   function completed(parsed,result){
     if(parsed?.principal?.accountId!==principal.accountId||parsed.principal.agentId!==principal.agentId)return false;
@@ -86,11 +82,28 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
   }
   function forgetSession(owner){
     if(owner?.accountId!==principal.accountId||owner.agentId!==principal.agentId||!id(owner.taskSessionId))return false;
-    activities.delete(owner.taskSessionId);return true;
+    activities.delete(owner.taskSessionId);lastObservedJobs.delete(owner.taskSessionId);return true;
   }
   async function snapshot({consumerId,cursor,input={},signal}){
     require(exact(input,["selectedId","after"])&&(input.selectedId===undefined||input.selectedId===null||id(input.selectedId))&&(input.after===undefined||input.after===""||id(input.after)),"full_invalid_presentation_input");
-    await refreshAuthority(false,signal);
+    const rawMonitor=monitorSnapshot();
+    // Local labels are bounded and redacted before crossing the presentation
+    // boundary. On authority loss, retain counters but not task/project labels.
+    const monitor=rawMonitor?{...rawMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-40).map(row=>({
+      at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
+      category:text(row.category,32),icon:text(row.icon,8),operation:redactPresentationText(row.operation,128),
+      project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,
+      durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null
+    }))}:null;
+    try{await refreshAuthority(false,signal);}
+    catch(error){
+      // The local pipe remains authenticated while the cloud is offline.
+      // Never return account/task data without fresh or cached current grants.
+      if(!monitor||signal?.aborted||!["full_presentation_permission_denied","full_desktop_authorization_unavailable"].includes(error?.code))throw error;
+      return {apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,
+        sessions:[],detail:null,selectedUnavailable:false,next:null,partial:false,
+        sessionAccess:"unavailable",monitor:{...monitor,activity:[]},commands:{"job.output":{available:false,reason:"Session access unavailable"},"agent.quit":commandAvailability()["agent.quit"]},terminalEnabled:false};
+    }
     const commands=commandAvailability(),terminal=allowTerminal&&currentScopes.includes("terminal");
     const listed=await call("full.session.list",{after:input.after??"",limit:32},signal);
     const sessions=listed.items.map(safeSession);
@@ -108,8 +121,14 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       }
       if(source){
       const facts=source.session.facts??{},rawJobs=source.jobs??[],jobs=rawJobs.map(jobView);
+      // Prefer unresolved work, otherwise retain the last job observed in
+      // this monitor. UUID sorting is not a reliable chronological order.
+      const currentJob=rawJobs.find(j=>!jobIsSettled(j))??rawJobs.find(j=>j.jobId===lastObservedJobs.get(input.selectedId))??rawJobs[0];
+      lastObservedJobs.delete(input.selectedId);
+      if(currentJob)lastObservedJobs.set(input.selectedId,currentJob.jobId);
+      while(lastObservedJobs.size>32)lastObservedJobs.delete(lastObservedJobs.keys().next().value);
       detail={...safeSession(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
-        job:jobView(rawJobs.find(j=>!jobIsSettled(j))??rawJobs[0]),jobs,
+        job:jobView(currentJob),jobs,
         activity:(activities.get(input.selectedId)??[]).slice(-32),
         changes:(facts.changedFiles??[]).slice(0,100).map(p=>redactPresentationText(p,512)),
         evidence:(facts.evidence??[]).slice(-16).map(e=>({evidenceId:e.evidenceId,checkId:e.checkId,kind:e.kind,outcome:e.outcome,observedAt:e.observedAt})),
@@ -119,38 +138,29 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         historyGap:source.gap===true};
       }
     }
-    const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions,detail,selectedUnavailable,next:listed.next,partial:!!listed.next,commands,terminalEnabled:terminal,activityRetention:"Last 32 local requests per selected session; older activity may be unavailable"};
+    const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions,detail,selectedUnavailable,next:listed.next,partial:!!listed.next,commands,monitor,sessionAccess:"available",terminalEnabled:terminal,activityRetention:"Last 32 local requests per selected session; older activity may be unavailable"};
     // Bound encoded UTF-8, including long Thai titles and escaped text. Keep
     // durable identity/state, then trim optional detail with a visible gap.
     const bytes=()=>Buffer.byteLength(JSON.stringify(view));
     for(const key of ["activity","changes","evidence","blockers"]){
       while(bytes()>56000&&detail?.[key]?.length){detail[key].pop();detail.detailPartial=true;}
     }
+    while(bytes()>56000&&monitor?.activity?.length){monitor.activity.shift();view.partial=true;}
     while(bytes()>56000&&sessions.length>1){sessions.pop();view.next=sessions.at(-1).taskSessionId;view.partial=true;}
     require(bytes()<=56000,"full_response_too_large");
     return view;
   }
   async function command({action,input,signal}){
     require(Object.hasOwn(commandAvailability(),action)&&record(input),"full_invalid_presentation_input");
+    if(action==="agent.quit"){
+      require(exact(input,["confirmed"])&&input.confirmed===true&&typeof requestQuit==="function"&&!signal?.aborted,"full_invalid_presentation_input");
+      // The private local presentation endpoint is authenticated. Quit is local lifecycle control, not remote task authority.
+      requestQuit();return {acknowledged:true};
+    }
     await refreshAuthority(true,signal);
     const commands=commandAvailability();
     require(Object.hasOwn(commands,action)&&commands[action].available,"full_presentation_permission_denied");
-    require(record(input),"full_invalid_presentation_input");
-    if(action.startsWith("session.")){
-      require(exact(input,["taskSessionId","idempotencyKey","title","projectKey"]),"full_invalid_presentation_input");
-      const intent=action==="session.create"?"create":action==="session.resume"?"resume":"new-attempt";
-      const result=await call("full.session.ensure",{...input,intent},signal);
-      return {acknowledged:result.acknowledged,disposition:result.disposition,session:result.session?{taskSessionId:result.session.taskSessionId,title:redactPresentationText(result.session.title,200)}:undefined,candidates:result.candidates};
-    }
-    if(action==="workspace.ensure"){
-      require(exact(input,["taskSessionId","kind","mode","repoPath","sharedPath","baseRef","artifactRoot"]),"full_invalid_presentation_input");
-      return await call("full.workspace.ensure",input,signal);
-    }
-    require(exact(input,action==="job.output"?["taskSessionId","jobId","afterSeq"]:["taskSessionId","jobId"]),"full_invalid_presentation_input");
-    if(action==="job.cancel"){
-      const result=await call("full.job.cancel",input,signal);
-      return {job:jobView(result.job),requested:result.requested===true,stopConfirmed:jobIsSettled(result.job)};
-    }
+    require(action==="job.output"&&exact(input,["taskSessionId","jobId","afterSeq"]),"full_invalid_presentation_input");
     const result=await call("full.job.read",input,signal);
     // Chunks are joined before redaction so common credentials split across
     // adjacent chunks are still recognized. Never retain output in the broker.
@@ -160,7 +170,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
   return Object.freeze({snapshot,command,completed,forgetSession,scopeId,authorize:({signal}={})=>refreshAuthority(true,signal),get commands(){return commandAvailability();}});
 }
 
-export async function createFullDesktopBroker({host,artifact,sessionDirectory,principal,dispatch,allowTerminal=false,authorizePrincipal}){
+export async function createFullDesktopBroker({host,artifact,sessionDirectory,principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot,requestQuit}){
   require(host?.available&&artifact&&typeof artifact.executablePath==="string"&&path.isAbsolute(sessionDirectory),"full_invalid_presentation_configuration");
   const root=path.resolve(path.dirname(artifact.executablePath),"../../../..");
   const binary=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
@@ -182,7 +192,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
   const initialDigest=await binaryDigest();
   const {createPresentationEndpoint}=await import(pathToFileURL(path.join(root,"packages/full-runtime/src/host/presentation.mjs")).href);
   require(typeof authorizePrincipal==="function","full_presentation_permission_denied");
-  const service=createDesktopService({principal,dispatch,allowTerminal,authorizePrincipal});
+  const service=createDesktopService({principal,dispatch,allowTerminal,authorizePrincipal,monitorSnapshot,requestQuit});
   const boundAccountId=principal.accountId;
   const presentation=await createPresentationEndpoint({ownerEpoch:host.ownerEpoch,directory:path.join(sessionDirectory,"presentation"),snapshot:service.snapshot,command:service.command});
   let child,closed=false,exitResult=null,state="closed",opening=null,openController=null,closing=null;
@@ -201,7 +211,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
     const check=()=>{if(signal.aborted)throw signal.reason;require(!closed&&host.available,"full_unavailable");};
     const execute=async()=>{
       await service.authorize({signal});check();
-      if(alive(child))return {alreadyOpen:true};
+      if(alive(child)){presentation.publish({type:"activity.progress",requestId:randomUUID(),at:new Date().toISOString(),action:"presentation.open"});return {alreadyOpen:true};}
       require(await binaryDigest(signal)===initialDigest,"full_invalid_gui_artifact");check();
       state="starting";exitResult=null;
       try{launched=spawn(binary,[],{windowsHide:false,stdio:"ignore",env:{...environment,RELAY_FULL_PRESENTATION_ENDPOINT:endpoint,RELAY_FULL_PRESENTATION_TOKEN:token,RELAY_FULL_PRESENTATION_EPOCH:host.ownerEpoch,RELAY_FULL_PRESENTATION_STATE:path.join(sessionDirectory,"gui-selection.json"),WEBVIEW2_USER_DATA_FOLDER:path.join(sessionDirectory,"webview")}});}

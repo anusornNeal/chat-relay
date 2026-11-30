@@ -124,33 +124,14 @@ test("scope changes fence pending output even when the restored task ID is ident
 });
 
 
-test("a confirmed stop with unknown command outcome is never labeled success",async()=>{
-  const raw={...fixtureSnapshot(),scopeId:"scope-a",commands:{"job.cancel":{available:true}}};
-  raw.sessions[0].job={jobId:"job-a",state:"outcome-unknown",exitCode:null};
-  const m=createPresentationModel({snapshot:async()=>raw,command:async()=>({stopConfirmed:true,job:{state:"outcome-unknown"}})});
+test("monitor rejects all task mutations even if an old host advertises them",async()=>{
+  const actions=["session.create","session.resume","session.new-attempt","workspace.ensure","job.cancel"];
+  const raw={...fixtureSnapshot(),scopeId:"scope-a",commands:Object.fromEntries([...actions,"agent.quit"].map(a=>[a,{available:true}]))};
+  const calls=[];const m=createPresentationModel({snapshot:async()=>raw,command:async(...args)=>{calls.push(args);return {acknowledged:true};}});
   await m.refresh();m.select("fixture-rel-52");
-  await m.act("job.cancel",{taskSessionId:"fixture-rel-52",jobId:"job-a"});
-  assert.equal(m.state.actionNotice,"Job stop confirmed; command outcome unknown.");
-  assert.equal(jobLabel(m.state.snapshot.sessions[0].job),"Outcome unknown");
-});
-
-
-test("late action notices are selection-bound while authority denial still clears the account view",async()=>{
-  for(const outcome of ["confirmed","error","denied"]){
-    let resolve,reject;
-    const raw={...fixtureSnapshot(),scopeId:"scope-a",commands:{"job.cancel":{available:true}}};
-    const m=createPresentationModel({snapshot:async()=>raw,command:()=>new Promise((yes,no)=>{resolve=yes;reject=no;})});
-    await m.refresh();m.select("fixture-rel-52");
-    const pending=m.act("job.cancel",{taskSessionId:"fixture-rel-52",jobId:"old-job"});
-    m.select("fixture-rel-53");await m.refresh();
-    if(outcome==="confirmed")resolve({stopConfirmed:true,job:{state:"outcome-unknown"}});
-    else reject(Error(outcome==="denied"?"full_presentation_permission_denied":"full_job_reconciliation_required"));
-    const result=await pending;
-    if(outcome==="confirmed")assert.equal(result.stopConfirmed,true,"definite ACK remains available for request-key cleanup");else assert.equal(result,null);
-    assert.equal(m.state.selectedId,"fixture-rel-53");
-    if(outcome==="denied"){assert.equal(m.state.connection,"denied");assert.equal(m.state.snapshot,null);}
-    else{assert.equal(m.state.actionNotice,null);assert.equal(m.state.actionError,null);assert.equal(m.state.connection,"connected");}
-  }
+  for(const action of actions){assert.equal(m.state.snapshot.commands[action],undefined);assert.equal(await m.act(action,{}),null);}
+  assert.equal(calls.length,0);
+  assert.equal(jobLabel({state:"outcome-unknown"}),"Outcome unknown");
 });
 
 test("a previous selection cannot deliver output into the next session",async()=>{

@@ -4,20 +4,13 @@
   import {createTransport} from "./transport.ts";
   let model=$state.raw<ReturnType<typeof createPresentationModel>|null>(null);
   let view=$state<ReturnType<typeof createPresentationModel>["state"]>({connection:"connecting",snapshot:null,selectedId:null,tab:"Activity",error:null,loading:false,gap:false,after:"",pages:[],busy:false,actionError:null,actionNotice:null,output:null,outputLoading:false});
-  let fixture=$state(false),showDetail=$state(true),showCreate=$state(false),showWorkspace=$state(false),search=$state("");
-  let title=$state(""),project=$state(""),kind=$state("git"),mode=$state("isolated"),repoPath=$state(""),sharedPath=$state(""),baseRef=$state(""),artifactRoot=$state("");
+  let fixture=$state(false),showDetail=$state(true),showSessions=$state(false),search=$state("");
   let chosenJob=$state("");
   let selected=$derived(view.snapshot?.detail?.taskSessionId===view.selectedId?view.snapshot.detail:view.snapshot?.sessions.find(s=>s.taskSessionId===view.selectedId));
   let detailReady=$derived(!view.snapshot?.scopeId||view.snapshot?.detail?.taskSessionId===view.selectedId);
   let job=$derived(selected?.jobs?.find(j=>j.jobId===chosenJob)??selected?.job);
   let visibleSessions=$derived((view.snapshot?.sessions??[]).filter(s=>(s.title+" "+s.project).toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())));
   let refreshTimer:ReturnType<typeof setTimeout>|undefined,refreshPending=false;
-  const requestKeys=new Map<string,{fingerprint:string,key:string}>();
-  function requestKey(action:string,input:unknown){
-    const fingerprint=JSON.stringify(input),previous=requestKeys.get(action);
-    if(previous?.fingerprint===fingerprint)return previous.key;
-    const key=crypto.randomUUID();requestKeys.set(action,{fingerprint,key});return key;
-  }
   function shortTaskHint(id:string){
     if(id.length<=8)return id;
     let hash=0x811c9dc5;
@@ -50,10 +43,8 @@
           restoreSelection:scope=>localStorage.getItem("relay-full-selection:"+scope),
           rememberSelection:(scope,id)=>{const key="relay-full-selection:"+scope;if(id)localStorage.setItem(key,id);else localStorage.removeItem(key);},
           notify:next=>{
-            if(view.selectedId&&!next.selectedId&&next.snapshot?.selectedUnavailable){
-              chosenJob="";showWorkspace=false;repoPath="";sharedPath="";baseRef="";artifactRoot="";
-              requestKeys.delete("session.resume");requestKeys.delete("session.new-attempt");
-            }
+            if(view.selectedId!==next.selectedId||next.snapshot?.sessionAccess==="unavailable"||next.connection==="denied")chosenJob="";
+            if(next.selectedId&&next.selectedId!==view.selectedId)showSessions=true;
             if(next.loading){refreshPending=false;clearTimeout(refreshTimer);refreshTimer=undefined;}
             view=next;if(refreshPending&&!next.loading&&!next.busy)scheduleRefresh();
           }});
@@ -73,45 +64,27 @@
     })();
     return ()=>{active=false;clearTimeout(refreshTimer);unsubscribe?.();model?.dispose();};
   });
-  function select(id:string){model?.select(id);chosenJob="";showDetail=true;showWorkspace=false;void model?.refresh();}
-  async function createSession(event:SubmitEvent){
-    event.preventDefault();const input={title:title.trim(),...(project.trim()?{projectKey:project.trim()}:{})};
-    const result=await model?.act("session.create",{...input,idempotencyKey:requestKey("session.create",input)});
-    if(result?.acknowledged){requestKeys.delete("session.create");if(view.selectedId===result.session?.taskSessionId){showCreate=false;title="";showWorkspace=true;showDetail=true;}}
-  }
-  async function sessionAction(action:"session.resume"|"session.new-attempt"){
-    if(!selected)return;const input={taskSessionId:selected.taskSessionId};
-    const result=await model?.act(action,{...input,idempotencyKey:requestKey(action,input)});
-    if(result?.acknowledged){requestKeys.delete(action);if(view.selectedId===result.session?.taskSessionId){chosenJob="";showWorkspace=action==="session.new-attempt";showDetail=true;}}
-  }
-  async function bindWorkspace(event:SubmitEvent){
-    event.preventDefault();if(!selected)return;
-    const input={taskSessionId:selected.taskSessionId,kind,...(kind==="git"?{mode,repoPath:repoPath.trim(),...(mode==="shared"?{sharedPath:sharedPath.trim()}:{}),...(mode==="isolated"&&baseRef.trim()?{baseRef:baseRef.trim()}:{})}:kind==="artifact"?{mode:"isolated",artifactRoot:artifactRoot.trim()}:{mode:"none"})};
-    const result=await model?.act("workspace.ensure",input);
-    if(result&&view.selectedId===input.taskSessionId)showWorkspace=false;
-  }
+  function select(id:string){model?.select(id);chosenJob="";showDetail=true;showSessions=true;void model?.refresh();}
   function pickTab(tab:string){model?.setTab(tab);if(tab==="Output"&&job&&available("job.output"))void model?.loadOutput(job.jobId,{reset:true});}
 </script>
 <main>
   <header>
-    <div><strong>Relay Full</strong><small>Local companion {fixture?"· fixture":""}</small></div>
-    <button onclick={()=>model?.refresh()} disabled={view.loading||view.busy||!model} aria-label="Refresh host snapshot">{view.loading?"Refreshing…":"Refresh"}</button>
+    <div><strong>Relay Full</strong><small>Local agent monitor {fixture?"· fixture":""}</small></div>
+    <div class="header-actions"><button onclick={()=>model?.refresh()} disabled={view.loading||view.busy||!model} aria-label="Refresh host snapshot">{view.loading?"Refreshing…":"Refresh"}</button><button disabled={!available("agent.quit")} onclick={()=>{if(confirm("Stop Chat Relay? Active jobs may be interrupted."))void model?.act("agent.quit",{confirmed:true});}}>Quit agent</button></div>
   </header>
   <div class="connection" class:offline={view.connection!=="connected"} role="status"><span class="dot"></span>{view.connection==="connected"?"Host connected":view.connection==="connecting"?"Connecting":view.connection==="denied"?"Access unavailable · data cleared":"Disconnected · stale data"}</div>
+  {#if view.snapshot?.sessionAccess==="unavailable"}<p class="error">Session access unavailable. Private task data cleared.</p>{/if}
+  {#if view.snapshot?.monitor}
+    <small>Relay: {view.snapshot.monitor.connection} · {view.snapshot.monitor.agentName} · {view.snapshot.monitor.active} active · {view.snapshot.monitor.calls} calls · {view.snapshot.monitor.errors} errors</small>
+  {/if}
   {#if view.error}<p class="error" role="alert">{view.error}</p>{/if}
   {#if view.gap}<p class="error" role="status">Event gap detected · refreshing snapshot.</p>{/if}
   {#if view.actionError}<p class="error" role="alert">{view.actionError}</p>{/if}
   {#if view.actionNotice}<p class="notice" role="status">{view.actionNotice}</p>{/if}
+  <nav aria-label="Monitor views"><button class:chosen={!showSessions} onclick={()=>{showSessions=false;model?.clearSelection();void model?.refresh();}}>Live Activity</button><button class:chosen={showSessions} onclick={()=>{showSessions=true;}}>Sessions</button></nav>
   <div class="content">
-  <section class="sessions" aria-label="Sessions" aria-busy={view.loading}>
-    <div class="section-heading"><h2>Sessions</h2><button class="compact" aria-expanded={showCreate} onclick={()=>{showCreate=!showCreate;}} disabled={!available("session.create")} title={available("session.create")?"Create a session":reason("session.create")}>New</button></div>
-    {#if showCreate}
-      <form onsubmit={createSession} class="form">
-        <label>Task title<input required maxlength="200" bind:value={title} placeholder="What are you working on?" /></label>
-        <label>Project<input maxlength="128" bind:value={project} placeholder="Optional project key" /></label>
-        <div class="actions"><button type="submit" disabled={!available("session.create")||!title.trim()}>{view.busy?"Saving…":"Create session"}</button><button type="button" onclick={()=>{showCreate=false;}}>Dismiss</button></div>
-      </form>
-    {/if}
+  {#if showSessions}<section class="sessions" aria-label="Sessions" aria-busy={view.loading}>
+    <div class="section-heading"><h2>Sessions</h2><small>Managed by ChatGPT</small></div>
     <label class="search">Find on this page<input type="search" maxlength="200" bind:value={search} placeholder="Task or project" /></label>
     <div class="session-list">
       {#each visibleSessions as session (session.taskSessionId)}
@@ -121,44 +94,22 @@
       {:else}<p class="muted">{search?"No matches on this page.":view.snapshot?"No sessions available.":"Loading sessions…"}</p>{/each}
     </div>
     {#if view.snapshot?.next||view.pages.length}<div class="pagination"><button disabled={!view.pages.length||view.loading} onclick={()=>model?.previousPage()}>Previous</button><small>Page {view.pages.length+1}</small><button disabled={!view.snapshot?.next||view.loading} onclick={()=>model?.nextPage()}>Next</button></div>{/if}
-  </section>
+  </section>{/if}
   <section class="detail" aria-label="Session details" aria-busy={view.loading}>
     {#if selected}
       <div class="section-heading"><h2>{selected.title}</h2><button class="compact" onclick={()=>{showDetail=!showDetail;}} aria-expanded={showDetail}>{showDetail?"Hide":"Details"}</button></div>
       <small class="code">Task ID: {selected.taskSessionId}</small>
       <small>{selected.project||"No project"} · {selected.status}</small>
-      <div class="actions">
-        <button disabled={!available("session.resume")} title={reason("session.resume")} onclick={()=>sessionAction("session.resume")}>Resume</button>
-        <button disabled={!available("session.new-attempt")} title={reason("session.new-attempt")} onclick={()=>sessionAction("session.new-attempt")}>New attempt</button>
-        <button onclick={()=>{model?.clearSelection();showWorkspace=false;void model?.refresh();}}>Clear</button>
-      </div>
+      <button class="compact" onclick={()=>{showSessions=false;model?.clearSelection();void model?.refresh();}}>Overview</button>
       {#if !detailReady}<p class="muted" role="status">Loading this session’s detail…</p>{:else}
         <div class="workspace">
           <small>Workspace: {selected.workspace?`${selected.workspace.kind??"workspace"} · ${selected.workspace.mode}`:"Unassigned"} · {selected.workspace?.state??"Not bound"}</small>
           {#if selected.workspace?.label}<small class="code">{selected.workspace.label}</small>{/if}
-          {#if !selected.workspace||selected.workspace.state==="failed"}<button class="compact" disabled={!available("workspace.ensure")} title={reason("workspace.ensure")} aria-expanded={showWorkspace} onclick={()=>{showWorkspace=!showWorkspace;}}>Set workspace</button>{/if}
         </div>
-        {#if showWorkspace&&(!selected.workspace||selected.workspace.state==="failed")}
-          <form class="form" onsubmit={bindWorkspace}>
-            <label>Task kind<select bind:value={kind}><option value="git">Code / Git</option><option value="research">Research</option><option value="desktop">Desktop task</option><option value="read-only">Read-only task</option><option value="artifact">Artifact task</option></select></label>
-            {#if kind==="git"}
-              <label>Workspace mode<select bind:value={mode}><option value="isolated">Isolated worktree</option><option value="main">Main checkout</option><option value="shared">Shared checkout</option></select></label>
-              <label>Repository path<input required maxlength="512" bind:value={repoPath} placeholder="Absolute local repository path" /></label>
-              {#if mode==="shared"}<label>Shared checkout path<input required maxlength="512" bind:value={sharedPath} /></label>{/if}
-              {#if mode==="isolated"}<label>Base ref<input maxlength="256" bind:value={baseRef} placeholder="Default repository HEAD" /></label>{/if}
-              <small>{mode==="isolated"?"A dedicated worktree keeps this task’s edits separate.":mode==="main"?"This session will use your main checkout.":"Sessions using this checkout share their file changes."}</small>
-              {#if mode==="isolated"&&!view.snapshot?.terminalEnabled}<small class="error">Creating a worktree requires local terminal permission.</small>{/if}
-            {:else if kind==="artifact"}
-              <label>Artifact directory<input required maxlength="512" bind:value={artifactRoot} placeholder="Absolute existing local directory" /></label>
-              <small>The host creates a separate artifact folder for this task. Git and terminal permission are not required.</small>
-            {:else}<small>This task does not need a Git worktree.</small>{/if}
-            <div class="actions"><button type="submit" disabled={!available("workspace.ensure")||(kind==="git"&&mode==="isolated"&&!view.snapshot?.terminalEnabled)}>{view.busy?"Saving…":"Use workspace"}</button><button type="button" onclick={()=>{showWorkspace=false;}}>Dismiss</button></div>
-          </form>
-        {/if}
         {#each selected.blockers??[] as blocker}<p class="error">{blocker}</p>{/each}
         {#if job}
           {#if (selected.jobs?.length??0)>1}<label class="job-picker">Job<select bind:value={chosenJob} onchange={()=>{if(view.tab==="Output"&&job)void model?.loadOutput(job.jobId,{reset:true});}}><option value="">Current job</option>{#each selected.jobs as item}<option value={item.jobId}>{item.jobId} · {jobLabel(item)}</option>{/each}</select></label>{/if}
-          <div class="job"><span>{jobLabel(job)}</span>{#if ["accepted","running"].includes(job.state)}<button class="compact" disabled={!available("job.cancel")} title={reason("job.cancel")} onclick={()=>model?.act("job.cancel",{taskSessionId:selected.taskSessionId,jobId:job.jobId})}>Request cancel</button>{/if}</div>
+          <div class="job"><span>{jobLabel(job)}</span></div>
         {:else}<small>No job reported</small>{/if}
         {#if showDetail}
           <nav aria-label="Session views">{#each ["Activity","Changes","Output","Evidence"] as tab}<button aria-pressed={view.tab===tab} class:chosen={view.tab===tab} onclick={()=>pickTab(tab)}>{tab}</button>{/each}</nav>
@@ -188,7 +139,13 @@
         {/if}
       {/if}
     {:else if view.selectedId}<p class="muted">The selected session is unavailable or loading.</p><button onclick={()=>{model?.clearSelection();void model?.refresh();}}>Clear selection</button>
-    {:else}<p class="muted">Choose a session to inspect or resume. New tasks stay unassigned until you choose a workspace.</p>{/if}
+    {:else}
+      <div class="section-heading"><h2>Live Activity</h2><small>Latest first</small></div>
+      {#each [...(view.snapshot?.monitor?.activity??[])].reverse() as event}
+        <div class="entry" class:error={event.ok===false}><small>{event.time||event.at} · {event.project||"General"}{event.durationMs!==null?` · ${event.durationMs} ms`:""}</small><span>{event.icon} {event.operation||event.action}{event.status==="running"?" · Running":event.ok===false?" · Failed":""}</span></div>
+      {:else}<p class="muted">No tool activity yet.</p>{/each}
+      <small>Local monitoring only. Create and manage tasks in ChatGPT.</small>
+    {/if}
   </section>
   </div>
   <footer>{fixture?"Fixture mode · no actual job":"Closing this window leaves Core and its jobs running."}</footer>
@@ -198,6 +155,7 @@
   :global(body){margin:0;background:#151619;color:#e8e9ec;font:13px system-ui,sans-serif}
   main{display:flex;flex-direction:column;height:100dvh;min-width:0;padding:12px;gap:8px}
   header,.section-heading,.job,.pagination{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+  .header-actions{display:flex;gap:6px;flex-shrink:0}
   header strong{font-size:18px;display:block}small{display:block;color:#b1b7c2;font-size:11px;overflow-wrap:anywhere}
   button,input,select{font:inherit;border:1px solid #414650;border-radius:6px;color:inherit}
   button{background:#23252a;padding:7px 10px;cursor:pointer}
@@ -219,10 +177,7 @@
   .detail{min-height:0;flex:1;display:flex;flex-direction:column;border:1px solid #363a43;border-radius:8px;padding:10px;gap:8px;overflow:auto}
   .detail>*{flex-shrink:0}.detail>.scroll{flex-shrink:1}
   .job{font-size:12px;color:#d1d9e6;overflow-wrap:anywhere}.job-picker{margin:0}
-  .form{display:flex;flex-direction:column;gap:8px;padding:9px;border:1px solid #414650;border-radius:6px}
-  .actions{display:flex;flex-wrap:wrap;gap:5px}.actions button{font-size:11px}
   .workspace{display:flex;flex-direction:column;gap:4px}
-  .workspace button{align-self:flex-start}
   nav{display:flex;gap:4px}nav button{flex:1;min-width:0;padding:6px 2px;font-size:11px}nav .chosen{background:#343b4c;border-color:#8293bc}
   .scroll{overflow:auto;min-height:55px;flex:1}
   .entry{padding:7px 0;border-bottom:1px solid #30333b;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}
