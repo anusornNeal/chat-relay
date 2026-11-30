@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { applyJobEvent, newJob, validateWorkspaceBinding, validateResourceClaim, validateConsumerCursor } from "../../../full-contracts/index.mjs";
+import { applyJobEvent, newJob, validateWorkspaceBinding, validateRevision, validateResourceClaim, validateConsumerCursor } from "../../../full-contracts/index.mjs";
 import { STORE_APPLICATION_ID, STORE_SCHEMA_VERSION, MIGRATIONS } from "./schema.mjs";
 import { StoreError, requireStore, id, identifier, boundedText, principal as scopePrincipal, status as validStatus, closed, EMPTY_FACTS, normalizeFacts, normalizeHistory } from "./metadata.mjs";
 
@@ -221,6 +221,30 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return {acknowledged:true,revision:row.revision+1,binding:value};
     });
   }
+  function revisionWorkspace(principal,taskSessionId,workspaceId,scope){
+    const row=owned(principal,taskSessionId,scope);
+    const binding=db.prepare("SELECT value FROM workspaces WHERE session_id=?").get(row.id);
+    const value=binding?parse(binding.value):null;
+    requireStore(value?.workspaceId===workspaceId&&value.state==="ready","full_workspace_conflict");
+    return row;
+  }
+  function readWorkspaceRevision({principal,taskSessionId,workspaceId}){
+    return read(()=>{const row=revisionWorkspace(principal,taskSessionId,workspaceId,"read");
+      const entry=db.prepare("SELECT value FROM workspace_revisions WHERE session_id=?").get(row.id);
+      return entry?parse(entry.value):null;
+    });
+  }
+  function publishWorkspaceRevision({principal,taskSessionId,workspaceId,expectedGeneration,revision}){
+    const value=asContract(validateRevision,revision);
+    requireStore(value.workspaceId===workspaceId&&Number.isSafeInteger(expectedGeneration)&&expectedGeneration>=0&&value.generation===expectedGeneration+1,"full_invalid_revision");
+    return write(()=>{const row=revisionWorkspace(principal,taskSessionId,workspaceId,"write");
+      requireStore(!closed(row.status),"full_session_terminal");
+      const old=db.prepare("SELECT value FROM workspace_revisions WHERE session_id=?").get(row.id);
+      requireStore((old?parse(old.value).generation:0)===expectedGeneration,"full_revision_conflict");
+      db.prepare("INSERT INTO workspace_revisions(session_id,value) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET value=excluded.value").run(row.id,json(value));
+      return {acknowledged:true,revision:value};
+    });
+  }
   function setClaim({principal,taskSessionId,claim}){
     const value=asContract(validateResourceClaim,claim);
     requireStore(value.taskSessionId===taskSessionId,"full_unauthorized");
@@ -368,5 +392,5 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     try{transaction(db,()=>{guard();reconcileUncertain(db);db.prepare("UPDATE store_owner SET epoch=NULL WHERE id=1").run();});}
     finally{disposed=true;db.close();}
   }
-  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,setClaim,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,deleteSession,close});
+  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,deleteSession,close});
 }

@@ -1,4 +1,4 @@
-export const STORE_SCHEMA_VERSION = 2;
+export const STORE_SCHEMA_VERSION = 3;
 export const STORE_APPLICATION_ID = 0x4352464d; // CRFM
 // v1 is the initial staged schema, not a claim of an earlier public Full release.
 export const MIGRATIONS = Object.freeze([
@@ -49,6 +49,12 @@ export const MIGRATIONS = Object.freeze([
     consumer_id TEXT NOT NULL, epoch TEXT NOT NULL, sequence INTEGER NOT NULL,
     revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
     PRIMARY KEY(session_id,consumer_id)
+  );
+  `,
+  `
+  CREATE TABLE workspace_revisions (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    value TEXT NOT NULL
   );
   `
 ]);
