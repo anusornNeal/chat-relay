@@ -40,3 +40,23 @@ test("bounded projection, invalid version, no inferred job completion",()=>{
   assert.equal(jobLabel({state:"exited",exitCode:0}),"Exited · success");
   assert.equal(jobLabel({state:"exited",exitCode:null}),"Exited · outcome unknown");
 });
+
+test("stable account scope restores explicit selection across GUI and host epochs",async()=>{
+  let raw={...fixtureSnapshot(),scopeId:"scope-a"};
+  const remembered=[];
+  const m=createPresentationModel({snapshot:async()=>raw,restoreSelection:scope=>scope==="scope-a"?"fixture-rel-52":null,rememberSelection:(scope,id)=>remembered.push([scope,id])});
+  await m.refresh();assert.equal(m.state.selectedId,"fixture-rel-52");
+  m.select("fixture-rel-53");raw={...raw,ownerEpoch:"next",cursor:{...raw.cursor,producerEpoch:"next",sequence:0}};await m.refresh();
+  assert.equal(m.state.selectedId,"fixture-rel-53");assert.deepEqual(remembered,[["scope-a","fixture-rel-53"]]);
+  raw={...raw,scopeId:"other-scope"};await m.refresh();assert.equal(m.state.selectedId,null);
+});
+
+test("a previous selection cannot deliver output into the next session",async()=>{
+  let finish;
+  const raw={...fixtureSnapshot(),scopeId:"scope-a"};
+  const m=createPresentationModel({snapshot:async()=>raw,command:()=>new Promise(resolve=>{finish=resolve;})});
+  await m.refresh();m.select("fixture-rel-52");
+  const output=m.loadOutput("job-a");m.select("fixture-rel-53");
+  finish({text:"private previous output",nextSeq:1,outputAvailable:true});await output;
+  assert.equal(m.state.output,null);assert.equal(m.state.outputLoading,false);
+});

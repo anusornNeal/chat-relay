@@ -42,7 +42,7 @@ jobs:
         run: node -e "if(process.platform!==process.env.EXPECTED_PLATFORM||process.arch!==process.env.EXPECTED_ARCH)process.exit(1)"
       - name: Linux system prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev xvfb
       - uses: dtolnay/rust-toolchain@stable
       - name: Install pinned frontend
         working-directory: apps/full-desktop
@@ -61,6 +61,11 @@ jobs:
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode headless
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode gui --binary "$binary"
           for dir in full-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a node scripts/full-packaging/native-smoke.mjs "$binary"
+          else
+            node scripts/full-packaging/native-smoke.mjs "$binary"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-full-${{ matrix.platform }}-${{ matrix.arch }}
@@ -79,9 +84,12 @@ jobs:
         with:
           node-version: '24.22.1'
           cache: npm
-      - run: npm ci
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os == 'Windows'
+      - run: npm ci --no-audit --no-fund
+      - name: Verify Full contracts and recovery before installed closure
+        shell: bash
+        run: node --test --test-concurrency=4 test/full-*/*.test.mjs
       - name: Build and exercise supervised headless candidate on loopback
         shell: bash
         run: |

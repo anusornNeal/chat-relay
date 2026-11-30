@@ -7,6 +7,7 @@ import { acquireRunnerOwnership, RunnerAlreadyActiveError } from "./runner-owner
 import { getAgentVersion } from "../agent/protocol.mjs";
 import { AGENT_UPGRADE_EXIT_CODE } from "../agent/lifecycle.mjs";
 import { FULL_STARTUP_EXIT_CODE } from "../agent/full-session-dispatch.mjs";
+import { attachDesktopAuthorization } from "../agent/full-desktop-auth.mjs";
 import { RemoteTui, shouldUseTui } from "./tui.mjs";
 import { startRelayHealthMonitor } from "./relay-health.mjs";
 
@@ -43,11 +44,12 @@ function terminateChildTree(child) {
   child.kill("SIGTERM");
 }
 
-async function validateConfig(config) {
+async function validateConfig(config, { onVerified } = {}) {
   if (!config?.relayUrl || !config?.userToken || !config?.agentToken || !config?.agentId) return false;
-  const { response } = await requestJson(`${config.relayUrl}/auth/me`, {
+  const { response, data } = await requestJson(`${config.relayUrl}/auth/me`, {
     headers: { authorization: `Bearer ${config.userToken}` },
   }).catch(() => ({ response: { ok: false } }));
+  if(response.ok)onVerified?.(data);
   return Boolean(response.ok);
 }
 
@@ -64,7 +66,7 @@ function printSummary(config) {
   console.log("");
 }
 
-function spawnAgent(config, { tui = null, onConnectionState = null, fullBootstrap = null } = {}) {
+function spawnAgent(config, { tui = null, onConnectionState = null, fullBootstrap = null, authorizeDesktop = null } = {}) {
   const agentPath = path.join(packageRoot, "agent", "local-agent.mjs");
   const cwd = String(config.allowedRoots || process.cwd()).split(";")[0] || process.cwd();
   const useTui = Boolean(tui);
@@ -87,6 +89,10 @@ function spawnAgent(config, { tui = null, onConnectionState = null, fullBootstra
     stdio: useTui || fullBootstrap ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
     windowsHide: false,
   });
+  if(fullBootstrap?.headless===false){
+    const stopAuthorization=attachDesktopAuthorization(child,{principal:fullBootstrap.localPrincipal,authenticate:authorizeDesktop});
+    child.once("exit",stopAuthorization);child.once("error",stopAuthorization);
+  }
   if (useTui) child.on("message", (message) => {
     tui.handleMessage(message);
     if (message?.type === "chat-relay-ui" && message.event === "connection") {
@@ -97,17 +103,14 @@ function spawnAgent(config, { tui = null, onConnectionState = null, fullBootstra
 }
 
 export async function remote(options = {}) {
-  let fullSettings=null, prepareFullLaunch=null;
+  let fullSettings=null, prepareFullLaunch=null, localFullPrincipal=null;
   if (options.full === true) {
-    if (options.headless !== true) {
-      console.error("Full runtime unavailable: native GUI resource budget is not approved. Explicitly use --full --headless or Lite.");
-      return 1;
-    }
     try {
       const full=await import("./full-launch.mjs");
-      fullSettings=await full.readFullReleaseSettings();
+      fullSettings=await full.readFullReleaseSettings({headless:options.headless===true});
       if(!full.supportedFullNode())throw Object.assign(new Error("Unsupported Node.js"),{code:"full_node_unsupported"});
       prepareFullLaunch=full.prepareFullLaunch;
+      localFullPrincipal=full.localFullPrincipal;
     } catch(error) {
       console.error("Full runtime unavailable: "+(error?.code||"full_release_unconfigured")+". No Core fallback was started.");
       return 1;
@@ -118,12 +121,20 @@ export async function remote(options = {}) {
     return 1;
   }
   stopping = false;
-  let config = loadConfig();
-  if (needsRelayLogin(config, options.relayUrl) || !(await validateConfig(config))) {
+  let config = loadConfig(), authentication=null;
+  const authenticated=data=>{authentication=data;};
+  if (needsRelayLogin(config, options.relayUrl) || !(await validateConfig(config,{onVerified:authenticated}))) {
     console.log("No valid Chat Relay login found. Starting sign in...");
     config = await login(options);
   }
 
+  let fullPrincipal;
+  if(fullSettings?.headless===false){
+    try{
+      if(!authentication&&!await validateConfig(config,{onVerified:authenticated}))throw new Error("authorization unavailable");
+      fullPrincipal=localFullPrincipal(config,authentication);
+    }catch{console.error("Full desktop unavailable: signed-in account and read grant for this agent are required.");return 1;}
+  }
   let ownership;
   try {
     ownership = await acquireRunnerOwnership({ relayUrl: config.relayUrl, agentId: config.agentId });
@@ -160,11 +171,16 @@ export async function remote(options = {}) {
     while (!stopping) {
       let fullBootstrap=null;
       if(fullSettings){
-        try{fullBootstrap=await prepareFullLaunch({settings:fullSettings,config});}
+        try{fullBootstrap=await prepareFullLaunch({settings:fullSettings,config,principal:fullPrincipal});}
         catch(error){console.error("Full runtime unavailable: "+(error?.code||"full_startup_failed")+". No Core fallback was started.");supervisorCode=1;break;}
       }
       const child = spawnAgent(config, {
         tui, fullBootstrap,
+        authorizeDesktop:async()=>{
+          const {response,data}=await requestJson(config.relayUrl+"/auth/me",{headers:{authorization:"Bearer "+config.userToken}},7500);
+          if(!response.ok)throw new Error("authorization unavailable");
+          return localFullPrincipal(config,data);
+        },
         onConnectionState: (state) => {
           if (state === "connected") stopRelayHealthMonitor?.checkNow?.();
         },

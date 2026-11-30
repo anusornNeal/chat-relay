@@ -5,6 +5,7 @@ import {REMOTE_FULL_OPERATIONS} from "../../../full-contracts/remote-session.mjs
 const ID=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const TYPES=new Set(["tool.accepted","tool.completed","job.changed","activity.progress"]);
 const MODES=new Set(["normal","debug","profile"]);
+const FAILURES=new Set(["authorization","input","conflict","capacity","unavailable","execution","unknown"]);
 const ACTIONS=new Set(["ping","fs.stat","fs.list","fs.read","fs.readMany","fs.batch","fs.editMany","fs.write","fs.edit","fs.mkdir","fs.move","fs.delete","fs.artifact","fs.search.start","fs.search.results","terminal.exec","terminal.start","terminal.shell.start","terminal.read","terminal.write","terminal.kill","terminal.list","terminal.batch.start","terminal.batch.status","terminal.batch.read","terminal.batch.cancel","process.list","process.kill","git.worktree.cleanup","desktop.screenshot","desktop.step","desktop.keyboard.input","desktop.mouse.click","desktop.mouse.click_image","desktop.window.list","desktop.window.focus"]);
 const id=value=>typeof value==="string"&&ID.test(value);
 const duration=value=>Number.isFinite(value)&&value>=0&&value<=86400000?value:null;
@@ -84,6 +85,7 @@ export function createDiagnostics({scope,capacity=256,retentionMs=900000,clock=(
     const result={type:event.type,requestId:event.requestId,producerEpoch:event.producerEpoch,sourceSequence:event.sequence,action:knownAction(event.action)};
     for(const key of ["activityId","toolCallId","jobId"])if(id(event[key]))result[key]=event[key];
     if(typeof event.ok==="boolean")result.ok=event.ok;
+    if(event.ok===false)result.failure=FAILURES.has(event.failure)?event.failure:"unknown";
     if(event.type==="tool.completed")result.timing=REMOTE_FULL_OPERATIONS.includes(event.action)&&event.localMeasurement?.source==="monotonic-local"?timing({durationMs:event.localMeasurement.durationMs},"monotonic-local"):timing(event);
     if(mode!=="normal"){
       const numeric={requestBytes:count(event.requestBytes),responseBytes:count(event.responseBytes),queueDepth:count(event.queueDepth),active:count(event.active)};
@@ -132,6 +134,10 @@ export function createDiagnostics({scope,capacity=256,retentionMs=900000,clock=(
     if(pending)append(pending);
     return {cursor:{epoch,sequence,sourceGaps:counters.sourceGaps},counters:{...counters}};
   }
+  function modeStatus({principal}){
+    checkScope(principal);const now=clock();refresh(now);
+    return {mode,expiresInMs:expiresAt===null?null:Math.max(0,expiresAt-now)};
+  }
   function read({principal,cursor}){
     checkScope(principal);const now=clock();refresh(now);
     const valid=cursor?.epoch===epoch&&Number.isSafeInteger(cursor.sequence)&&cursor.sequence>=oldest-1&&cursor.sequence<=sequence;
@@ -146,7 +152,18 @@ export function createDiagnostics({scope,capacity=256,retentionMs=900000,clock=(
       }
       rows.push({sequence:seq,...event,...(event.timing?{timing:{...event.timing}}:{})});
     }
+    // Aggregates cover the retained window, so they obey the same time/size
+    // bound as the timeline and cannot masquerade as lifetime statistics.
+    const actions=new Map();
+    for(let seq=oldest;seq<=sequence;seq++){
+      const event=ring[(seq-1)%capacity]?.event;if(!event||event.type!=="tool.completed")continue;
+      let aggregate=actions.get(event.action);
+      if(!aggregate){aggregate={action:event.action,calls:0,failures:0,measured:0,totalMs:0,maxMs:null};actions.set(event.action,aggregate);}
+      aggregate.calls++;if(event.ok===false)aggregate.failures++;
+      if(event.timing?.totalMs!==null&&event.timing?.totalMs!==undefined){aggregate.measured++;aggregate.totalMs+=event.timing.totalMs;aggregate.maxMs=Math.max(aggregate.maxMs??0,event.timing.totalMs);}
+    }
     return {mode,expiresInMs:expiresAt===null?null:Math.max(0,expiresAt-now),events:rows,
+      metrics:{scope:"retained-task-window",retained,capacity,retentionMs,actions:[...actions.values()]},
       gap:!valid||cursor?.sourceGaps!==counters.sourceGaps,oldestSequence:oldest,cursor:{epoch,sequence,sourceGaps:counters.sourceGaps},counters:{...counters},
       // Inter-tool gaps are not model reasoning. No guessed token/cost metric.
       timingLimitations:["core-wall-clock-reported is not a monotonic measurement","residual is unclassified local elapsed time","inter-tool waiting is not hidden model reasoning"]};
@@ -176,5 +193,5 @@ export function createDiagnostics({scope,capacity=256,retentionMs=900000,clock=(
     // No file path, transmission, raw state or secrets; trusted caller saves.
     return {version:1,scope:{...scope},...(await snapshot({principal,includeUsage:true})),exportedLocally:true};
   }
-  return Object.freeze({setMode,ingest,read,snapshot,recover,exportLocal});
+  return Object.freeze({setMode,modeStatus,ingest,read,snapshot,recover,exportLocal});
 }

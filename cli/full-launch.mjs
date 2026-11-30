@@ -5,6 +5,7 @@ import {createHash,randomUUID} from "node:crypto";
 import {configDir} from "./config.mjs";
 import {getAgentVersion} from "../agent/protocol.mjs";
 import {resolveFullMod} from "./mod-loader.mjs";
+import {releaseSourceUrl,fetchFullRelease} from "./full-release-source.mjs";
 import {ModError,MAX_ARTIFACT_BYTES,MAX_MANIFEST_BYTES} from "./mod-manifest.mjs";
 import {REMOTE_FULL_CAPABILITIES} from "../packages/full-contracts/remote-session.mjs";
 
@@ -32,18 +33,23 @@ export function supportedFullNode(version=process.versions.node){
   const atLeast=(m,p)=>minor>m||minor===m&&patch>=p;
   return major===22&&atLeast(23,4)||major===24&&atLeast(22,1)||major===26&&atLeast(12,1)||major>26;
 }
-export async function readFullReleaseSettings({home=configDir()}={}){
+export async function readFullReleaseSettings({home=configDir(),headless=true}={}){
   // Local explicit trust only. No release URL, key or version from relay
   // payloads, and no attempt to contact a server before configuration.
   let raw;
   try{raw=JSON.parse((await readBounded(path.join(home,"full-release.json"),MAX_MANIFEST_BYTES)).toString("utf8"));}
   catch(error){throw new ModError(error.code==="ENOENT"?"full_release_unconfigured":"full_invalid_release_configuration");}
-  require(raw&&typeof raw==="object"&&!Array.isArray(raw)&&Object.keys(raw).every(k=>["headlessVersion","trustedKeys","sourceDirectory"].includes(k)),"full_invalid_release_configuration");
-  require(typeof raw.headlessVersion==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$/.test(raw.headlessVersion)&&raw.headlessVersion.length<=64,"full_invalid_release_configuration");
+  require(raw&&typeof raw==="object"&&!Array.isArray(raw)&&Object.keys(raw).every(k=>["headlessVersion","guiVersion","trustedKeys","sourceDirectory","guiSourceDirectory","sourceUrl","guiSourceUrl"].includes(k)),"full_invalid_release_configuration");
+  const requestedVersion=headless?raw.headlessVersion:raw.guiVersion;
+  require(typeof requestedVersion==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$/.test(requestedVersion)&&requestedVersion.length<=64,"full_invalid_release_configuration");
   const entries=Object.entries(raw.trustedKeys??{});
   require(raw.trustedKeys&&typeof raw.trustedKeys==="object"&&!Array.isArray(raw.trustedKeys)&&entries.length>=1&&entries.length<=8&&entries.every(([key,value])=>/^[A-Za-z0-9_-]{1,64}$/.test(key)&&typeof value==="string"&&value.length<=1024&&value.includes("BEGIN PUBLIC KEY")),"full_invalid_release_configuration");
-  require(raw.sourceDirectory===undefined||typeof raw.sourceDirectory==="string"&&path.isAbsolute(raw.sourceDirectory),"full_invalid_release_configuration");
-  return {requestedVersion:raw.headlessVersion,trustedKeys:new Map(entries),sourceDirectory:raw.sourceDirectory};
+  for(const value of [raw.sourceDirectory,raw.guiSourceDirectory])require(value===undefined||typeof value==="string"&&path.isAbsolute(value),"full_invalid_release_configuration");
+  for(const url of [raw.sourceUrl,raw.guiSourceUrl])if(url!==undefined)releaseSourceUrl(url);
+  const sourceDirectory=headless?raw.sourceDirectory:raw.guiSourceDirectory??(raw.guiSourceUrl?undefined:raw.sourceDirectory);
+  const sourceUrl=headless?raw.sourceUrl:raw.guiSourceUrl??(raw.guiSourceDirectory?undefined:raw.sourceUrl);
+  require(!(sourceDirectory&&sourceUrl),"full_invalid_release_configuration");
+  return {headless,requestedVersion,trustedKeys:new Map(entries),sourceDirectory,sourceUrl};
 }
 async function* artifactBytes(file,signal){
   await regularFile(file,MAX_ARTIFACT_BYTES);
@@ -91,13 +97,23 @@ export async function inspectFullSchema(directory){
     return version;
   }finally{db.close();}
 }
-export async function prepareFullLaunch({settings,config,home=configDir(),nodeVersion=process.versions.node,coreVersion=getAgentVersion()}){
+export function localFullPrincipal(config,authentication){
+  const accountId=authentication?.user?.id;
+  const grants=authentication?.agents?.find(agent=>agent.id===config?.agentId)?.scopes;
+  require(typeof accountId==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(accountId)&&Array.isArray(grants),"full_unauthorized");
+  const scopes=["read","write","terminal"].filter(scope=>(grants.includes("*")||grants.includes(scope))&&(scope!=="terminal"||config.terminalEnabled!==false));
+  require(scopes.includes("read"),"full_unauthorized");
+  return {accountId,agentId:config.agentId,scopes};
+}
+export async function prepareFullLaunch({settings,config,principal,home=configDir(),nodeVersion=process.versions.node,coreVersion=getAgentVersion()}){
   require(supportedFullNode(nodeVersion),"full_node_unsupported");
   const sessionDirectory=fullStateDirectory(home,config);
   const schemaVersion=await inspectFullSchema(sessionDirectory);
-  const result=await resolveFullMod({full:true,cacheRoot:path.resolve(home,"full-cache"),requestedVersion:settings.requestedVersion,coreVersion,platform:process.platform,arch:process.arch,schemaVersion,trustedKeys:settings.trustedKeys,supportedCapabilities:[...REMOTE_FULL_CAPABILITIES],...(settings.sourceDirectory?{provider:({signal})=>localRelease(settings.sourceDirectory,signal)}:{})});
+  const result=await resolveFullMod({full:true,cacheRoot:path.resolve(home,"full-cache"),requestedVersion:settings.requestedVersion,coreVersion,platform:process.platform,arch:process.arch,schemaVersion,trustedKeys:settings.trustedKeys,supportedCapabilities:[...REMOTE_FULL_CAPABILITIES],...(settings.sourceDirectory?{provider:({signal})=>localRelease(settings.sourceDirectory,signal)}:settings.sourceUrl?{provider:({signal})=>fetchFullRelease(settings.sourceUrl,signal)}:{})});
   require(result.ok,result.reason??"full_unavailable");
   const artifact=result.artifact;
   require(artifact.capabilities.includes("full.sessions"),"full_capability_unavailable");
-  return {headless:true,coreRunnerId:randomUUID(),sessionDirectory,artifact:{artifactId:artifact.artifactId,executablePath:artifact.executablePath,capabilities:[...artifact.capabilities]}};
+  const headless=settings.headless!==false;
+  if(!headless)require(principal?.agentId===config.agentId&&principal.scopes?.includes("read"),"full_unauthorized");
+  return {headless,coreRunnerId:randomUUID(),sessionDirectory,...(!headless?{localPrincipal:principal}:{}),artifact:{artifactId:artifact.artifactId,executablePath:artifact.executablePath,capabilities:[...artifact.capabilities]}};
 }

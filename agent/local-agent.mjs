@@ -9,7 +9,9 @@ import { CapabilityScheduler } from "./capability-scheduler.mjs";
 import { AgentConnectionState, safeConnectionReason } from "./connection-state.mjs";
 import { buildAgentHello } from "./protocol.mjs";
 import { createCoreEventBridge, fullUnavailable, hasFullSessionRequest } from "./full-bridge.mjs";
-import { takeFullBootstrap, startRemoteFull, FULL_STARTUP_EXIT_CODE } from "./full-session-dispatch.mjs";
+import { takeFullBootstrap, FULL_STARTUP_EXIT_CODE } from "./full-session-dispatch.mjs";
+import { startSupervisedFull } from "./full-runtime-supervisor.mjs";
+import { createParentAuthorizationClient } from "./full-desktop-auth.mjs";
 import {
   AgentLifecycle,
   AGENT_RESTART_EXIT_CODE,
@@ -183,14 +185,14 @@ function serializeResponse(requestId, payload, meta) {
   });
 }
 
-async function handlePayload(payload) {
+async function handlePayload(payload, metadata) {
   if (!payload || typeof payload !== "object") return payload;
   const action = String(payload.action ?? "");
   if (action === "full.invoke") {
     if (stopping || reauthorizationRequired || !fullRuntime?.available) return fullUnavailable();
     const gate=lifecycle.guard(String(payload.operation??action));
     if(gate)return gate;
-    return fullRuntime.dispatch(payload);
+    return fullRuntime.dispatch(payload,metadata);
   }
   if (hasFullSessionRequest(payload) || action.startsWith("full.")) return fullUnavailable();
   const lifecycleGate = lifecycle.guard(action);
@@ -214,6 +216,7 @@ async function handlePayload(payload) {
         connection: { ...connectionState.snapshot(), processId: process.pid },
         heartbeatAckWatchdog: heartbeatAckWatchdog.snapshot(),
         lifecycle: lifecycle.snapshot(),
+        ...(fullRuntime?{full:fullRuntime.status}:{}),
         terminalContinuity: {
           processId: process.pid,
           ...terminals.getContinuityConfig(),
@@ -602,7 +605,7 @@ function connect() {
           const effect=!!fullRuntime&&LEGACY_EFFECTS.has(action);
           if(effect&&fullRuntime.blocksLegacyEffects())return {ok:false,error:"full_scoped_effect_active"};
           if(effect)legacyEffectsInFlight++;
-          try{return await handlePayload(message.payload);}
+          try{return await handlePayload(message.payload,{requestId:message.requestId,requestBytes});}
           finally{if(effect)legacyEffectsInFlight--;}
         } finally {
           handlerDurationMs = Math.max(0, Date.now() - handlerStartedAt);
@@ -762,7 +765,7 @@ function shutdown(reason) {
   try { socket?.close(1000, "client_shutdown"); } catch {}
   terminals.close();
   desktop.close();
-  exitWithFullDrain(reason==="full_host_unavailable"?FULL_STARTUP_EXIT_CODE:0, 50);
+  exitWithFullDrain(0, 50);
 }
 
 function exitWithFullDrain(code,delay=0) {
@@ -771,7 +774,10 @@ function exitWithFullDrain(code,delay=0) {
     try {
       const runtime=fullRuntime??await fullStarting;
       const result=await runtime.dispose();
-      if(!result?.confirmed||result.code!==0||result.forced){plainError("Clean Full host shutdown was not confirmed; recovery remains blocked.");process.exit(FULL_STARTUP_EXIT_CODE);}
+      if(!result?.confirmed||result.code!==0||result.forced){
+        plainError("Full shutdown requires guarded recovery before further scoped writes.");
+        process.exit(FULL_STARTUP_EXIT_CODE);
+      }
     }catch{process.exit(FULL_STARTUP_EXIT_CODE);}
     process.exit(code);
   })();
@@ -785,16 +791,18 @@ if(fullBootstrap){
   // Runner IPC is private to the parent/child pair, not the relay socket.
   process.on("message",message=>{if(message?.type==="chat-relay-runner"&&message.command==="shutdown")shutdown("runner_shutdown");});
   process.once("disconnect",()=>shutdown("runner_disconnected"));
+  const desktopAuthorization=fullBootstrap.headless?null:createParentAuthorizationClient();
+  if(desktopAuthorization)process.once("exit",()=>desktopAuthorization.close());
   try {
-    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),files,scheduler,terminalEnabled,legacyBusy},onUnavailable:()=>{
-      if(!fullRuntime||stopping||reauthorizationRequired)return;
-      plainError("Full host became unavailable; scoped calls fail closed. No implicit Lite fallback.");
-      shutdown("full_host_unavailable");
+    fullStarting=startSupervisedFull({bootstrap:fullBootstrap,agentId,authorizePrincipal:desktopAuthorization?.authorize,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),files,scheduler,terminalEnabled,legacyBusy,desktop},onState:state=>{
+      if(stopping||reauthorizationRequired)return;
+      plainError("Full host: "+state.state+" ("+state.reason+"). Core remains connected; unknown effects remain fenced.");
+      if(activeSocket?.readyState===WebSocket.OPEN)try{activeSocket.send(JSON.stringify({...agentHello,capabilities:[...agentHello.capabilities,...(fullRuntime?.capabilities??[])]}));}catch{}
     }});
     fullRuntime=await fullStarting;
     fullStarting=null;
     fullBootstrap=null;
-    if(!fullRuntime.available&&!stopping)shutdown("full_host_unavailable");
+    if(!fullRuntime.available&&!stopping)throw new Error("full_unavailable");
   } catch(error) {
     plainError("Full runtime unavailable: "+(typeof error?.code==="string"?error.code:"full_startup_failed")+". No Core fallback was started.");
     process.exit(FULL_STARTUP_EXIT_CODE);

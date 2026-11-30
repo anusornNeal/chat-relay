@@ -1,1 +1,4 @@
-fn main() { tauri_build::build() }
+fn main() {
+    #[cfg(not(windows))]
+    tauri_build::build();
+}

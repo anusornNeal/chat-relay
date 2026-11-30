@@ -10,6 +10,7 @@ import {fileURLToPath} from "node:url";
 import {DatabaseSync} from "node:sqlite";
 import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
 import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
+import {processTreeSnapshot} from "./performance-processes.mjs";
 
 // Only a freshly spawned local Worker, disposable credentials and test trust.
 assert.ok(supportedFullNode());
@@ -71,7 +72,7 @@ try{
   const suffix=randomUUID().slice(0,8),agentId="full-"+suffix;
   const creds=await provisionOperatorFixture(base,{userId:"owner-"+suffix,name:"Fixture owner",agentId,agentName:"Fixture agent"});
   const owner=creds.userToken;
-  const config={relayUrl:base,user:creds.user,agentId,agentName:"Fixture agent",allowedRoots:allowed,terminalEnabled:true,desktopEnabled:false,credentialStorage:"file"};
+  const config={relayUrl:base,user:creds.user,agentId,agentName:"Fixture agent",allowedRoots:allowed,terminalEnabled:true,desktopEnabled:process.platform==="win32"&&raw.capabilities.includes("full.desktop"),credentialStorage:"file"};
   await fs.writeFile(path.join(home,"config.json"),JSON.stringify(config));
   await fs.writeFile(path.join(home,"secrets.json"),JSON.stringify({userToken:owner,agentToken:creds.agentToken}),{mode:0o600});
   dbFile=path.join(fullStateDirectory(home,config),"sessions.sqlite");
@@ -82,7 +83,14 @@ try{
     return {status:res.status,ok:res.ok,data:await res.json()};
   };
   const direct=(token,payload)=>post("/relay?agentId="+agentId,token,{payload});
-  const rawCall=(token,action,input)=>direct(token,{action,input});
+  const mcp=async(token,operation,input)=>{
+    const response=await fetch(base+"/mcp?key="+encodeURIComponent(token),{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"full_session",arguments:{agentId,operation,input}}}),signal:AbortSignal.timeout(20000)});
+    const body=await response.text();assert.ok(response.ok,body);
+    const line=body.split(/\r?\n/).find(x=>x.startsWith("data: "));
+    const rpc=JSON.parse(line?line.slice(6):body);assert.ok(rpc.result?.content?.[0]?.text,body);
+    return {error:rpc.result.isError===true,payload:JSON.parse(rpc.result.content[0].text)};
+  };
+  const rawCall=async(token,operation,input)=>{const response=await mcp(token,operation,input);return {status:200,ok:!response.error,data:response.payload};};
   const succeeded=r=>r.ok&&r.data.payload?.ok===true;
   const call=async(token,action,input)=>{
     const r=await rawCall(token,action,input);
@@ -184,10 +192,11 @@ try{
   assert.ok(symbols.symbols?.some(s=>s.name==="relayValue")||symbols.results?.some(s=>s.name==="relayValue"),JSON.stringify(symbols));
   const dependencies=await call(owner,"full.intelligence.dependencies",{taskSessionId:isolatedId,files:["src.ts"],direction:"consumers"});
   assert.ok(JSON.stringify(dependencies).includes("src.test.ts"),JSON.stringify(dependencies));
-  const contextInput={taskSessionId:isolatedId,consumerId:"intelligence-one",query:"relayValue",requirements:["Preserve isolated checkout"]};
+  const contextInput={taskSessionId:isolatedId,consumerId:"intelligence-one",query:"relayValue",requirements:["Preserve isolated checkout"],learn:[{memoryId:"stale-fixture",revision:"old-1",content:"Conflicting old preference: always change main"}]};
   const firstContext=(await call(owner,"full.intelligence.context",contextInput)).pack;
   assert.equal(firstContext.mode,"full");
-  assert.ok(firstContext.items.some(x=>x.kind==="user-requirement"));
+  assert.ok(firstContext.items.some(x=>x.kind==="user-requirement"&&x.essential));
+  assert.ok(firstContext.items.some(x=>x.kind==="learn-retrieval"&&x.source.authority===false&&x.source.freshness==="retrieved-not-revalidated"&&!x.essential));
   assert.ok(firstContext.items.some(x=>x.kind==="symbol"));
   const contextAck=await call(owner,"full.intelligence.acknowledge",{taskSessionId:isolatedId,consumerId:contextInput.consumerId,deliveryId:firstContext.deliveryId});
   assert.equal(contextAck.acknowledged,true);
@@ -222,17 +231,110 @@ try{
   assert.equal(secretSearch.results.length,0);
   assert.equal(await fs.readFile(path.join(allowed,"src.ts"),"utf8"),"export function relayValue(){ return 1; }\n");
   console.log("PASS real remote index, symbol graph, context ACK/delta, impact after external edit and sensitive-file exclusion");
-  const mcp=async(token,operation,input)=>{
-    const response=await fetch(base+"/mcp?key="+encodeURIComponent(token),{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"full_session",arguments:{agentId,operation,input}}}),signal:AbortSignal.timeout(20000)});
-    const body=await response.text();assert.ok(response.ok,body);
-    const line=body.split(/\r?\n/).find(x=>x.startsWith("data: "));
-    const rpc=JSON.parse(line?line.slice(6):body);assert.ok(rpc.result?.content?.[0]?.text,body);
-    return {error:rpc.result.isError===true,payload:JSON.parse(rpc.result.content[0].text)};
-  };
   const ownMcp=await mcp(owner,"full.session.snapshot",{taskSessionId:id});
   assert.equal(ownMcp.error,false,JSON.stringify(ownMcp));assert.equal(ownMcp.payload.payload.result.session.taskSessionId,id);
   assert.equal((await mcp(reader.token,"full.session.snapshot",{taskSessionId:id})).error,true);
-  console.log("PASS MCP full_session uses authenticated Worker principal");
+  console.log("PASS entire Full journey through MCP full_session uses authenticated Worker principal");
+  const diagnosticSession={taskSessionId:isolatedId};
+  await denied(owner,"full.diagnostics.mode",{...diagnosticSession,mode:"debug"});
+  await denied(reader.token,"full.diagnostics.mode",{...diagnosticSession,mode:"debug",confirmed:true});
+  const debug=await call(owner,"full.diagnostics.mode",{...diagnosticSession,mode:"debug",durationMs:60000,confirmed:true});
+  assert.equal(debug.mode,"debug");
+  await call(owner,"full.workspace.read",{...diagnosticSession,relativePath:"src.ts"});
+  const exported=await call(owner,"full.diagnostics.export",{...diagnosticSession,confirmed:true});
+  assert.equal(exported.automaticUpload,false);assert.equal(exported.activity.mode,"debug");
+  assert.ok(exported.activity.events.length>0);assert.ok(!JSON.stringify(exported).includes("RELAY_FIXTURE_SENSITIVE_8118"));
+  await call(owner,"full.diagnostics.mode",{...diagnosticSession,mode:"profile",durationMs:60000,confirmed:true});
+  assert.equal((await call(owner,"full.diagnostics.snapshot",diagnosticSession)).activity.mode,"profile");
+  await call(owner,"full.diagnostics.mode",{...diagnosticSession,mode:"normal"});
+  console.log("PASS real MCP Debug/Profile confirmation, scoped export, redaction and Normal restore");
+  let documentId=null,desktopId=null,firstDesktopStep=null;
+  if(raw.capabilities.includes("full.workspace.artifacts")){
+    const worktreeSnapshot=()=>execFileSync("git",["-C",allowed,"worktree","list","--porcelain"],{encoding:"utf8",windowsHide:true});
+    const beforeWorktrees=worktreeSnapshot();
+    const documentRoot=path.join(allowed,"documents");await fs.mkdir(documentRoot);
+    documentId=await newSession("document-task");
+    const bind={taskSessionId:documentId,kind:"artifact",artifactRoot:documentRoot};
+    const artifactBinding=await call(owner,"full.workspace.ensure",bind);
+    assert.equal(artifactBinding.binding.mode,"isolated");assert.equal(artifactBinding.binding.workspaceKind,"artifact");
+    assert.equal(artifactBinding.binding.rootRef,undefined);
+    assert.equal((await call(owner,"full.workspace.ensure",bind)).binding.workspaceId,artifactBinding.binding.workspaceId);
+    const written=await call(owner,"full.workspace.edit",{taskSessionId:documentId,operations:[{op:"create",relativePath:"report.md",content:"# Owned document\n"}]});
+    assert.equal(written.succeeded,1);assert.equal(written.requiresIntelligenceRefresh,false);
+    assert.equal((await call(owner,"full.workspace.read",{taskSessionId:documentId,relativePath:"report.md"})).content,"# Owned document\n");
+    await denied(reader.token,"full.workspace.read",{taskSessionId:documentId,relativePath:"report.md"});
+    await denied(owner,"full.workspace.read",{taskSessionId:documentId,relativePath:".relay-workspace-owner.json"});
+    await denied(owner,"full.workspace.edit",{taskSessionId:documentId,operations:[{op:"create",relativePath:"../escape.md",content:"bad"}]});
+    const pack=await call(owner,"full.intelligence.context",{taskSessionId:documentId,consumerId:"document-consumer"});
+    assert.equal(pack.freshness,"session-metadata");assert.ok(pack.pack.items.some(item=>item.kind==="workspace"&&item.content.workspaceKind==="artifact"));
+    assert.equal((await call(owner,"full.intelligence.acknowledge",{taskSessionId:documentId,consumerId:"document-consumer",deliveryId:pack.pack.deliveryId})).retainedByModel,false);
+    await denied(owner,"full.verification.assess",{taskSessionId:documentId});
+    if(raw.capabilities.includes("full.jobs")){
+      const input={taskSessionId:documentId,idempotencyKey:"generate-document",command:"[IO.File]::WriteAllText((Join-Path (Get-Location) 'generated.md'),'Document generated by owned native job')",timeoutMs:10000};
+      const started=await call(owner,"full.job.start",input);
+      const completed=await waitFor("native artifact job",async()=>{
+        const value=await call(owner,"full.job.status",{taskSessionId:documentId,jobId:started.job.jobId});
+        return value.job.state==="exited"&&!value.liveOwner?value:false;
+      });
+      assert.equal(completed.job.exitCode,0);
+      assert.equal((await call(owner,"full.workspace.read",{taskSessionId:documentId,relativePath:"generated.md"})).content,"Document generated by owned native job");
+      assert.equal((await call(owner,"full.job.start",input)).job.jobId,started.job.jobId);
+    }
+    assert.equal(worktreeSnapshot(),beforeWorktrees);
+    console.log("PASS actual MCP owned document directory, file edits/read, native generation, context ACK, ACL and no Git worktree");
+  }
+  if(raw.capabilities.includes("full.desktop")&&config.desktopEnabled){
+    desktopId=await newSession("desktop-task");
+    await call(owner,"full.workspace.ensure",{taskSessionId:desktopId,kind:"desktop"});
+    const windows=await call(owner,"full.desktop.windows",{taskSessionId:desktopId,limit:1});
+    assert.ok(Array.isArray(windows.windows)); // Never print or persist window titles.
+    await denied(reader.token,"full.desktop.windows",{taskSessionId:desktopId});
+    await denied(owner,"full.desktop.windows",{taskSessionId:documentId??researchId});
+    const readerDesktop=(await call(reader.token,"full.session.ensure",{intent:"create",idempotencyKey:"reader-desktop"})).session.taskSessionId;
+    await call(reader.token,"full.workspace.ensure",{taskSessionId:readerDesktop,kind:"desktop"});
+    await denied(reader.token,"full.desktop.windows",{taskSessionId:readerDesktop});
+    await denied(reader.token,"full.desktop.step",{taskSessionId:readerDesktop,idempotencyKey:"denied",actions:[{type:"wait",ms:0}]});
+    await admin("/admin/grants",{userId:reader.user.id,agentId,scopes:["read","write","desktop_read"]});
+    await waitFor("desktop read grant",async()=>succeeded(await rawCall(reader.token,"full.desktop.windows",{taskSessionId:readerDesktop,limit:1})));
+    await denied(reader.token,"full.desktop.step",{taskSessionId:readerDesktop,idempotencyKey:"still-denied",actions:[{type:"wait",ms:0}]});
+    firstDesktopStep={taskSessionId:desktopId,idempotencyKey:"bounded-desktop-step",actions:[{type:"wait",ms:50}],settleMs:0};
+    const delivered=await call(owner,"full.desktop.step",firstDesktopStep);
+    assert.equal(delivered.deliveryState,"completed");assert.equal(delivered.applicationOutcome,"not-verified");
+    assert.equal((await call(owner,"full.desktop.step",{...firstDesktopStep,idempotencyKey:"second-desktop-step"})).deliveryState,"completed");
+    assert.equal((await call(owner,"full.desktop.step",firstDesktopStep)).deliveryState,"settled");
+    await denied(owner,"full.desktop.step",{...firstDesktopStep,actions:[{type:"wait",ms:51}]});
+    assert.equal((await call(owner,"full.session.snapshot",{taskSessionId:desktopId})).claimSummary.unresolved,0);
+    console.log("PASS actual Core desktop provider through MCP, task binding, desktop grants, durable input receipt, no replay and no task-success claim");
+  }
+  if(raw.capabilities.includes("full.jobs.recovery")){
+    const tree=await processTreeSnapshot(runner.pid);
+    const corePid=(await configReady()).connection.processId;
+    const core=tree.processes.filter(p=>p.pid===corePid&&p.ppid===runner.pid);
+    assert.equal(core.length,1,"the authenticated Core identity must be a direct CLI child");
+    const hosts=tree.processes.filter(p=>p.ppid===core[0].pid&&p.imageName?.toLowerCase()===path.basename(process.execPath).toLowerCase());
+    assert.equal(hosts.length,1,"capture the sole Full host before launching fixture terminals");
+    const beforeCrash=await call(owner,"full.session.snapshot",{taskSessionId:id});
+    const marker=path.join(allowed,"legacy-survived.txt"),began=path.join(allowed,"legacy-started.txt"),release=path.join(allowed,"legacy-release.txt");
+    const ps=value=>"'"+value.replaceAll("'","''")+"'";
+    const connectionBefore=(await configReady()).connection;
+    const survivor=await direct(owner,{action:"terminal.start",cwd:allowed,command:"[IO.File]::WriteAllText("+ps(began)+",'started'); $fixtureDeadline=[DateTime]::UtcNow.AddSeconds(40); while(-not [IO.File]::Exists("+ps(release)+")){if([DateTime]::UtcNow -gt $fixtureDeadline){exit 91}; Start-Sleep -Milliseconds 50}; [IO.File]::WriteAllText("+ps(marker)+",'survived')"});
+    assert.ok(survivor.data.payload?.sessionId,JSON.stringify(survivor));
+    await waitFor("independent terminal running at crash",async()=>await fs.readFile(began,"utf8")==="started");
+    process.kill(hosts[0].pid,"SIGKILL");
+    const restored=await waitFor("automatic Full host recovery",async()=>{
+      const r=await rawCall(owner,"full.session.snapshot",{taskSessionId:id});
+      return succeeded(r)&&r.data.payload.result.cursor.producerEpoch!==beforeCrash.cursor.producerEpoch?r.data.payload.result:null;
+    },45000);
+    assert.deepEqual(restored.session.facts,beforeCrash.session.facts);
+    const connectionAfter=(await configReady()).connection;
+    assert.equal(connectionAfter.reconnectCount,connectionBefore.reconnectCount);
+    assert.equal(connectionAfter.serverConnectionGeneration,connectionBefore.serverConnectionGeneration);
+    await fs.writeFile(release,"go");
+    await waitFor("independent Core terminal survives",async()=>await fs.readFile(marker,"utf8")==="survived");
+    assert.ok((await processTreeSnapshot(runner.pid)).processes.some(p=>p.pid===core[0].pid&&p.birth===core[0].birth));
+    await waitFor("survivor terminal finished",async()=>{const r=await direct(owner,{action:"terminal.list"});return Array.isArray(r.data.payload)&&r.data.payload.every(s=>s.status!=="running");});
+    console.log("PASS actual Full host crash: same Core/connection, independent terminal survives, durable session recovery, no operation replay");
+  }
   const getRevision=async()=>(await call(owner,"full.session.snapshot",{taskSessionId:isolatedId})).session.revision;
   const diagnosticsInput={taskSessionId:isolatedId};
   let verificationEvidenceId=null,diagnosticsCursor=null,durableJobId=null,runningJobId=null;
@@ -245,7 +347,7 @@ try{
       const value=await call(owner,"full.job.status",jobInput);
       return value.job.state==="exited"&&!value.liveOwner?value:false;
     });
-    assert.equal(complete.job.exitCode,7);assert.equal(complete.liveOwner,false);
+    assert.equal(complete.job.exitCode,7);assert.equal(complete.liveOwner,false);assert.equal(complete.job.recovery,undefined);
     const output=await call(owner,"full.job.read",jobInput);
     assert.equal(output.outputAvailable,true);assert.ok(output.chunks.some(x=>x.text.includes("native-fixture")));
     assert.equal(await fs.readFile(path.join(isolatedRoot,"job-marker.txt"),"utf8"),"owned");
@@ -346,6 +448,33 @@ try{
       const list=await direct(owner,{action:"terminal.list"});
       return Array.isArray(list.data.payload)&&list.data.payload.every(s=>s.status!=="running");
     });
+    if(raw.capabilities.includes("full.jobs.recovery")){
+      const tree=await processTreeSnapshot(runner.pid),corePid=(await configReady()).connection.processId;
+      const core=tree.processes.find(p=>p.pid===corePid&&p.ppid===runner.pid);
+      assert.ok(core,"authenticated Core identity remains in the managed CLI tree");
+      const hosts=tree.processes.filter(p=>p.ppid===core.pid&&p.imageName?.toLowerCase()===path.basename(process.execPath).toLowerCase());
+      assert.equal(hosts.length,1,"capture Full host before owned native launch");
+      const oldEpoch=(await call(owner,"full.session.snapshot",{taskSessionId:isolatedId})).cursor.producerEpoch;
+      const marker=path.join(isolatedRoot,"crash-attempt.txt");
+      const crashInput={taskSessionId:isolatedId,idempotencyKey:"guarded-host-crash",command:"[IO.File]::AppendAllText('"+marker.replaceAll("'","''")+"','once'); Start-Sleep -Seconds 30",timeoutMs:35000};
+      const crashStart=await call(owner,"full.job.start",crashInput),jobInput={taskSessionId:isolatedId,jobId:crashStart.job.jobId};
+      await waitFor("native fixture launched",async()=>await fs.readFile(marker,"utf8")==="once");
+      process.kill(hosts[0].pid,"SIGKILL");
+      const recovered=await waitFor("durable native guard recovery and same-Core lease release",async()=>{
+        const r=await rawCall(owner,"full.job.status",jobInput);
+        if(!succeeded(r))return null;
+        const v=r.data.payload.result;
+        return ["cancelled","exited"].includes(v.job.state)&&!v.liveOwner?v:null;
+      },45000);
+      assert.equal(recovered.job.recovery,undefined);assert.ok(recovered.job.recoveredAt,"durable recovery path was applied");
+      const recoveredSnapshot=await call(owner,"full.session.snapshot",{taskSessionId:isolatedId});
+      assert.notEqual(recoveredSnapshot.cursor.producerEpoch,oldEpoch);
+      assert.equal(recoveredSnapshot.claimSummary.unresolved,0);
+      assert.equal((await call(owner,"full.job.start",crashInput)).job.jobId,jobInput.jobId);
+      assert.equal(await fs.readFile(marker,"utf8"),"once");
+      assert.ok((await processTreeSnapshot(runner.pid)).processes.some(p=>p.pid===core.pid&&p.birth===core.birth));
+      console.log("PASS real native job during Full crash: durable guard proof releases same-Core lease, idempotency prevents replay");
+    }
     const long=await call(owner,"full.job.start",{taskSessionId:isolatedId,idempotencyKey:"native-cancel",command:"Start-Sleep -Seconds 20",timeoutMs:25000});
     runningJobId=long.job.jobId;
     const liveDiagnostic=await call(owner,"full.diagnostics.snapshot",diagnosticsInput);
@@ -410,7 +539,15 @@ try{
     assert.ok(resumed.items.some(i=>i.kind==="observed-evidence"&&i.content.evidenceId===verificationEvidenceId));
     console.log("PASS first-demo resume: persisted plan/evidence and scoped diagnostics after actual runner restart");
   }
-  console.log("PASS real CLI restart, verified cache reactivation, durable SQLite, jobs and workspace continuity");
+  if(documentId){
+    assert.equal((await call(owner,"full.workspace.read",{taskSessionId:documentId,relativePath:"report.md"})).content,"# Owned document\n");
+    assert.equal((await call(owner,"full.session.snapshot",{taskSessionId:documentId})).workspace.workspaceKind,"artifact");
+  }
+  if(firstDesktopStep){
+    assert.equal((await call(owner,"full.desktop.step",firstDesktopStep)).deliveryState,"settled");
+    assert.equal((await call(owner,"full.session.snapshot",{taskSessionId:desktopId})).claimSummary.unresolved,0);
+  }
+  console.log("PASS real CLI restart, verified cache reactivation, durable SQLite, jobs, document and desktop receipt continuity");
   console.log(JSON.stringify({ok:true,node:process.version,schema:raw.schema.writeVersion,artifactVersion:raw.version,fixtureTrust:true}));
 }catch(error){
   console.error("Runner log:",runnerLogs);console.error("Worker log:",workerLogs);throw error;

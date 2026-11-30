@@ -59,7 +59,7 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
     if(code){
       assert(typeof verifiedRoot==="string"&&inside(verifiedRoot,binding.rootRef)&&inside(binding.rootRef,verifiedRoot),"full_unauthorized");
       assert(path.relative(verifiedRoot,await fs.realpath(binding.rootRef))==="","full_workspace_changed");
-    }else assert(verifiedRoot===null&&binding.mode==="none"&&["full.intelligence.context","full.intelligence.acknowledge"].includes(operation),"full_workspace_not_ready");
+    }else assert(verifiedRoot===null&&(binding.mode==="none"&&["research","desktop","read-only"].includes(binding.workspaceKind)||binding.mode==="isolated"&&binding.workspaceKind==="artifact")&&["full.intelligence.context","full.intelligence.acknowledge"].includes(operation),"full_workspace_not_ready");
     const key=JSON.stringify([principal.accountId,principal.agentId,taskSessionId,workspaceId]);
     const writable=principal.scopes.includes("write");
     let entry=engines.get(key);

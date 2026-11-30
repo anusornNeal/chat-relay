@@ -6,7 +6,7 @@ const id=value=>typeof value==="string"&&ID.test(value);
 const record=value=>value!==null&&typeof value==="object"&&!Array.isArray(value);
 const require=(condition,code)=>{if(!condition)throw new FullContractError(code);};
 const exact=(value,fields)=>record(value)&&Object.keys(value).every(key=>fields.includes(key));
-const relativePath=relative=>typeof relative==="string"&&relative.length>0&&relative.length<=512&&relative.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&![".git",".workspace"].includes(part.toLowerCase())&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+const relativePath=relative=>typeof relative==="string"&&relative.length>0&&relative.length<=512&&relative.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&![".git",".workspace",".relay-workspace-owner.json"].includes(part.toLowerCase())&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
 const descriptors={
   "full.session.ensure":{fields:["intent","taskSessionId","idempotencyKey","title","projectKey"],write:true},
   "full.session.list":{fields:["after","limit"]},
@@ -17,7 +17,7 @@ const descriptors={
   "full.task.phase":{fields:["taskSessionId","expectedRevision","phase"],session:true,write:true},
   "full.task.narrative":{fields:["taskSessionId","expectedRevision","stepId","state","note"],session:true,write:true},
   "full.task.status":{fields:["taskSessionId","expectedRevision","status"],session:true,write:true},
-  "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath","baseRef"],session:true,write:true},
+  "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath","baseRef","artifactRoot"],session:true,write:true},
   "full.workspace.read":{fields:["taskSessionId","relativePath"],session:true},
   "full.workspace.edit":{fields:["taskSessionId","operations"],session:true,write:true},
   "full.intelligence.refresh":{fields:["taskSessionId"],session:true,write:true},
@@ -35,22 +35,30 @@ const descriptors={
   "full.verification.plan":{fields:["taskSessionId","expectedRevision","requirements","checks","risk","knownImplementationComplete","staticReviewComplete"],session:true,write:true},
   "full.verification.record":{fields:["taskSessionId","expectedRevision","jobId"],session:true,write:true},
   "full.verification.assess":{fields:["taskSessionId"],session:true},
-  "full.diagnostics.snapshot":{fields:["taskSessionId","cursor"],session:true}
+  "full.diagnostics.snapshot":{fields:["taskSessionId","cursor"],session:true},
+  "full.diagnostics.mode":{fields:["taskSessionId","mode","durationMs","confirmed"],session:true,write:true},
+  "full.diagnostics.export":{fields:["taskSessionId","confirmed"],session:true},
+  "full.desktop.windows":{fields:["taskSessionId","limit"],session:true,desktopRead:true},
+  "full.desktop.step":{fields:["taskSessionId","idempotencyKey","actions","settleMs"],session:true,write:true,desktopControl:true}
 };
 export const REMOTE_FULL_OPERATIONS=Object.freeze(Object.keys(descriptors));
 export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.session.")||op.startsWith("full.task.")));
 export const REMOTE_WORKSPACE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.workspace.")));
 export const REMOTE_INTELLIGENCE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.intelligence.")));
 export const REMOTE_JOB_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.job.")));
+export const REMOTE_DESKTOP_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.desktop.")));
+export const DESKTOP_BROKER_OPERATION="full.internal.desktop.run";
 export const VERIFICATION_ASSESS_OPERATION="full.internal.verification.assess";
 export const DIAGNOSTICS_OPERATION="full.diagnostics.snapshot";
+export const REMOTE_DIAGNOSTICS_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.diagnostics.")));
 export const JOB_BROKER_OPERATION="full.internal.jobs.run";
 export const RESOURCE_HEALTH_OPERATION="full.internal.resources.health";
 export const INTELLIGENCE_BROKER_OPERATION="full.internal.intelligence.run";
 export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace.snapshot","full.internal.workspace.set"]);
 export const EDIT_BROKER_OPERATION="full.internal.workspace.edit";
 export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.jobs","full.verification","full.diagnostics"]);
+export const ARTIFACT_BROKER_OPERATION="full.internal.workspace.set-artifact";
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.artifacts","full.workspace.edit","full.intelligence","full.jobs","full.jobs.recovery","full.verification","full.diagnostics","full.desktop"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
  * an evidence producer, an arbitrary absolute read target or host capability. */
@@ -71,16 +79,21 @@ export function parseRemoteFullRequest(value){
   if(operation==="full.task.plan")require(Array.isArray(input.steps)&&input.steps.length<=32&&input.steps.every(step=>exact(step,["stepId","title"])),"full_invalid_task_step");
   if(operation==="full.task.checkpoint")require(exact(input.facts,["requirements","decisions","changedFiles","outcomes","blockers","summary","nextSteps"]),"full_invalid_checkpoint_field");
   if(operation==="full.workspace.ensure"){
-    require(["git","research","desktop","read-only"].includes(input.kind),"full_invalid_workspace_kind");
+    require(["git","artifact","research","desktop","read-only"].includes(input.kind),"full_invalid_workspace_kind");
     const has=key=>Object.hasOwn(input,key);
+    const boundedPath=value=>typeof value==="string"&&value.length>0&&value.length<=512&&!/[\u0000-\u001f]/.test(value);
     if(input.kind==="git"){
+      require(!has("artifactRoot"),"full_invalid_workspace_mode");
       input.mode=input.mode===undefined?"isolated":input.mode;
       require(["isolated","main","shared"].includes(input.mode),"full_invalid_workspace_mode");
       require(!has("baseRef")||(input.mode==="isolated"&&typeof input.baseRef==="string"&&input.baseRef.length>0&&input.baseRef.length<=256&&!/[\u0000\r\n]/.test(input.baseRef)),"full_invalid_workspace_base");
-      const boundedPath=value=>typeof value==="string"&&value.length>0&&value.length<=512&&!value.includes("\u0000");
       require(boundedPath(input.repoPath),"full_invalid_resource_path");
       require(input.mode==="shared"?boundedPath(input.sharedPath):!has("sharedPath"),"full_invalid_resource_path");
-    }else require(!has("repoPath")&&!has("sharedPath")&&!has("baseRef")&&(!has("mode")||input.mode==="none"),"full_invalid_workspace_mode");
+    }else if(input.kind==="artifact"){
+      input.mode=input.mode===undefined?"isolated":input.mode;
+      require(input.mode==="isolated"&&!has("repoPath")&&!has("sharedPath")&&!has("baseRef"),"full_invalid_workspace_mode");
+      require(boundedPath(input.artifactRoot),"full_invalid_resource_path");
+    }else require(!has("repoPath")&&!has("sharedPath")&&!has("baseRef")&&!has("artifactRoot")&&(!has("mode")||input.mode==="none"),"full_invalid_workspace_mode");
   }
   if(operation==="full.workspace.read"){
     require(relativePath(input.relativePath),"full_invalid_resource_path");
@@ -128,6 +141,29 @@ export function parseRemoteFullRequest(value){
   }
   if(operation==="full.verification.record")require(id(input.jobId),"full_invalid_job");
   if(operation===DIAGNOSTICS_OPERATION&&input.cursor!==undefined)require(exact(input.cursor,["epoch","sequence","sourceGaps"])&&id(input.cursor.epoch)&&Number.isSafeInteger(input.cursor.sequence)&&input.cursor.sequence>=0&&Number.isSafeInteger(input.cursor.sourceGaps)&&input.cursor.sourceGaps>=0,"full_invalid_cursor");
+  if(operation==="full.diagnostics.mode"){
+    require(["normal","debug","profile"].includes(input.mode),"full_invalid_diagnostic_mode");
+    require(input.mode==="normal"?(input.confirmed===undefined||typeof input.confirmed==="boolean"):input.confirmed===true,"full_diagnostic_confirmation_required");
+    require(input.durationMs===undefined||Number.isSafeInteger(input.durationMs)&&input.durationMs>=100&&input.durationMs<=1800000,"full_invalid_timeout");
+  }
+  if(operation==="full.diagnostics.export")require(input.confirmed===true,"full_diagnostic_confirmation_required");
+  if(operation==="full.desktop.windows")require(input.limit===undefined||Number.isSafeInteger(input.limit)&&input.limit>=1&&input.limit<=32,"full_invalid_page");
+  if(operation==="full.desktop.step"){
+    require(id(input.idempotencyKey)&&Array.isArray(input.actions)&&input.actions.length>=1&&input.actions.length<=20,"full_invalid_desktop_step");
+    require(input.settleMs===undefined||Number.isSafeInteger(input.settleMs)&&input.settleMs>=0&&input.settleMs<=1000,"full_invalid_desktop_step");
+    let wait=0,bytes=0;
+    for(const action of input.actions){
+      require(record(action),"full_invalid_desktop_step");
+      if(action.type==="click")require(exact(action,["type","x","y","button","clicks"])&&[action.x,action.y].every(n=>Number.isSafeInteger(n)&&Math.abs(n)<=1000000)&&(action.button===undefined||["left","right","middle"].includes(action.button))&&(action.clicks===undefined||action.clicks===1||action.clicks===2),"full_invalid_desktop_step");
+      else if(action.type==="text"){
+        require(exact(action,["type","text"])&&typeof action.text==="string"&&action.text.length>0&&action.text.length<=8192&&action.text.isWellFormed()&&!action.text.includes("\u0000"),"full_invalid_desktop_step");
+        bytes+=new TextEncoder().encode(action.text).byteLength;
+      }else if(action.type==="key")require(exact(action,["type","key","ctrl","alt","shift","win"])&&typeof action.key==="string"&&/^(?:[A-Za-z0-9]|Enter|Tab|Escape|Backspace|Delete|Arrow(?:Left|Up|Right|Down)|Home|End|PageUp|PageDown|Space|F(?:[1-9]|1[0-2]))$/.test(action.key)&&["ctrl","alt","shift","win"].every(k=>action[k]===undefined||typeof action[k]==="boolean"),"full_invalid_desktop_step");
+      else if(action.type==="wait"){require(exact(action,["type","ms"])&&Number.isSafeInteger(action.ms)&&action.ms>=0&&action.ms<=2000,"full_invalid_desktop_step");wait+=action.ms;}
+      else throw new FullContractError("full_invalid_desktop_step");
+    }
+    require(wait<=2000&&bytes<=16384,"full_invalid_desktop_step");
+  }
   if(operation==="full.job.start"){
     require(id(input.idempotencyKey)&&typeof input.command==="string"&&input.command.trim().length>0&&input.command.length<=4000&&!input.command.includes("\u0000"),"full_invalid_job_request");
     require(input.verificationCheckId===undefined||id(input.verificationCheckId),"full_invalid_verification_check");
@@ -139,7 +175,7 @@ export function parseRemoteFullRequest(value){
   }
   let encoded;try{encoded=JSON.stringify(input);}catch{throw new FullContractError("full_invalid_remote_input");}
   require(typeof encoded==="string"&&new TextEncoder().encode(encoded).byteLength<=FULL_LIMITS.frameBytes-4096,"full_frame_too_large");
-  return {operation,input:JSON.parse(encoded),requiredScopes:operation==="full.workspace.ensure"&&input.mode==="isolated"?["read","write","terminal"]:["read",...(descriptor.write?["write"]:[]),...(descriptor.terminal?["terminal"]:[])]};
+  return {operation,input:JSON.parse(encoded),requiredScopes:operation==="full.workspace.ensure"&&input.kind==="git"&&input.mode==="isolated"?["read","write","terminal"]:["read",...(descriptor.write?["write"]:[]),...(descriptor.terminal?["terminal"]:[]),...(descriptor.desktopRead?["desktop_read"]:[]),...(descriptor.desktopControl?["desktop_control"]:[])]};
 }
 /** Trusted Worker only, AFTER selecting an explicit agent and checking all
  * required ACL scopes. The public /relay route never accepts full.invoke. */

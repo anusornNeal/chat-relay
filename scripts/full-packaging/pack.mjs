@@ -100,8 +100,21 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
   const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-full-stage-"));
   let result;
   try{
+    const sourceCommit=git("rev-parse","HEAD").trim(),sourceStatus=git("status","--porcelain","--untracked-files=normal");
     const files=git("ls-files","-z","--","packages/full-contracts","packages/full-runtime").split("\0").filter(Boolean);
-    for(const name of files){portablePath(name);await copyRegular(path.join(repo,name),path.join(root,name));}
+    const sourceEntries=[],workingEntries=[];
+    for(const name of files.sort()){
+      portablePath(name);
+      const stat=await fs.lstat(path.join(repo,name));assert(stat.isFile()&&!stat.isSymbolicLink(),"unsafe_packaging_source");
+      const working=await fs.readFile(path.join(repo,name));workingEntries.push([name,digest(working)]);
+      // A clean release stages the immutable Git bytes, independent of checkout
+      // CRLF conversion. Dirty candidates intentionally stage current review bytes.
+      const bytes=sourceStatus.trim()?working:execFileSync("git",["-C",repo,"show",sourceCommit+":"+name],{maxBuffer:8*1024*1024,windowsHide:true});
+      await fs.mkdir(path.dirname(path.join(root,name)),{recursive:true});await fs.writeFile(path.join(root,name),bytes,{flag:"wx"});
+      sourceEntries.push([name,digest(bytes)]);
+    }
+    const workingFingerprint=digest(Buffer.from(JSON.stringify(workingEntries)));
+    const sourceFingerprint=digest(Buffer.from(JSON.stringify(sourceEntries)));
     const graph=path.join(root,"packages/full-runtime/src/intelligence/graph");
     // Lockfile installs in an isolated stage only. No lifecycle scripts or
     // global dependency installs. Remove npm-generated symlink/shim metadata.
@@ -125,17 +138,21 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     if(nativeJobs){
       const native=path.join(root,"native","relay-full-job.exe");
       await fs.mkdir(path.dirname(native),{recursive:true});
-      execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort","-C","strip=symbols",path.join(repo,"packages/full-runtime/src/resources/windows-job.rs"),"-o",native],{timeout:120000,stdio:"inherit",windowsHide:true});
+      execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort","-C","strip=symbols",path.join(root,"packages/full-runtime/src/resources/windows-job.rs"),"-o",native],{timeout:120000,stdio:"inherit",windowsHide:true});
       await verifyNativeBinary(native);
     }
     const core=JSON.parse(await fs.readFile(path.join(repo,"package.json"),"utf8"));
-    const metadata={version:artifactVersion,sourceCommit:git("rev-parse","HEAD").trim(),sourceDirty:!!git("status","--porcelain","--untracked-files=normal").trim(),platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",parser:{name:"typescript",version:parser.version,integrity:lock.packages["node_modules/typescript"].integrity},prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:process.platform==="win32"?["Compatible Node.js with node:sqlite","System WebView2"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
+    const sourceAfter=[];for(const name of files)sourceAfter.push([name,digest(await fs.readFile(path.join(repo,name)))]);
+    assert(sourceCommit===git("rev-parse","HEAD").trim()&&sourceStatus===git("status","--porcelain","--untracked-files=normal")&&workingFingerprint===digest(Buffer.from(JSON.stringify(sourceAfter))),"source_changed_during_packaging");
+    const binaries={};
+    for(const name of [...(mode==="gui"?["gui/"+(process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop")]:[]),...(nativeJobs?["native/relay-full-job.exe"]:[])])binaries[name]=digest(await fs.readFile(path.join(root,name)));
+    const metadata={version:artifactVersion,sourceFingerprint,sourceFingerprintScope:"tracked-runtime-and-contracts",sourceCommit,sourceDirty:!!sourceStatus.trim(),binaries,guiSourceProvenance:mode==="gui"?"externally-built-binary-requires-build-evidence":"not-applicable",guiRenderer:mode!=="gui"?"none":process.platform==="win32"?"win32-native-controls":"tauri-webview",platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",parser:{name:"typescript",version:parser.version,integrity:lock.packages["node_modules/typescript"].integrity},prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:process.platform==="win32"?["Compatible Node.js with node:sqlite","Windows native controls"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
     await fs.writeFile(path.join(root,"release-metadata.json"),JSON.stringify(metadata,null,2)+"\n");
     await checkInstalledClosure(root);
     const archive=encodeArchive(await collect(root));
     // Advertise integrated session, workspace and intelligence
     // providers. All other module implementations remain private.
-    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:REMOTE_FULL_CAPABILITIES.filter(cap=>cap!=="full.jobs"||nativeJobs),entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
+    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:REMOTE_FULL_CAPABILITIES.filter(cap=>(!cap.startsWith("full.jobs")||nativeJobs)&&(cap!=="full.desktop"||["win32","darwin"].includes(process.platform))),entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
     parseManifest(raw);
     const destination=path.resolve(output,artifactVersion+"-"+process.platform+"-"+process.arch);
     await fs.mkdir(path.resolve(output),{recursive:true});

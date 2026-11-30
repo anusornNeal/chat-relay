@@ -12,8 +12,8 @@ Windows native terminal jobs use an authenticated, durable job journal and a
 verified Job Object provider. Declared verification plans bind checks to actual
 job identity, observed revision and relevant input fingerprints; authenticated
 diagnostics combine scoped durable state with bounded disposable activity.
-Unsupported providers and GUI activation fail
-closed; REL-60 owns trusted effect adapters. Arbitrary shell commands are not
+Unsupported providers fail closed. The desktop companion uses the same trusted
+Core dispatcher through a fixed local command allowlist; REL-60 owns effect adapters. Arbitrary shell commands are not
 filesystem-sandboxed: their agent-wide exclusive effect claim serializes Full
 workspace operations and blocks known conflicting legacy effects.
 No change to the existing agent protocol version or cloud connection.
@@ -34,8 +34,8 @@ transport ID, time, project or latest-task guessing.
 
 ## IPC and compatibility
 
-The first-party host owns local IPC (Windows named pipe or restricted Unix
-socket), private OS-user ACL and per-launch random credential passed by a
+The Full host uses inherited IPC with Core; the Core-owned presentation endpoint
+uses a Windows named pipe or restricted Unix socket and per-launch random credential passed by a
 private bootstrap channel, not in logs/command-line or public endpoint.
 Authenticate before processing request data and bind to the owner epoch;
 connection credential and session ID are distinct. Same-OS-user processes are
@@ -67,9 +67,31 @@ for critical commits, assuming supported local filesystem/storage sync semantics
 A critical ACK follows committed transaction, never an in-memory enqueue.
 Document platform power-loss limits and test process-crash/disk failure;
 do not guarantee physical storage durability beyond verified storage behavior.
+A separate ownership-only SQLite guard retains an EXCLUSIVE OS lock. Its exact
+active/pending epoch pair permits guarded crash-owner recovery; legacy stale
+owners remain fenced. Windows native jobs additionally use durable per-attempt
+launch guards and named Job Objects. Only actual tree-stop proof plus durable
+journal ACK releases claims. Full host restart preserves Core and unrelated jobs;
+old Core-backed requests must settle before replacement. GUI authentication is
+fresh for explicit commands, demand-cached for reads and never stored in JS.
 Workspace binding intent pending/ready/failed; Git work outside transaction;
 reconcile partial creation. Workspace scope explicitly isolated/shared/main.
+Artifact tasks bind an owned directory under an explicitly allowed artifact root;
+provisioning needs read/write, not terminal. Revalidate the canonical root and
+ownership marker before effects; reject aliases into existing managed workspaces.
+Artifact context records metadata and acknowledgements, without claiming code
+index or verification coverage. Plain native jobs can use the bound directory.
 Resource reservations may span job lifetime; locks/transactions may not.
+
+Desktop tasks route through Core's existing DesktopManager and require current
+read/desktop_read or read/write/desktop_control grants. Bounded input holds an
+agent-wide exclusive effect claim. Commit per-request intent and claims before
+input; persist only identity, fingerprint and delivery state, never action text.
+A successful adapter receipt proves input delivery, not application success.
+Unknown delivery remains fenced and is never replayed. An exact same-Core
+receipt can release its original quarantined lease only after durable settlement;
+Full host exit alone cannot prove that an operating-system input had no effect.
+Historical receipts survive later actions and host restart.
 
 Optional activity events: version, producerEpoch, sequence, type, at, requestId,
 optional correlation/action/job/task/outcome fields. Source must be a verified

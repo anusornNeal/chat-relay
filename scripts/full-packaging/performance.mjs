@@ -1,0 +1,204 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import net from "node:net";
+import {spawn,execFileSync} from "node:child_process";
+import {once} from "node:events";
+import {randomUUID,generateKeyPairSync,sign,createHash} from "node:crypto";
+import {fileURLToPath,pathToFileURL} from "node:url";
+import {performance} from "node:perf_hooks";
+import {DatabaseSync} from "node:sqlite";
+import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
+import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
+import {measureProcessTreeIdle,distribution} from "./performance-processes.mjs";
+
+const repo=fileURLToPath(new URL("../../",import.meta.url));
+const args=process.argv.slice(2);
+const candidate=path.resolve(args.shift()||"");
+const option=name=>{const index=args.indexOf(name);return index===-1?null:args[index+1];};
+const guiArgument=option("--gui"),guiCandidate=guiArgument?path.resolve(guiArgument):null;
+const outputArgument=option("--output"),output=outputArgument?path.resolve(outputArgument):null;
+const idleMs=Number(option("--idle-ms")??5000),samples=Number(option("--samples")??40);
+assert.ok(supportedFullNode(),"supported Node baseline required");
+assert.ok(Number.isSafeInteger(idleMs)&&idleMs>=2000&&idleMs<=60000,"idle window must be 2–60 seconds");
+assert.ok(Number.isSafeInteger(samples)&&samples>=20&&samples<=200,"sample count must be 20–200");
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const alive=child=>child&&child.exitCode===null&&child.signalCode===null;
+async function waitFor(label,work,ms=45000){
+  const end=performance.now()+ms;
+  let last;
+  while(performance.now()<end){
+    try{const value=await work();if(value)return value;}catch(error){if(error.fatal)throw error;last=error;}
+    await delay(250);
+  }
+  throw new Error(label+" timed out"+(last?": "+last.message:""));
+}
+async function port(){
+  const server=net.createServer();server.listen(0,"127.0.0.1");await once(server,"listening");
+  const value=server.address().port;await new Promise(resolve=>server.close(resolve));return value;
+}
+function stopFixtureTree(child){
+  if(!alive(child))return;
+  if(process.platform==="win32"){try{execFileSync("taskkill.exe",["/PID",String(child.pid),"/T","/F"],{stdio:"ignore",windowsHide:true});}catch{}}
+  else child.kill("SIGTERM");
+}
+const scratch=path.join(repo,".workspace","benchmarks");
+await fs.mkdir(scratch,{recursive:true});
+const root=await fs.mkdtemp(path.join(scratch,"full-performance-"));
+// An identical fixture-only entry adapter lets parent IPC request the existing
+// SIGTERM lifecycle for Lite as well as Full; production CLI is unchanged.
+const entry=path.join(root,"runner-entry.mjs"),cli=path.join(repo,"bin/chat-relay.js");
+await fs.writeFile(entry,"process.argv.splice(1,1,"+JSON.stringify(cli)+");\n"+
+  "process.once('disconnect',()=>process.emit('SIGTERM'));\n"+
+  "await import("+JSON.stringify(pathToFileURL(cli).href)+");\n");
+const allowed=path.join(root,"fixture");
+const env={...process.env,WRANGLER_SEND_METRICS:"false",CI:"1",TEST_ADMIN_TOKEN:"test-admin"};
+delete env.CHAT_RELAY_FULL_BOOTSTRAP;
+process.env.TEST_ADMIN_TOKEN="test-admin";
+let worker,runner,dbFile,clean=true;
+const rows=[];
+const {privateKey,publicKey}=generateKeyPairSync("ed25519");
+const trustedKeys={fixture:publicKey.export({type:"spki",format:"pem"})};
+async function signedFixture(directory,expectedMode){
+  const raw=JSON.parse(await fs.readFile(path.join(directory,"manifest.unsigned.json"),"utf8"));
+  assert.equal(raw.metadata.mode,expectedMode);assert.equal(raw.platform,process.platform);assert.equal(raw.arch,process.arch);
+  const payload=Buffer.from(JSON.stringify(raw)),source=path.join(root,"source-"+expectedMode);
+  await fs.mkdir(source);
+  await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
+  await fs.copyFile(path.join(directory,"artifact.tar"),path.join(source,"artifact.tar"));
+  return {raw,source,archiveSha256:createHash("sha256").update(await fs.readFile(path.join(directory,"artifact.tar"))).digest("hex")};
+}
+async function stopRunner(){
+  if(alive(runner)){
+    if(runner.connected)runner.disconnect();else runner.kill("SIGTERM");
+    await waitFor("managed CLI exit",()=>!alive(runner),25000);
+    assert.equal(runner.exitCode,0,"managed CLI must drain cleanly");
+  }
+  if(dbFile){
+    try{
+      await fs.access(dbFile);
+      await waitFor("sole store owner release",()=>{
+        const db=new DatabaseSync(dbFile,{readOnly:true});
+        try{return db.prepare("SELECT epoch FROM store_owner WHERE id=1").get()?.epoch===null;}finally{db.close();}
+      },10000);
+    }catch(error){if(error.code!=="ENOENT")throw error;}
+  }
+  runner=null;dbFile=null;
+}
+try{
+  const headless=await signedFixture(candidate,"headless"),gui=guiCandidate?await signedFixture(guiCandidate,"gui"):null;
+  await fs.mkdir(allowed);
+  await fs.writeFile(path.join(allowed,".gitignore"),".workspace/\n");
+  for(let i=0;i<64;i++)await fs.writeFile(path.join(allowed,"source-"+i+".ts"),
+    (i?"import {value"+(i-1)+"} from './source-"+(i-1)+"';\n":"")+"export function value"+i+"(){ return "+(i?"value"+(i-1)+"()+1":"1")+"; }\n");
+  const git=(...values)=>execFileSync("git",["-C",allowed,...values],{stdio:"ignore",windowsHide:true});
+  git("init","-b","main");git("add",".");git("-c","user.name=Performance fixture","-c","user.email=fixture@example.invalid","commit","-m","fixture");
+  const base="http://127.0.0.1:"+await port();
+  worker=spawn(process.execPath,[path.join(repo,"node_modules/wrangler/bin/wrangler.js"),"dev","--local","--ip","127.0.0.1","--port",new URL(base).port,
+    "--persist-to",path.join(root,"worker"),"--var","AGENT_TOKEN:test-agent","--var","CALLER_TOKEN:test-caller","--var","ADMIN_TOKEN:test-admin",
+    "--var","OPENAI_APPS_CHALLENGE:test-openai-apps-challenge"],{cwd:repo,env,stdio:"ignore",windowsHide:true});
+  await waitFor("loopback Worker",async()=>(await fetch(base+"/admin/state",{headers:{authorization:"Bearer test-admin"},signal:AbortSignal.timeout(2000)})).ok);
+  const specs=[{kind:"lite",mode:"normal",label:"lite-before"},
+    ...["normal","debug","profile"].map(mode=>({kind:"headless",mode,label:"headless-"+mode})),
+    ...(gui?["normal","debug","profile"].map(mode=>({kind:"gui",mode,label:"gui-"+mode})):[]),
+    {kind:"lite",mode:"normal",label:"lite-after"}];
+  for(const spec of specs){
+    const home=path.join(root,"home-"+spec.label);await fs.mkdir(home);
+    const suffix=randomUUID().slice(0,8),agentId="perf-"+suffix;
+    const creds=await provisionOperatorFixture(base,{userId:"perf-owner-"+suffix,name:"Performance fixture",agentId,agentName:"Performance fixture"});
+    const config={relayUrl:base,user:creds.user,agentId,agentName:"Performance fixture",allowedRoots:allowed,terminalEnabled:true,desktopEnabled:false,credentialStorage:"file"};
+    await fs.writeFile(path.join(home,"config.json"),JSON.stringify(config));
+    await fs.writeFile(path.join(home,"secrets.json"),JSON.stringify({userToken:creds.userToken,agentToken:creds.agentToken}),{mode:0o600});
+    await fs.writeFile(path.join(home,"full-release.json"),JSON.stringify({headlessVersion:headless.raw.version,sourceDirectory:headless.source,trustedKeys,
+      ...(gui?{guiVersion:gui.raw.version,guiSourceDirectory:gui.source}:{})}));
+    const direct=async payload=>{
+      const response=await fetch(base+"/relay?agentId="+agentId,{method:"POST",headers:{authorization:"Bearer "+creds.userToken,"content-type":"application/json"},
+        body:JSON.stringify({payload}),signal:AbortSignal.timeout(20000)});
+      const data=await response.json();
+      if(!response.ok||data.payload?.ok===false)throw new Error("fixture request failed: "+(data.payload?.error??response.status));
+      return data.payload;
+    };
+    const full=async(action,input)=>(await direct({action,input})).result;
+    for(const launch of ["initial-install","verified-cache"]){
+      dbFile=spec.kind==="lite"?null:path.join(fullStateDirectory(home,config),"sessions.sqlite");
+      const started=performance.now();
+      runner=spawn(process.execPath,[entry,"remote",...(spec.kind==="lite"?[]:["--full"]),...(spec.kind==="headless"?["--headless"]:[]),"--plain"],
+        {cwd:repo,env:{...env,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
+      await waitFor(spec.label+" readiness",async()=>{
+        if(!alive(runner))throw Object.assign(new Error("fixture runner exited: "+runner.exitCode),{fatal:true});
+        const result=await direct({action:"agent.config"});
+        const capabilities=result?.protocol?.capabilities??[];
+        return spec.kind==="lite"?!capabilities.includes("full.sessions"):capabilities.includes("full.diagnostics");
+      });
+      const startupMs=performance.now()-started;
+      let taskSessionId;
+      if(spec.kind!=="lite"){
+        const ensured=await full("full.session.ensure",{intent:"create",idempotencyKey:"benchmark",title:"Performance fixture"});
+        taskSessionId=ensured.session.taskSessionId;
+        await full("full.workspace.ensure",{taskSessionId,kind:"git",mode:"main",repoPath:allowed});
+        const indexed=await full("full.intelligence.refresh",{taskSessionId});
+        assert.equal(indexed.published,true);
+        await full("full.diagnostics.mode",{taskSessionId,mode:spec.mode,confirmed:true,durationMs:1800000});
+      }
+      // Warm each actual route before the measured sample window.
+      for(let i=0;i<5;i++)await direct({action:"fs.stat",path:path.join(allowed,"source-0.ts")});
+      const toolMs=[],scopedMs=[];
+      for(let i=0;i<samples;i++){
+        let at=performance.now();await direct({action:"fs.stat",path:path.join(allowed,"source-0.ts")});toolMs.push(performance.now()-at);
+        if(taskSessionId){
+          at=performance.now();await full("full.workspace.read",{taskSessionId,relativePath:"source-0.ts"});scopedMs.push(performance.now()-at);
+        }
+      }
+      const state=taskSessionId?await full("full.diagnostics.snapshot",{taskSessionId}):null;
+      const idle=await measureProcessTreeIdle(runner.pid,idleMs);
+      const row={variant:spec.label,kind:spec.kind,mode:spec.mode,launch,startupMs,idle,
+        sameLegacyTool:{action:"fs.stat",milliseconds:distribution(toolMs)},scopedFullRead:{milliseconds:distribution(scopedMs)},
+        eventProcessing:state?.activity?.instrumentation??null,fixture:{sourceFiles:64,indexed:spec.kind!=="lite"},
+        guiVerification:spec.kind==="gui"?"requested-real-GUI; visual correctness requires separate QA":"not-requested"};
+      rows.push(row);console.log(JSON.stringify({progress:spec.label,launch,startupMs,idleRssBytes:idle.maxObservedRssBytes,idleCpuPercent:idle.cpuPercent,toolP95Ms:row.sameLegacyTool.milliseconds.p95}));
+      await stopRunner();
+    }
+  }
+  const finite=values=>values.filter(value=>Number.isFinite(value));
+  const budgets=[];
+  for(const row of rows.filter(value=>value.kind!=="lite")){
+    const baselines=rows.filter(value=>value.kind==="lite"&&value.launch===row.launch);
+    const baselineMemory=finite(baselines.map(value=>value.idle.maxObservedRssBytes));
+    const baselineLatency=finite(baselines.map(value=>value.sameLegacyTool.milliseconds.p95));
+    const deltaMemory=row.idle.maxObservedRssBytes!==null&&baselineMemory.length
+      ?{min:row.idle.maxObservedRssBytes-Math.max(...baselineMemory),max:row.idle.maxObservedRssBytes-Math.min(...baselineMemory)}:null;
+    const deltaLatency=baselineLatency.length?{min:row.sameLegacyTool.milliseconds.p95-Math.max(...baselineLatency),max:row.sameLegacyTool.milliseconds.p95-Math.min(...baselineLatency)}:null;
+    const check=(value,target,strict=false)=>({observed:value,target,status:value===null?"unknown":(strict?value<target:value<=target)?"met-in-this-run":"missed-in-this-run"});
+    budgets.push({variant:row.variant,launch:row.launch,incrementalRssRangeBytes:deltaMemory,addedLegacyToolP95RangeMs:deltaLatency,
+      incrementalIdleMemory:check(deltaMemory?.max??null,150000000),totalManagedIdleCpuPercent:check(row.idle.cpuPercent,1,true),
+      addedLegacyToolP95Ms:check(deltaLatency?.max??null,5),eventProcessingP95Ms:check(row.eventProcessing?.eventProcessingP95Ms??null,1,true)});
+  }
+  const gitOutput=(...values)=>execFileSync("git",values,{cwd:repo,encoding:"utf8",windowsHide:true}).trim();
+  const report={kind:"real-loopback-cli-full-performance",version:1,createdAt:new Date().toISOString(),
+    source:{head:gitOutput("rev-parse","HEAD"),dirty:gitOutput("status","--porcelain").length>0},
+    environment:{node:process.version,platform:process.platform,arch:process.arch,osRelease:os.release(),logicalCpus:os.cpus().length,totalMemoryBytes:os.totalmem()},
+    artifacts:{headless:{version:headless.raw.version,sha256:headless.archiveSha256},gui:gui?{version:gui.raw.version,sha256:gui.archiveSha256}:null,ephemeralTestTrust:true},
+    procedure:{idleMs,samples,fixtureSourceFiles:64,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
+      startup:"initial-install vs verified-cache; OS page cache is not flushed; identical fixture-only CLI IPC lifecycle entry adapter",legacyToolComparison:"difference of P95s, bounded by Lite observations before and after variants"},
+    rows,budgets,limitations:[
+      "This is an authenticated local Worker -> real CLI/Core -> installed Full host measurement, not production network evidence.",
+      "Loopback Worker and OS collector are excluded from the managed CLI tree. External load is not controlled and can affect results.",
+      "Idle resident memory sums may double-count shared pages; private bytes are separate and do not replace the specified resident budget.",
+      "Only the 64-file fixture is measured. Large repository, external build/emulator load and disk-pressure scenarios need separate evidence.",
+      "Usage persistence is disabled equally in all fixture variants; default production usage I/O is outside this comparison.",
+      "Zero additional per-tool Durable Object calls is checked by the separate no-quota regression, not inferred from latency.",
+      "Observed budget checks are scoped measurements, not release approval or universal performance guarantees.",
+      ...(gui?[]:["No GUI candidate was supplied; GUI process-tree budgets are unmeasured."])]};
+  if(output){await fs.mkdir(path.dirname(output),{recursive:true});await fs.writeFile(output,JSON.stringify(report,null,2)+"\n");}
+  else console.log(JSON.stringify(report,null,2));
+  console.log(JSON.stringify({complete:true,variants:rows.length,budgetMisses:budgets.flatMap(row=>Object.values(row)).filter(value=>value?.status==="missed-in-this-run").length}));
+}catch(error){
+  clean=false;throw error;
+}finally{
+  try{await stopRunner();}catch(error){clean=false;console.error("Managed runner cleanup not confirmed:",error.message);stopFixtureTree(runner);}
+  stopFixtureTree(worker);
+  if(alive(worker))await waitFor("fixture Worker exit",()=>!alive(worker),10000).catch(()=>{clean=false;});
+  if(clean)await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:200});
+  else{console.error("Performance fixture retained:",root);process.exitCode=1;}
+}

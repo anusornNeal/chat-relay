@@ -61,3 +61,22 @@ test("unknown launch and restart never release durable resource claims",async t=
   assert.equal(restored.unresolvedResources().unresolved,1);
   assert.throws(()=>restored.finishOwnedJob({...target,event:event("attempt","job",2,"exited",{exitCode:0})}),/full_job_owner_mismatch/);
 });
+
+test("private guarded recovery matches exact attempt, epoch and token before atomic release",async t=>{
+  const f=await fixture(t),s=f.store,a=setup(s,principal,"a");
+  const recovery={protocol:"windows-job-guard-v1",token:"c".repeat(64)};
+  s.reserveOwnedJob({...intent(a,"attempt","job",[claim(a.taskSessionId,"attempt","r:one")]),recovery});
+  const restored=f.restart(),record=restored.listRecoverableJobs().items[0];
+  assert.equal(record.taskSessionId,a.taskSessionId);assert.equal(record.ownerEpoch,epoch);
+  const args={taskSessionId:a.taskSessionId,jobId:"job",attemptId:"attempt",previousOwnerEpoch:epoch,proof:{...recovery,treeStopped:true,reason:"cancelled",exitCode:0}};
+  assert.throws(()=>restored.recoverOwnedJob({...args,proof:{...args.proof,token:"d".repeat(64)}}),/full_job_reconciliation_required/);
+  assert.throws(()=>restored.recoverOwnedJob({...args,attemptId:"different"}),/full_job_owner_mismatch/);
+  assert.throws(()=>restored.recoverOwnedJob({...args,previousOwnerEpoch:"different"}),/full_job_owner_mismatch/);
+  assert.equal(restored.unresolvedResources().unresolved,1);
+  const final=restored.recoverOwnedJob(args);
+  assert.equal(final.released,true);assert.equal(final.job.state,"cancelled");assert.equal(final.job.stopReason,"cancelled");
+  assert.equal(final.job.ownerEpoch,epoch);assert.ok(final.job.recoveredAt);
+  assert.equal(restored.unresolvedResources().unresolved,0);
+  assert.deepEqual(restored.listRecoverableJobs().items,[]);
+  assert.equal(restored.recoverOwnedJob(args).released,true);
+});

@@ -52,6 +52,47 @@ function storageError(error) {
   return new StoreError(code,"Local state operation failed; no successful commit ACK was issued.");
 }
 
+
+// The dedicated guard contains ownership epochs only, never session data.
+// SQLite EXCLUSIVE locking mode retains its OS file lock across commits until
+// this connection closes. A crashed process releases that lock. A predecessor
+// epoch is recoverable only if it was committed through this guard protocol.
+// The active/pending pair covers crashes on either side of the primary commit.
+function openOwnerGuard(directory,ownerEpoch) {
+  const file=path.join(directory,"owner-guard.sqlite"),applicationId=0x524c5947;
+  for(const candidate of [file,file+"-journal"]){
+    try{const stat=fs.lstatSync(candidate);requireStore(stat.isFile()&&!stat.isSymbolicLink(),"full_invalid_store_file");}
+    catch(error){if(error.code!=="ENOENT")throw storageError(error);}
+  }
+  let lock;
+  try{
+    lock=new DatabaseSync(file);
+    lock.exec("PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL; BEGIN EXCLUSIVE;");
+    const app=lock.prepare("PRAGMA application_id").get().application_id;
+    const version=lock.prepare("PRAGMA user_version").get().user_version;
+    const count=lock.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get().n;
+    requireStore((app===0&&version===0&&count===0)||(app===applicationId&&version===1&&count===1),"full_storage_unrecognized");
+    if(app===0){
+      lock.exec("CREATE TABLE owner_guard(id INTEGER PRIMARY KEY CHECK(id=1), active_epoch TEXT, pending_epoch TEXT); INSERT INTO owner_guard VALUES(1,NULL,NULL); PRAGMA application_id="+applicationId+"; PRAGMA user_version=1;");
+    }
+    const previous=lock.prepare("SELECT active_epoch,pending_epoch FROM owner_guard WHERE id=1").get();
+    requireStore(previous,"full_storage_corrupt");
+    lock.exec("COMMIT");
+    if(process.platform!=="win32")fs.chmodSync(file,0o600);
+    return {
+      permits(epoch){return epoch!==ownerEpoch&&[previous.active_epoch,previous.pending_epoch].includes(epoch);},
+      prepare(epoch){transaction(lock,()=>lock.prepare("UPDATE owner_guard SET active_epoch=?,pending_epoch=? WHERE id=1").run(epoch,ownerEpoch));},
+      finish(){transaction(lock,()=>lock.prepare("UPDATE owner_guard SET active_epoch=?,pending_epoch=NULL WHERE id=1").run(ownerEpoch));},
+      close(){lock.close();}
+    };
+  }catch(error){
+    try{lock?.close();}catch{}
+    const primary=Number.isInteger(error.errcode)?error.errcode&255:0;
+    if(primary===5||primary===6)throw new StoreError("full_store_owned","A Full runtime still holds the store's operating-system owner lock.");
+    throw storageError(error);
+  }
+}
+
 /**
  * One first-party Full host owns this database. ownerEpoch must be unique per
  * instance. A trusted supervisor may recover a known, confirmed-stopped previous
@@ -70,8 +111,9 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     try{const stat=fs.lstatSync(candidate);requireStore(stat.isFile()&&!stat.isSymbolicLink(),"full_invalid_store_file");}
     catch(error){if(error.code!=="ENOENT")throw storageError(error);}
   }
-  let db, disposed=false;
+  let db, ownerGuard, disposed=false;
   try {
+    ownerGuard=openOwnerGuard(path.dirname(file),ownerEpoch);
     db=new DatabaseSync(file);
     db.exec("PRAGMA busy_timeout=500; PRAGMA foreign_keys=ON;");
     const applicationId=db.prepare("PRAGMA application_id").get().application_id;
@@ -97,19 +139,21 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
         current=1;
       }
       const existing=db.prepare("SELECT epoch FROM store_owner WHERE id=1").get().epoch;
-      requireStore(existing===null||(recoverPrevious?.confirmedStopped===true&&
+      requireStore(existing===null||ownerGuard.permits(existing)||(recoverPrevious?.confirmedStopped===true&&
         recoverPrevious.ownerEpoch===existing&&existing!==ownerEpoch),"full_store_owned",
         "A Full runtime owns this store. Recover only after confirmed owner shutdown.");
       while(current<STORE_SCHEMA_VERSION) {
         db.exec(MIGRATIONS[current]);current++;
         db.exec("PRAGMA user_version="+current);
       }
+      ownerGuard.prepare(existing);
       db.prepare("UPDATE store_owner SET epoch=? WHERE id=1").run(ownerEpoch);
       reconcileUncertain(db);
       // Old optional history may have been buffered outside SQLite at exit.
       // Epoch mismatch forces a full snapshot; every restart has an explicit gap.
     });
-  }catch(error){try{db?.close();}catch{}throw storageError(error);}
+    ownerGuard.finish();
+  }catch(error){try{db?.close();}catch{}try{ownerGuard?.close();}catch{}throw storageError(error);}
   function guard(){
     requireStore(!disposed,"full_store_closed");
     requireStore(db.prepare("SELECT epoch FROM store_owner WHERE id=1").get().epoch===ownerEpoch,"full_store_fenced");
@@ -273,6 +317,68 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return putClaim(row,value);
     });
   }
+  function desktopRequest(row,attemptId,requestFingerprint){
+    id(attemptId);requireStore(typeof requestFingerprint==="string"&&/^[a-f0-9]{64}$/.test(requestFingerprint),"full_invalid_desktop_request");
+    const key="desktop:"+row.id+":"+attemptId;
+    const previous=db.prepare("SELECT fingerprint,session_id FROM requests WHERE account_id=? AND agent_id=? AND request_key=?").get(row.account_id,row.agent_id,key);
+    let receipt=null;
+    if(previous){
+      try{receipt=parse(previous.fingerprint);}catch{throw new StoreError("full_desktop_receipt_corrupt");}
+      requireStore(receipt?.version===1&&identifier(receipt.ownerEpoch)&&receipt.attemptId===attemptId&&["accepted","unknown","settled","not-dispatched"].includes(receipt.deliveryState),"full_desktop_receipt_corrupt");
+      requireStore(previous.session_id===row.id&&receipt.fingerprint===requestFingerprint,"full_idempotency_conflict");
+    }
+    return {key,previous,receipt};
+  }
+  function desktopClaims(row,attemptId){
+    return db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id).map(item=>parse(item.value)).filter(claim=>claim.attemptId===attemptId);
+  }
+  function lookupDesktopAction({principal,taskSessionId,attemptId,requestFingerprint}){
+    return read(()=>{
+      const row=owned(principal,taskSessionId,"read");scopePrincipal(principal,"desktop_control");
+      const {previous,receipt}=desktopRequest(row,attemptId,requestFingerprint);
+      if(!previous)return null;
+      // Per-request receipt survives reuse of the current resource claim rows.
+      return {accepted:true,deliveryState:["settled","not-dispatched"].includes(receipt.deliveryState)?receipt.deliveryState:"unknown",resultRetained:false};
+    });
+  }
+  function beginDesktopAction({principal,taskSessionId,attemptId,requestFingerprint,claims}){
+    requireStore(Array.isArray(claims)&&claims.length>=1&&claims.length<=16,"full_invalid_claims");
+    const normalized=claims.map(claim=>asContract(validateResourceClaim,claim));
+    requireStore(new Set(normalized.map(claim=>claim.resourceId)).size===normalized.length&&normalized.every(claim=>claim.taskSessionId===taskSessionId&&claim.attemptId===attemptId&&claim.ownerEpoch===ownerEpoch&&claim.state==="reserved"),"full_invalid_claims");
+    return write(()=>{
+      const row=owned(principal,taskSessionId,"write");scopePrincipal(principal,"desktop_control");
+      const {key,previous}=desktopRequest(row,attemptId,requestFingerprint);
+      if(previous)return {acknowledged:true,accepted:false,deliveryState:"previously-accepted"};
+      requireStore(!closed(row.status),"full_session_terminal");
+      const record=db.prepare("SELECT value FROM workspaces WHERE session_id=?").get(row.id),binding=record?parse(record.value):null;
+      requireStore(binding?.workspaceKind==="desktop"&&binding.mode==="none"&&binding.state==="ready","full_workspace_not_ready");
+      requireStore(db.prepare("SELECT count(*) n FROM requests WHERE session_id=?").get(row.id).n<LIMITS.requests,"full_request_limit");
+      for(const claim of normalized)putClaim(row,claim);
+      db.prepare("INSERT INTO requests(account_id,agent_id,request_key,fingerprint,session_id) VALUES(?,?,?,?,?)").run(row.account_id,row.agent_id,key,json({version:1,fingerprint:requestFingerprint,attemptId,ownerEpoch,deliveryState:"accepted"}),row.id);
+      return {acknowledged:true,accepted:true};
+    });
+  }
+  function finishDesktopAction({principal,taskSessionId,attemptId,requestFingerprint,previousOwnerEpoch,state,notIssued=false}){
+    requireStore(["released","quarantined"].includes(state)&&identifier(previousOwnerEpoch)&&typeof notIssued==="boolean","full_invalid_desktop_receipt");
+    return write(()=>{
+      const row=owned(principal,taskSessionId,"write");scopePrincipal(principal,"desktop_control");
+      const {key,previous,receipt}=desktopRequest(row,attemptId,requestFingerprint);
+      requireStore(previous,"full_desktop_intent_required");
+      requireStore(receipt.ownerEpoch===previousOwnerEpoch,"full_claim_conflict");
+      const deliveryState=state==="released"?(notIssued?"not-dispatched":"settled"):"unknown";
+      if(["settled","not-dispatched"].includes(receipt.deliveryState)){
+        requireStore(receipt.deliveryState===deliveryState,"full_desktop_receipt_conflict");
+        return {acknowledged:true,deliveryState};
+      }
+      const claims=desktopClaims(row,attemptId);
+      requireStore(claims.length>0&&claims.every(claim=>claim.ownerEpoch===previousOwnerEpoch),"full_claim_conflict");
+      requireStore(state==="released"||claims.every(claim=>claim.state!=="released"),"full_desktop_receipt_conflict");
+      for(const claim of claims)putClaim(row,{...claim,state});
+      db.prepare("UPDATE requests SET fingerprint=? WHERE account_id=? AND agent_id=? AND request_key=?").run(json({...receipt,deliveryState}),row.account_id,row.agent_id,key);
+      return {acknowledged:true,deliveryState};
+    });
+  }
+
   function unresolvedResources(){
     return read(()=>({unresolved:db.prepare("SELECT count(*) n FROM claims WHERE json_extract(value,'$.state')<>'released'").get().n}));
   }
@@ -289,9 +395,10 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return db.prepare("SELECT value FROM jobs WHERE session_id=?").all(row.id).map(x=>parse(x.value)).filter(j=>j.verification).map(j=>({jobId:j.jobId,state:j.state,checkId:j.verification.check.checkId,actionRef:j.verification.check.actionRef,preparedAt:j.verification.preparedAt,observedAt:j.verification.observedAt}));
     });
   }
-  function reserveOwnedJob({principal,taskSessionId,workspaceId,jobId,attemptId,requestFingerprint,claims,verification}){
+  function reserveOwnedJob({principal,taskSessionId,workspaceId,jobId,attemptId,requestFingerprint,claims,verification,recovery}){
     const value=asContract(newJob,{jobId,attemptId,ownerEpoch});
     requireStore(typeof requestFingerprint==="string"&&/^[a-f0-9]{64}$/.test(requestFingerprint),"full_invalid_job_request");
+    if(recovery!==undefined)requireStore(recovery?.protocol==="windows-job-guard-v1"&&typeof recovery.token==="string"&&/^[a-f0-9]{64}$/.test(recovery.token)&&Object.keys(recovery).length===2,"full_invalid_job_recovery");
     requireStore(Array.isArray(claims)&&claims.length>0&&claims.length<=16,"full_invalid_claims");
     const normalized=claims.map(claim=>asContract(validateResourceClaim,claim));
     requireStore(new Set(normalized.map(c=>c.resourceId)).size===normalized.length&&normalized.every(c=>c.taskSessionId===taskSessionId&&c.attemptId===attemptId&&c.ownerEpoch===ownerEpoch&&c.state==="reserved"),"full_invalid_claims");
@@ -313,7 +420,7 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
         const revision=db.prepare("SELECT value FROM workspace_revisions WHERE session_id=?").get(row.id);
         requireStore(revision&&json(parse(revision.value))===json(verification.revision),"full_verification_revision_changed");
       }
-      const job={...value,requestFingerprint,...(verification?{verification}:{})};
+      const job={...value,requestFingerprint,...(verification?{verification}:{}),...(recovery?{recovery:{protocol:recovery.protocol,token:recovery.token}}:{})};
       db.prepare("INSERT INTO jobs(job_id,session_id,value) VALUES(?,?,?)").run(jobId,row.id,json(job));
       return {acknowledged:true,disposition:"accepted",job};
     });
@@ -350,6 +457,43 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return {acknowledged:true,job:next,released:terminal};
     });
   }
+
+  // Inherited Core IPC only. This contains no command/output, and is never
+  // available through a public account-wide enumeration endpoint.
+  function listRecoverableJobs({after="",limit=32}={}) {
+    requireStore((after===""||identifier(after))&&Number.isSafeInteger(limit)&&limit>=1&&limit<=32,"full_invalid_page");
+    return read(()=>{
+      const rows=db.prepare("SELECT j.job_id,j.session_id,j.value,s.account_id,s.agent_id FROM jobs j JOIN sessions s ON s.id=j.session_id WHERE j.job_id>? AND json_extract(j.value,'$.requestFingerprint') IS NOT NULL AND json_extract(j.value,'$.recovery.protocol')='windows-job-guard-v1' AND json_extract(j.value,'$.state') NOT IN ('exited','cancelled') ORDER BY j.job_id LIMIT ?").all(after,limit+1);
+      return {items:rows.slice(0,limit).map(row=>{const job=parse(row.value);return {accountId:row.account_id,agentId:row.agent_id,taskSessionId:row.session_id,jobId:job.jobId,attemptId:job.attemptId,ownerEpoch:job.ownerEpoch,recovery:job.recovery};}),next:rows.length>limit?rows[limit-1].job_id:null};
+    });
+  }
+  function recoverOwnedJob({taskSessionId,jobId,attemptId,previousOwnerEpoch,proof}) {
+    return write(()=>{
+      const row=db.prepare("SELECT * FROM sessions WHERE id=?").get(id(taskSessionId));
+      requireStore(row,"full_unauthorized");
+      const entry=db.prepare("SELECT value FROM jobs WHERE job_id=? AND session_id=?").get(id(jobId),row.id);
+      requireStore(entry,"full_unauthorized");const previous=parse(entry.value);
+      requireStore(previous.requestFingerprint&&previous.attemptId===attemptId&&previous.ownerEpoch===previousOwnerEpoch&&previous.recovery?.protocol==="windows-job-guard-v1","full_job_owner_mismatch");
+      requireStore(proof?.treeStopped===true&&proof.protocol===previous.recovery.protocol&&proof.token===previous.recovery.token&&["exited","cancelled","timed-out"].includes(proof.reason)&&Number.isSafeInteger(proof.exitCode)&&proof.exitCode>=0&&proof.exitCode<=0xffffffff,"full_job_reconciliation_required");
+      const claims=db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id).map(x=>parse(x.value)).filter(c=>c.attemptId===attemptId&&c.ownerEpoch===previousOwnerEpoch);
+      requireStore(claims.length>0,"full_claim_not_active");
+      if(["exited","cancelled"].includes(previous.state)){
+        requireStore(claims.every(c=>c.state==="released"),"full_job_outcome_conflict");
+        return {acknowledged:true,released:true,job:previous};
+      }
+      const event={jobId,attemptId,ownerEpoch:previousOwnerEpoch,sequence:previous.lastSequence+1,...(proof.reason==="exited"?{state:"exited",exitCode:proof.exitCode}:{state:"cancelled",stopConfirmed:true})};
+      const next=applyJobEvent(previous,event);requireStore(next!==previous,"full_invalid_job_event");
+      if(next.state==="cancelled")next.stopReason=proof.reason;
+      next.recoveredAt=now();
+      // A recovered exit code does not supply the missed post-execution input
+      // observation; recovery can never manufacture a fresh passing check.
+      if(previous.verification)next.verification={...previous.verification,observationState:"unknown",observedAt:next.recoveredAt};
+      for(const claim of claims)putClaim(row,{...claim,state:"released"});
+      db.prepare("UPDATE jobs SET value=? WHERE job_id=? AND session_id=?").run(json(next),jobId,row.id);
+      return {acknowledged:true,released:true,job:next};
+    });
+  }
+
   function registerJob({principal,taskSessionId,jobId,attemptId,ownerEpoch:jobEpoch}){
     const value=asContract(newJob,{jobId,attemptId,ownerEpoch:jobEpoch});
     return write(()=>{
@@ -477,7 +621,7 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
   function close(){
     if(disposed)return;
     try{transaction(db,()=>{guard();reconcileUncertain(db);db.prepare("UPDATE store_owner SET epoch=NULL WHERE id=1").run();});}
-    finally{disposed=true;db.close();}
+    finally{disposed=true;try{db.close();}finally{ownerGuard.close();}}
   }
-  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,unresolvedResources,lookupOwnedJob,verificationJobs,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
+  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,lookupDesktopAction,beginDesktopAction,finishDesktopAction,unresolvedResources,listRecoverableJobs,recoverOwnedJob,lookupOwnedJob,verificationJobs,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
 }

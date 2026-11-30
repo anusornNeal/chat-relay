@@ -10,9 +10,9 @@ const validId=v=>typeof v==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test
 function matches(a,b){return typeof a==="string"&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));}
 function frame(value){const result=Buffer.from(JSON.stringify(value)+"\n","utf8");if(result.length>FULL_LIMITS.frameBytes)throw new Error("frame_too_large");return result;}
 
-// Read-only presentation projection. No arbitrary operation dispatch, shell,
-// filesystem paths or task authority are accepted from this endpoint.
-export async function createPresentationEndpoint({ownerEpoch,directory,snapshot}){
+// Private presentation transport. The optional command adapter is a fixed
+// first-party allowlist, never an arbitrary operation / shell proxy.
+export async function createPresentationEndpoint({ownerEpoch,directory,snapshot,command}){
   if(!validId(ownerEpoch)||typeof snapshot!=="function"||typeof directory!=="string"||!path.isAbsolute(directory))throw new Error("invalid_presentation_configuration");
   await fs.mkdir(directory,{recursive:true,mode:0o700});
   const stat=await fs.lstat(directory);
@@ -64,14 +64,20 @@ export async function createPresentationEndpoint({ownerEpoch,directory,snapshot}
         write(peer,{kind:"authenticated",ownerEpoch,consumerId:peer.consumerId});
         return;
       }
-      if(message.ownerEpoch!==ownerEpoch||!["snapshot","subscribe"].includes(message.kind)||!validId(message.requestId)){socket.destroy();return;}
-      if(message.kind==="snapshot"){
+      if(message.ownerEpoch!==ownerEpoch||!["snapshot","subscribe","command"].includes(message.kind)||!validId(message.requestId)){socket.destroy();return;}
+      if(message.kind==="snapshot"||message.kind==="command"){
         let timer;
         const controller=new AbortController();
         try{
-          const value=await Promise.race([snapshot({consumerId:peer.consumerId,signal:controller.signal}),
-            new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new Error("snapshot_timeout"));},3000);})]);
-          write(peer,{kind:"snapshot",ownerEpoch,requestId:message.requestId,value});
+          const cursor={...ring.readAfter().cursor,consumerId:peer.consumerId};
+          const context={consumerId:peer.consumerId,signal:controller.signal,cursor,input:message.input};
+          if(message.kind==="command"&&typeof command!=="function")throw new Error("full_presentation_readonly");
+          const value=await Promise.race([message.kind==="snapshot"?snapshot(context):command({...context,action:message.action}),
+            new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new Error(message.kind==="command"?"full_outcome_unknown":"full_snapshot_timeout"));},message.kind==="command"?25000:10000);})]);
+          write(peer,{kind:message.kind,ownerEpoch,requestId:message.requestId,ok:true,value});
+        }catch(error){
+          const code=error?.code??error?.message;
+          write(peer,{kind:message.kind,ownerEpoch,requestId:message.requestId,ok:false,error:typeof code==="string"&&/^full_[a-z0-9_]+$/.test(code)?code:"full_presentation_failed"});
         }finally{clearTimeout(timer);}
       }else{
         peer.subscribed=true;

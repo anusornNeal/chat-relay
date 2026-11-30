@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "Read-only presentation event delivery",
+  "description": "Presentation event delivery; fixed commands remain authorized by Core",
   "windows": [
     "main"
   ],

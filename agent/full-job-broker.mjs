@@ -1,15 +1,19 @@
 import {createHash,randomUUID} from "node:crypto";
+import {performance} from "node:perf_hooks";
 import {FullContractError} from "../packages/full-contracts/index.mjs";
-import {JOB_BROKER_OPERATION} from "../packages/full-contracts/remote-session.mjs";
+import {JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION} from "../packages/full-contracts/remote-session.mjs";
 import {createNativeJobProvider,verificationEnvironment} from "./full-native-job.mjs";
 import {validateCommand} from "./terminal-manager.mjs";
 
 export const AGENT_EFFECT_KEY="effects:agent";
+// Survives a Full-host restart inside the same Core. This is not a second
+// scheduler: it retains only the exact leases already granted by Core.
+const retainedLeases=new WeakMap();
 const fail=code=>new FullContractError(code);
 const check=(v,code)=>{if(!v)throw fail(code);};
 const hash=v=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
-const publicJob=job=>{const {requestFingerprint,verification,...result}=job;return {...result,...(verification?{verification:{checkId:verification.check.checkId,revision:verification.revision,observationState:verification.observationState}}:{})};};
-const unknown=error=>["full_outcome_unknown","full_settlement_unknown","full_unavailable","full_control_queue_full"].includes(error?.code);
+const publicJob=job=>{const {requestFingerprint,verification,recovery,...result}=job;return {...result,...(verification?{verification:{checkId:verification.check.checkId,revision:verification.revision,observationState:verification.observationState}}:{})};};
+const unknown=error=>["full_outcome_unknown","full_settlement_unknown","full_unavailable"].includes(error?.code);
 const sameOwner=(a,b)=>a.accountId===b.accountId&&a.agentId===b.agentId&&a.taskSessionId===b.taskSessionId;
 const waitBounded=async(promise,ms)=>{
   let timer;
@@ -20,12 +24,14 @@ const waitBounded=async(promise,ms)=>{
 /** Core owns native process handles and the existing admission lane. The host
  * atomically journals the job + claims before launch and outcome + release
  * only after a trusted tree-empty observation. Never replay an unknown launch. */
-export async function createRemoteJobBroker({host,artifact,scheduler,terminalEnabled,workspaceFor,verifyWorkspace,canonicalKey,legacyBusy=()=>false}){
+export async function createRemoteJobBroker({host,artifact,scheduler,terminalEnabled,workspaceFor,verifyWorkspace,canonicalKey,legacyBusy=()=>false,recoveryDirectory,onJobChanged}){
   if(!terminalEnabled||!host.operations.includes(JOB_BROKER_OPERATION))return null;
-  const native=await createNativeJobProvider({artifact});
+  const native=await createNativeJobProvider({artifact,recoveryDirectory:artifact.capabilities.includes("full.jobs.recovery")?recoveryDirectory:undefined});
   if(!native)return null;
   const admission=scheduler.fullAdmission,active=new Map(),attempts=new Map(),starts=new Map(),retained=new Map();
+  const held=retainedLeases.get(scheduler)??new Map();retainedLeases.set(scheduler,held);
   let closing=false,stuck=false;
+  const changed=entry=>{try{onJobChanged?.({accountId:entry.owner.accountId,taskSessionId:entry.owner.taskSessionId,jobId:entry.jobId});}catch{}};
   const scope=(principal,taskSessionId)=>({accountId:principal.accountId,agentId:principal.agentId,taskSessionId});
   const rpc=(invocation,kind,jobId,fields={})=>host.request(JOB_BROKER_OPERATION,{invocation,kind,jobId,...fields},{taskSessionId:invocation.input.taskSessionId,timeoutMs:invocation.input.verificationCheckId?16000:8000,waitForSettlement:true});
   function prune(){
@@ -33,7 +39,8 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     while(retained.size>16)retained.delete(retained.keys().next().value);
   }
   function released(entry){
-    active.delete(entry.jobId);attempts.delete(entry.attemptId);
+    active.delete(entry.jobId);attempts.delete(entry.attemptId);held.delete(entry.attemptId);
+    if(entry.recovery)native.discard?.(entry.recovery).catch(()=>{});
     if(entry.native)retained.set(entry.jobId,{owner:entry.owner,native:entry.native,until:Date.now()+15*60*1000});
     prune();
   }
@@ -51,16 +58,18 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
   async function update(entry,state,invocation=entry.invocation){
     const result=await rpc(invocation,"event",entry.jobId,{event:sequence(entry,state)});
     check(result.acknowledged&&result.applied,"full_job_event_unsaved");
-    entry.job=result.job;return result.job;
+    entry.job=result.job;changed(entry);return result.job;
   }
   admission.proveStopped=async observation=>{
-    const entry=attempts.get(observation.attemptId);
+    const entry=held.get(observation.attemptId);
     if(!entry||entry.jobId!==observation.jobId||!sameOwner(entry.owner,observation.owner)||!entry.proof?.treeStopped)return null;
-    return {...entry.proof,jobId:entry.jobId,attemptId:entry.attemptId,ownerEpoch:host.ownerEpoch};
+    return {...entry.proof,jobId:entry.jobId,attemptId:entry.attemptId,ownerEpoch:entry.ownerEpoch};
   };
   admission.commitRelease=async({owner,claims})=>{
-    const entry=attempts.get(claims[0]?.attemptId);
-    if(!entry||!sameOwner(entry.owner,owner)||!entry.proof?.treeStopped)return false;
+    const entry=held.get(claims[0]?.attemptId);
+    if(!entry||!sameOwner(entry.owner,owner)||!entry.proof?.treeStopped||claims.some(c=>c.attemptId!==entry.attemptId||c.ownerEpoch!==entry.ownerEpoch))return false;
+    if(entry.durablyRecovered===true)return true;
+    if(entry.ownerEpoch!==host.ownerEpoch)return false;
     // Read the authoritative sequence after a lost event ACK. This is not a
     // replay of the command, only observation of the durable journal.
     await refresh(entry);
@@ -79,15 +88,15 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     }
     const result=await rpc(entry.invocation,"finish",entry.jobId,{event,verifiedRoot,environment:verificationEnvironment(artifact.artifactId)});
     if(!result.acknowledged||!result.released)return false;
-    entry.job=result.job;return true;
+    entry.job=result.job;changed(entry);return true;
   };
   async function markUnknown(entry){
-    entry.lease.quarantine();
+    entry.lease.quarantine();entry.recoveryRequired=true;
     try{
       await refresh(entry);
       if(!["exited","cancelled","outcome-unknown"].includes(entry.job.state)){
         const result=await rpc(entry.invocation,"finish",entry.jobId,{event:sequence(entry,"outcome-unknown")});
-        entry.job=result.job;
+        entry.job=result.job;changed(entry);
       }
     }catch{}
     return false;
@@ -115,18 +124,84 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     })().catch(()=>{entry.lease.quarantine();return false;});
     return ready;
   }
+
+  async function refreshRecoveryGate(){
+    const health=await host.request(RESOURCE_HEALTH_OPERATION,{},{timeoutMs:1000});
+    check(Number.isSafeInteger(health?.unresolved)&&health.unresolved>=0,"full_recovery_state_unknown");
+    admission.setRecoveryBlocked(health.unresolved>0||[...held.values()].some(e=>e.ownerEpoch!==host.ownerEpoch||e.recoveryRequired));
+  }
+  async function releaseRecovered(entry,proof,job){
+    entry.proof={...proof,identity:entry.lease.snapshot().process,containment:entry.recovery};
+    entry.job=job??entry.job;entry.durablyRecovered=true;entry.recoveryRequired=false;
+    entry.lease.quarantine();
+    const result=await admission.reconcile(entry.lease.id);
+    if(result.released){entry.releaseLocal();changed(entry);}
+    return result.released;
+  }
+  async function recoverRecord(record){
+    if(!native.recover||!record.recovery)return {released:false};
+    const entry=held.get(record.attemptId);
+    if(entry)check(entry.jobId===record.jobId&&entry.ownerEpoch===record.ownerEpoch&&sameOwner(entry.owner,record),"full_job_owner_mismatch");
+    const work=async()=>{
+      const proof=await native.recover(record.recovery);
+      if(!proof.treeStopped)return {released:false};
+      const saved=await host.request(JOB_BROKER_OPERATION,{kind:"recover",taskSessionId:record.taskSessionId,jobId:record.jobId,attemptId:record.attemptId,previousOwnerEpoch:record.ownerEpoch,proof},{taskSessionId:record.taskSessionId,timeoutMs:8000});
+      check(saved.acknowledged&&saved.released,"full_job_event_unsaved");
+      if(entry){
+        const released=await releaseRecovered(entry,proof,saved.job);
+        return {released,job:saved.job};
+      }
+      await native.discard?.(record.recovery);
+      changed({owner:record,jobId:record.jobId});return {released:true,job:saved.job};
+    };
+    return entry?serial(entry,work):work();
+  }
+  async function recoverStartup(){
+    if(!native.recover)return;
+    // Stop scheduling work after five seconds. A last already-started native
+    // observation/store commit may take up to 5s+8s, then one 1s health read.
+    // Remaining work stays fenced and uses explicit per-job reconciliation.
+    const deadline=performance.now()+5000;
+    admission.setRecoveryBlocked(true);
+    let after="",pages=0;
+    do{
+      if(performance.now()>=deadline)break;
+      const page=await host.request(JOB_BROKER_OPERATION,{kind:"recovery-list",after},{timeoutMs:8000});
+      check(Array.isArray(page?.items)&&page.items.length<=32,"full_recovery_state_unknown");
+      for(const record of page.items){if(performance.now()>=deadline)break;await recoverRecord(record);}
+      after=page.next;
+    }while(after&&++pages<8);
+    for(const entry of [...held.values()]){
+      if(performance.now()>=deadline)break;
+      if(entry.ownerEpoch===host.ownerEpoch)continue;
+      // A lost reservation/finalization ACK may correspond to no durable job
+      // or an already committed terminal job. Observe it; never replay launch.
+      const job=await host.request(JOB_BROKER_OPERATION,{invocation:entry.invocation,kind:"lookup",jobId:entry.jobId},{taskSessionId:entry.owner.taskSessionId,timeoutMs:8000});
+      if(job&&(!["exited","cancelled"].includes(job.state)||job.attemptId!==entry.attemptId||job.ownerEpoch!==entry.ownerEpoch))continue;
+      if(!job&&!entry.knownAbsent)continue;
+      if(performance.now()>=deadline)break;
+      await serial(entry,async()=>{
+        const proof=await native.recover(entry.recovery);
+        if(proof.treeStopped)await releaseRecovered(entry,proof,job);
+      });
+    }
+    await refreshRecoveryGate();
+  }
+
   async function start(invocation,parsed,jobId,requestFingerprint){
     const {principal,input}=parsed;
-    check(!closing&&!admission.recoveryBlocked,"full_recovery_blocked");
     validateCommand(input.command);
     const old=await rpc(invocation,"lookup",jobId);
     if(old){check(old.requestFingerprint===requestFingerprint,"full_idempotency_conflict");return {disposition:"retry",job:publicJob(old)};}
+    check(!closing&&!admission.recoveryBlocked,"full_recovery_blocked");
     const binding=await workspaceFor(invocation,parsed);
-    check(binding?.workspaceKind==="git"&&binding.state==="ready","full_workspace_not_ready");
+    check(["git","artifact"].includes(binding?.workspaceKind)&&binding.state==="ready","full_workspace_not_ready");
+    check(!input.verificationCheckId||binding.workspaceKind==="git","full_verification_code_workspace_required");
     // Arbitrary terminal grants are not a filesystem sandbox. Serialize them
-    // against all Full workspace effects, including disjoint worktrees.
+    // against all Full workspace effects, including disjoint owned directories.
     const claims=[{key:AGENT_EFFECT_KEY,mode:"exclusive"},{key:"workspace:"+binding.workspaceId,mode:"write"},
-      {key:"git:"+await canonicalKey(binding.primaryRootRef),mode:"exclusive"},{key:await canonicalKey(binding.rootRef),mode:"write"}];
+      ...(binding.workspaceKind==="git"?[{key:"git:"+await canonicalKey(binding.primaryRootRef),mode:"exclusive"}]:[]),
+      {key:await canonicalKey(binding.rootRef),mode:"write"}];
     const owner=scope(principal,input.taskSessionId),attemptId=randomUUID();
     return scheduler.runFull("terminal.start",async(_meta,lease)=>{
       check(!closing&&!legacyBusy(),"full_legacy_effect_active");
@@ -134,23 +209,30 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       check(current?.workspaceId===binding.workspaceId&&current.rootRef===binding.rootRef,"full_workspace_conflict");
       const root=await verifyWorkspace(current);
       check(!closing&&!legacyBusy(),"full_legacy_effect_active");
+      const recovery=native.prepare?await native.prepare():undefined;
       let saved;
       try{
-        saved=await rpc(invocation,"reserve",jobId,{workspaceId:binding.workspaceId,attemptId,requestFingerprint,claims:lease.snapshot().claims,...(input.verificationCheckId?{verifiedRoot:root,environment:verificationEnvironment(artifact.artifactId)}:{})});
+        saved=await rpc(invocation,"reserve",jobId,{workspaceId:binding.workspaceId,attemptId,requestFingerprint,claims:lease.snapshot().claims,...(recovery?{recovery}:{}),...(input.verificationCheckId?{verifiedRoot:root,environment:verificationEnvironment(artifact.artifactId)}:{})});
       }catch(error){
         // A transport loss can hide a committed reservation. No process is
         // launched; do not give away the possibly durable claim.
-        if(unknown(error)){lease.retain(jobId);lease.quarantine();stuck=true;}
+        if(unknown(error)){
+          lease.retain(jobId);if(recovery)lease.recordContainment(recovery);lease.spawnFailed();stuck=true;
+          const entry={owner,attemptId,ownerEpoch:host.ownerEpoch,jobId,invocation,lease,root,recovery,job:null,native:null,proof:null,tail:Promise.resolve(),knownAbsent:true,recoveryRequired:true};
+          entry.releaseLocal=()=>{held.delete(attemptId);stuck=false;if(recovery)native.discard?.(recovery).catch(()=>{});};held.set(attemptId,entry);
+        }else if(recovery)await native.discard?.(recovery);
         throw error;
       }
       check(saved.acknowledged===true,"full_job_intent_unsaved");
-      if(saved.disposition==="retry")return {disposition:"retry",job:publicJob(saved.job)};
+      if(saved.disposition==="retry"){if(recovery)await native.discard?.(recovery);return {disposition:"retry",job:publicJob(saved.job)};}
       lease.retain(jobId);
-      const entry={owner,attemptId,jobId,invocation,lease,root,job:saved.job,native:null,proof:null,tail:Promise.resolve(),done:null,knownAbsent:false};
+      if(recovery)lease.recordContainment(recovery);
+      const entry={owner,attemptId,ownerEpoch:host.ownerEpoch,jobId,invocation,lease,root,recovery,job:saved.job,native:null,proof:null,tail:Promise.resolve(),done:null,knownAbsent:false};
+      entry.releaseLocal=()=>released(entry);held.set(attemptId,entry);changed(entry);
       active.set(jobId,entry);attempts.set(attemptId,entry);
       try{
         if(closing)throw fail("full_cancelled_before_start");
-        entry.native=native.launch(input.command,root,input.timeoutMs);
+        entry.native=await native.launch(input.command,root,input.timeoutMs,recovery);
       }catch(error){
         // A synchronous pre-launch failure means no child handle was created.
         entry.knownAbsent=true;lease.spawnFailed();
@@ -182,6 +264,11 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       return {job:publicJob(job),...(output?.native&&sameOwner(output.owner,owner)?{outputAvailable:true,...output.native.read(input.afterSeq??0)}:{outputAvailable:false,chunks:[],nextSeq:0})};
     }
     if(operation==="full.job.reconcile"){
+      if(!entry&&job.requestFingerprint&&["exited","cancelled"].includes(job.state))return {released:true,job:publicJob(job)};
+      if(native.recover&&job.recovery&&(!entry||!entry.proof?.treeStopped)){
+        const result=await recoverRecord({...owner,jobId:job.jobId,attemptId:job.attemptId,ownerEpoch:job.ownerEpoch,recovery:job.recovery});
+        if(result.released){await refreshRecoveryGate();return {released:true,job:publicJob(result.job)};}
+      }
       if(!entry){check(job.requestFingerprint&&["exited","cancelled"].includes(job.state),"full_job_reconciliation_required");return {released:true,job:publicJob(job)};}
       check(sameOwner(entry.owner,owner)&&entry.proof?.treeStopped,"full_job_reconciliation_required");
       return serial(entry,async()=>{
@@ -210,5 +297,6 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     await waitBounded(pending(),3000);
     return active.size===0&&!stuck&&starts.size===0;
   }
-  return Object.freeze({dispatch,close,blocksLegacyEffects:()=>stuck||starts.size>0||active.size>0});
+  await recoverStartup();
+  return Object.freeze({dispatch,close,recoveryEnabled:!!native.recover,blocksLegacyEffects:()=>stuck||starts.size>0||active.size>0||held.size>0});
 }

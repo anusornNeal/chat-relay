@@ -121,6 +121,7 @@ test("one durable owner, fencing and clean reopen reconcile uncertain jobs and c
   first.setClaim({principal:A,taskSessionId,claim:{resourceId:"r1",taskSessionId,ownerEpoch:"job-owner",attemptId:"attempt-1",mode:"write",state:"reserved"}});
   rejects(()=>openSessionStore({directory,ownerEpoch:"owner-2"}),"full_store_owned");
   rejects(()=>openSessionStore({directory,ownerEpoch:"owner-2",recoverPrevious:{ownerEpoch:"owner-1",confirmedStopped:false}}),"full_store_owned");
+  rejects(()=>openSessionStore({directory,ownerEpoch:"owner-2",recoverPrevious:{ownerEpoch:"owner-1",confirmedStopped:true}}),"full_store_owned");
   first.close();
   const second=openSessionStore({directory,ownerEpoch:"owner-2"});
   try{
@@ -152,8 +153,9 @@ test("actual abrupt owner process exit retains acknowledged facts and marks acce
       child.stdout.on("data",chunk=>{stdout+=chunk;if(stdout.includes("\n")){clearTimeout(timer);resolve(JSON.parse(stdout.trim()));}});
     });
     const exited=once(child,"exit");child.kill();await exited;
-    rejects(()=>openSessionStore({directory,ownerEpoch:"next-owner"}),"full_store_owned");
-    const store=openSessionStore({directory,ownerEpoch:"next-owner",recoverPrevious:{ownerEpoch:"crashed-owner",confirmedStopped:true}});
+    // The OS-released owner guard proves the exact protected predecessor has
+    // stopped; no caller-provided PID/expiry/manual recovery assertion.
+    const store=openSessionStore({directory,ownerEpoch:"next-owner"});
     try {
       const view=snapshot(store,session);
       assert.equal(view.session.facts.summary,"durable checkpoint");
@@ -211,4 +213,17 @@ test("bounded snapshot prioritizes unresolved jobs and offers scoped pages",t=>{
   assert.ok(Buffer.byteLength(JSON.stringify(view))<65536);
   const page=store.listJobs({principal:A,taskSessionId});assert.equal(page.items.length,32);assert.equal(store.listJobs({principal:A,taskSessionId,after:page.next}).items.length,8);
   rejects(()=>store.listJobs({principal:B,taskSessionId}),"full_unauthorized");
+});
+
+test("legacy unguarded stale ownership never becomes automatic crash proof",t=>{
+  const directory=folder(t),filename=path.join(directory,"sessions.sqlite");
+  const legacy=new DatabaseSync(filename);
+  legacy.exec(MIGRATIONS[0]);legacy.exec("PRAGMA application_id="+STORE_APPLICATION_ID+"; PRAGMA user_version=1");
+  legacy.prepare("UPDATE store_owner SET epoch=? WHERE id=1").run("legacy-owner");legacy.close();
+  rejects(()=>openSessionStore({directory,ownerEpoch:"new-owner"}),"full_store_owned");
+  const inspect=new DatabaseSync(filename);
+  assert.equal(inspect.prepare("SELECT epoch FROM store_owner WHERE id=1").get().epoch,"legacy-owner");inspect.close();
+  // Only an explicit trusted supervisor assertion can handle this old format.
+  const recovered=openSessionStore({directory,ownerEpoch:"new-owner",recoverPrevious:{ownerEpoch:"legacy-owner",confirmedStopped:true}});
+  recovered.close();
 });

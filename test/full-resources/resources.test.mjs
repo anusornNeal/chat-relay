@@ -226,3 +226,33 @@ test("canonical paths respect trusted target checks, recovery gate and disposabl
   assert.equal(calls[0][0],"full.resources.execute");
   assert.equal("claims" in calls[0][1],false);
 });
+
+test("early helper crash requires the exact private containment proof and durable release acknowledgement",async()=>{
+  let correct=false,persisted=false;
+  const containment={protocol:"windows-job-guard-v1",token:"a".repeat(64)};
+  const scheduler=new CapabilityScheduler({full:true,fullResourceOptions:{
+    proveStopped:async record=>({treeStopped:true,ownerEpoch:record.ownerEpoch,attemptId:record.attemptId,jobId:record.jobId,containment:{...containment,token:(correct?"a":"b").repeat(64)}}),
+    commitRelease:async()=>persisted
+  }});
+  const own=options(["fs:/guarded"]);
+  const lease=await scheduler.runFull("terminal.start",(_,r)=>{r.retain("guarded-job");r.recordContainment(containment);r.quarantine();return r;},own);
+  assert.equal(lease.snapshot().process,null);assert.equal(lease.snapshot().launchFailed,false);
+  assert.doesNotMatch(JSON.stringify(scheduler.fullAdmission.snapshot({owner:own.owner})),new RegExp(containment.token));
+  assert.equal((await scheduler.fullAdmission.reconcile(lease.id)).released,false);
+  correct=true;assert.equal((await scheduler.fullAdmission.reconcile(lease.id)).reason,"full_claim_persist_failed");
+  persisted=true;assert.equal((await scheduler.fullAdmission.reconcile(lease.id)).released,true);
+  assert.equal(scheduler.snapshot().fullResources.active,0);
+});
+
+test("confirmed Full host exit releases only its non-retained quarantined request",async()=>{
+  const scheduler=new CapabilityScheduler({full:true}),own=options(["fs:/host-only"]);
+  const lease=await scheduler.runFull("fs.read",(_,r)=>{r.quarantine();return r;},own);
+  assert.throws(()=>lease.confirmRequestOwnerStopped({ownerEpoch:"wrong",confirmed:true}),/full_reconciliation_required/);
+  assert.throws(()=>lease.confirmRequestOwnerStopped({ownerEpoch:own.ownerEpoch,confirmed:false}),/full_reconciliation_required/);
+  assert.equal(scheduler.snapshot().fullResources.active,1);
+  assert.equal(lease.confirmRequestOwnerStopped({ownerEpoch:own.ownerEpoch,confirmed:true}),true);
+  assert.equal(scheduler.snapshot().fullResources.active,0);
+  const native=await run(scheduler,["fs:/native"],(_,r)=>{r.retain("native-job");r.quarantine();return r;});
+  assert.throws(()=>native.confirmRequestOwnerStopped({ownerEpoch:own.ownerEpoch,confirmed:true}),/full_reconciliation_required/);
+  assert.equal(scheduler.snapshot().fullResources.active,1);
+});

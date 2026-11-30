@@ -106,6 +106,7 @@ export async function startFullHost({optIn=false,artifact,coreRunnerId,headless=
   }
   const api=Object.freeze({mode:"full",ownerEpoch,coreRunnerId,artifactId:artifact.artifactId,headless,
     get available(){return state.available&&!state.stopping;},
+    get processId(){return state.exited?null:child?.pid??null;},
     get operations(){return [...operations.keys()];},
     // Credential is private bootstrap material. Do not log, serialize to MCP or
     // pass on the command line; REL-51/60 deliver it to the native shell privately.

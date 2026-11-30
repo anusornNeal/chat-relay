@@ -2,7 +2,7 @@
 // job handles. The trusted Core supplies the executable and argument vector.
 // stdout is a private framed channel; descendants only receive anonymous pipes.
 #![cfg(windows)]
-use std::{ffi::c_void, fs::File, io::{self, Read, Write}, mem::{size_of, zeroed}, os::windows::{ffi::OsStrExt, io::FromRawHandle}, ptr::{null, null_mut}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+use std::{ffi::c_void, fs::File, io::{self, Read, Write, Seek, SeekFrom}, mem::{size_of, zeroed}, os::windows::{ffi::OsStrExt, io::FromRawHandle, fs::MetadataExt}, ptr::{null, null_mut}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 type Handle = *mut c_void;
 type Bool = i32;
 type Dword = u32;
@@ -26,6 +26,8 @@ const HANDLE_FLAG_INHERIT: Dword = 1;
 #[repr(C)] struct FileTime { low: Dword, high: Dword }
 #[link(name="kernel32")] extern "system" {
     fn CreateJobObjectW(attributes: *const SecurityAttributes, name: *const u16) -> Handle;
+    fn OpenJobObjectW(access: Dword, inherit: Bool, name: *const u16) -> Handle;
+    fn GetLastError() -> Dword;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: Dword) -> Bool;
     fn QueryInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: Dword, returned: *mut Dword) -> Bool;
     fn TerminateJobObject(job: Handle, code: Dword) -> Bool;
@@ -100,8 +102,78 @@ fn forward(file: File, out: Output, tag: u8) -> thread::JoinHandle<io::Result<()
         }}
     })
 }
+
+const GUARD_MAGIC: &[u8;8]=b"RLYJOB1\0";
+struct RecoveryGuard { file: File, bytes: [u8;78] }
+impl RecoveryGuard {
+    fn open(path: &std::ffi::OsStr) -> io::Result<Self> {
+        let path=std::path::Path::new(path);
+        if !path.is_absolute() {return Err(io::Error::other("absolute guard required"));}
+        let name:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
+        // Share mode zero is an OS lifetime lock, not a PID or expiry check.
+        // The handle is never inherited by the command.
+        let file=Owned::new(unsafe{CreateFileW(name.as_ptr(),0xC0000000,0,null(),3,0x00200000,null_mut())})?.into_file();
+        let metadata=file.metadata()?;
+        if metadata.file_attributes()&0x410!=0||metadata.len()!=78 {return Err(io::Error::other("invalid guard file"));}
+        let mut value=Self{file,bytes:[0;78]};value.file.read_exact(&mut value.bytes)?;
+        if &value.bytes[..8]!=GUARD_MAGIC||value.bytes[8]>2||!value.bytes[14..].iter().all(|c|c.is_ascii_digit()||(*c>=b'a'&&*c<=b'f')) {return Err(io::Error::other("invalid guard"));}
+        let token=std::str::from_utf8(&value.bytes[14..]).map_err(|_|io::Error::other("guard token"))?;
+        if path.file_stem().and_then(|s|s.to_str())!=Some(token) {return Err(io::Error::other("guard token mismatch"));}
+        if value.bytes[8]==2&&value.bytes[9]>2 {return Err(io::Error::other("invalid receipt"));}
+        Ok(value)
+    }
+    fn name(&self) -> Vec<u16> {
+        let token=std::str::from_utf8(&self.bytes[14..]).expect("validated token");
+        format!("Global\\ChatRelayFullJob-{}",token).encode_utf16().chain([0]).collect()
+    }
+    fn start(&mut self) -> io::Result<()> {
+        if self.bytes[8]!=0 {return Err(io::Error::other("launch fenced"));}
+        self.file.seek(SeekFrom::Start(8))?;self.file.write_all(&[1])?;self.file.sync_all()?;self.bytes[8]=1;Ok(())
+    }
+    fn complete(&mut self,reason:u8,code:u32) -> io::Result<()> {
+        // Persist outcome before the stopped marker; an interrupted write
+        // remains started and must obtain fresh kernel proof.
+        self.bytes[9]=reason;self.bytes[10..14].copy_from_slice(&code.to_le_bytes());
+        self.file.seek(SeekFrom::Start(9))?;self.file.write_all(&self.bytes[9..14])?;self.file.sync_all()?;
+        self.file.seek(SeekFrom::Start(8))?;self.file.write_all(&[2])?;self.file.sync_all()?;self.bytes[8]=2;Ok(())
+    }
+    fn receipt(&self) -> [u8;5] {let mut result=[0;5];result.copy_from_slice(&self.bytes[9..14]);result}
+}
+fn reconcile_guard(out: &Output,path: &std::ffi::OsStr) -> io::Result<()> {
+    let mut guard=RecoveryGuard::open(path)?;
+    if guard.bytes[8]==0 {
+        // Holding the exclusive guard and writing the tombstone prevents a
+        // delayed old helper from launching after we release this handle.
+        guard.complete(1,0)?;
+    } else if guard.bytes[8]==1 {
+        let name=guard.name();
+        let handle=unsafe{OpenJobObjectW(0x0004,0,name.as_ptr())};
+        if handle.is_null() {
+            // A named Job Object is destroyed only after its last handle is
+            // closed AND all associated processes have terminated. Combined
+            // with the launch guard, absence cannot race a delayed new launch.
+            if unsafe{GetLastError()}!=2 {return Err(io::Error::last_os_error());}
+        } else {
+            let job=Owned::new(handle)?;let mut stats:Accounting=unsafe{zeroed()};
+            unsafe{ok(QueryInformationJobObject(job.0,1,(&mut stats as *mut Accounting).cast(),size_of::<Accounting>() as u32,null_mut()))?;}
+            if stats.active!=0 {return Err(io::Error::other("job tree still active"));}
+        }
+        // Recovery proves stop, not the command's exit result.
+        guard.complete(1,0)?;
+    }
+    frame(out,b'K',&guard.receipt())
+}
+
 fn supervise(out: &Output) -> io::Result<()> {
-    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    let mut args:Vec<_>=std::env::args_os().skip(1).collect();
+    if args.first().and_then(|s|s.to_str())==Some("--reconcile") {
+        if args.len()!=2 {return Err(io::Error::other("reconcile arguments"));}
+        return reconcile_guard(out,&args[1]);
+    }
+    let mut guard=if args.first().and_then(|s|s.to_str())==Some("--guard") {
+        if args.len()<4 {return Err(io::Error::other("guard arguments"));}
+        let value=RecoveryGuard::open(&args[1])?;args.drain(..2);Some(value)
+    } else {None};
     if args.len()<2 { return Err(io::Error::other("arguments")); }
     let timeout=args[0].to_str().and_then(|s|s.parse::<u64>().ok()).filter(|n|*n>=1000&&*n<=1_800_000).ok_or_else(||io::Error::other("timeout"))?;
     let program=std::path::Path::new(&args[1]);
@@ -111,7 +183,10 @@ fn supervise(out: &Output) -> io::Result<()> {
     for a in &args[1..] { if !command.is_empty(){ command.push(32); } command.extend(quote_arg(a)); }
     command.push(0);
     if command.len()>32767 { return Err(io::Error::other("command length")); }
-    let job=Owned::new(unsafe{CreateJobObjectW(null(),null())})?;
+    if guard.as_ref().is_some_and(|g|g.bytes[8]!=0) {return Err(io::Error::other("launch fenced"));}
+    let name=guard.as_ref().map(|g|g.name());
+    let job=Owned::new(unsafe{CreateJobObjectW(null(),name.as_ref().map_or(null(),|n|n.as_ptr()))})?;
+    if name.is_some()&&unsafe{GetLastError()}==183 {return Err(io::Error::other("job name collision"));}
     let mut limits:ExtendedLimit=unsafe{zeroed()};
     limits.basic.flags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     unsafe { ok(SetInformationJobObject(job.0,9,(&limits as *const ExtendedLimit).cast(),size_of::<ExtendedLimit>() as u32))?; }
@@ -131,6 +206,7 @@ fn supervise(out: &Output) -> io::Result<()> {
     startup.startup.stdin=input.0; startup.startup.stdout=wout.0; startup.startup.stderr=werr.0;
     startup.attributes=attributes.list;
     let mut pi:ProcessInformation=unsafe{zeroed()};
+    if let Some(g)=guard.as_mut(){g.start()?;}
     unsafe { ok(CreateProcessW(app.as_ptr(),command.as_mut_ptr(),null(),null(),1,EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW,null(),null(),&mut startup.startup,&mut pi))?; }
     let process=Owned::new(pi.process)?; let _thread=Owned::new(pi.thread)?;
     drop(attributes); drop(wout); drop(werr); drop(input);
@@ -156,6 +232,7 @@ fn supervise(out: &Output) -> io::Result<()> {
     }
     if unsafe{WaitForSingleObject(process.0,INFINITE)}!=WAIT_OBJECT_0{return Err(io::Error::last_os_error());}
     let mut code=0u32;unsafe{ok(GetExitCodeProcess(process.0,&mut code))?;}
+    if let Some(g)=guard.as_mut(){g.complete(reason,code)?;}
     // Root exit alone never confirms completion: kernel job active count must
     // reach zero, then drain both child output pipes before final proof.
     stdout.join().map_err(|_|io::Error::other("stdout thread"))??;

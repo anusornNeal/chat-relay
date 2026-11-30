@@ -1,7 +1,6 @@
 import { FULL_API_VERSION, FULL_LIMITS, jobSucceeded } from "../../../packages/full-contracts/index.mjs";
 
-// UI-local projection only. The host must authorize and redact each value before
-// returning it. Never use a presentation row as an authorization credential.
+// UI-local projection only. Host authorization always precedes display.
 const ID=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const id=v=>typeof v==="string"&&ID.test(v);
 const str=(v,n=512)=>typeof v==="string"?v.slice(0,n):"";
@@ -10,50 +9,118 @@ const jobStates=new Set(["accepted","running","cancel-requested","exited","cance
 const modes=new Set(["isolated","shared","main","none"]);
 const statusSet=new Set(["pending","running","blocked","ready-for-review","completed","failed","cancelled","outcome-unknown"]);
 const validCursor=v=>v&&id(v.consumerId)&&id(v.producerEpoch)&&Number.isSafeInteger(v.sequence)&&v.sequence>=0;
+const ACTIONS=["session.create","session.resume","session.new-attempt","workspace.ensure","job.output","job.cancel"];
 export const LIMITS=Object.freeze({sessions:100,activity:100,changes:100,outputChars:12000});
 export function jobLabel(job){
   if(!job||!jobStates.has(job.state))return "Unknown";
   if(job.state==="exited")return jobSucceeded(job)?"Exited · success":Number.isSafeInteger(job.exitCode)||job.signal?"Exited · failure":"Exited · outcome unknown";
   return {"accepted":"Accepted · not started","running":"Running","cancel-requested":"Cancellation requested","cancelled":"Cancelled · confirmed","outcome-unknown":"Outcome unknown"}[job.state];
 }
+function normalizeJob(job){
+  return job&&id(job.jobId)&&jobStates.has(job.state)?{jobId:job.jobId,state:job.state,exitCode:Number.isSafeInteger(job.exitCode)?job.exitCode:null,signal:id(job.signal)?job.signal:null}:null;
+}
+function normalizeSession(s){
+  if(!s||!id(s.taskSessionId))return null;
+  const workspace=s.workspace&&modes.has(s.workspace.mode)?{mode:s.workspace.mode,state:["pending","ready","failed"].includes(s.workspace.state)?s.workspace.state:"unknown",label:str(s.workspace.label)}:null;
+  const activity=list(s.activity,LIMITS.activity).filter(e=>e&&id(e.requestId)).map(e=>({requestId:e.requestId,at:str(e.at,40),action:str(e.action,128),type:str(e.type,64),ok:typeof e.ok==="boolean"?e.ok:null}));
+  const output=typeof s.output?.text==="string"?{text:str(s.output.text,LIMITS.outputChars),truncated:s.output.truncated===true||s.output.text.length>LIMITS.outputChars}:null;
+  return {taskSessionId:s.taskSessionId,title:str(s.title,200)||s.taskSessionId,project:str(s.project,200),status:statusSet.has(s.status)?s.status:"unknown",workspace,job:normalizeJob(s.job),jobs:list(s.jobs,24).map(normalizeJob).filter(Boolean),activity,
+    changes:list(s.changes,LIMITS.changes).filter(v=>typeof v==="string").map(v=>str(v,1024)),output,
+    evidence:list(s.evidence,16).filter(e=>e&&id(e.evidenceId)&&id(e.checkId)).map(e=>({evidenceId:e.evidenceId,checkId:e.checkId,kind:str(e.kind,24),outcome:str(e.outcome,24),observedAt:str(e.observedAt,40)})),
+    blockers:list(s.blockers,8).map(v=>str(v,512)),summary:str(s.summary,1000),indexState:str(s.indexState,64)||"not-assessed",historyGap:s.historyGap===true,
+    detailPartial:s.detailPartial===true||(s.activity?.length??0)>LIMITS.activity||(s.changes?.length??0)>LIMITS.changes};
+}
 export function normalizeSnapshot(raw){
   if(!raw||raw.apiVersion!==FULL_API_VERSION||!id(raw.ownerEpoch)||!validCursor(raw.cursor)||raw.cursor.producerEpoch!==raw.ownerEpoch)throw new Error("Invalid presentation snapshot");
   if(new TextEncoder().encode(JSON.stringify(raw)).byteLength>FULL_LIMITS.frameBytes)throw new Error("Presentation snapshot too large");
   const sessions=[],seen=new Set();
   for(const s of list(raw.sessions,LIMITS.sessions)){
-    if(!s||!id(s.taskSessionId)||seen.has(s.taskSessionId))continue;
-    seen.add(s.taskSessionId);
-    const job=s.job&&id(s.job.jobId)&&jobStates.has(s.job.state)?{jobId:s.job.jobId,state:s.job.state,exitCode:Number.isSafeInteger(s.job.exitCode)?s.job.exitCode:null,signal:id(s.job.signal)?s.job.signal:null}:null;
-    const workspace=s.workspace&&modes.has(s.workspace.mode)?{mode:s.workspace.mode,state:["pending","ready","failed"].includes(s.workspace.state)?s.workspace.state:"unknown",label:str(s.workspace.label)}:null;
-    const activity=list(s.activity,LIMITS.activity).filter(e=>e&&id(e.requestId)).map(e=>({requestId:e.requestId,at:str(e.at,40),action:str(e.action,128),type:str(e.type,64),ok:typeof e.ok==="boolean"?e.ok:null}));
-    const output=typeof s.output?.text==="string"?{text:str(s.output.text,LIMITS.outputChars),truncated:s.output.truncated===true||s.output.text.length>LIMITS.outputChars}:null;
-    sessions.push({taskSessionId:s.taskSessionId,title:str(s.title,200)||s.taskSessionId,project:str(s.project,200),status:statusSet.has(s.status)?s.status:"unknown",workspace,job,activity,changes:list(s.changes,LIMITS.changes).filter(v=>typeof v==="string").map(v=>str(v,1024)),output,detailPartial:s.detailPartial===true||(s.activity?.length??0)>LIMITS.activity||(s.changes?.length??0)>LIMITS.changes});
+    const session=normalizeSession(s);
+    if(!session||seen.has(session.taskSessionId))continue;
+    seen.add(session.taskSessionId);sessions.push(session);
   }
-  return {apiVersion:FULL_API_VERSION,ownerEpoch:raw.ownerEpoch,cursor:{consumerId:raw.cursor.consumerId,producerEpoch:raw.cursor.producerEpoch,sequence:raw.cursor.sequence},sessions,partial:raw.partial===true||(raw.sessions?.length??0)>LIMITS.sessions};
+  const commands=Object.fromEntries(ACTIONS.map(action=>[action,{available:raw.commands?.[action]?.available===true,reason:str(raw.commands?.[action]?.reason,128)||"Unavailable from this host"}]));
+  return {apiVersion:FULL_API_VERSION,ownerEpoch:raw.ownerEpoch,scopeId:id(raw.scopeId)?raw.scopeId:null,cursor:{consumerId:raw.cursor.consumerId,producerEpoch:raw.cursor.producerEpoch,sequence:raw.cursor.sequence},
+    sessions,detail:normalizeSession(raw.detail),next:id(raw.next)?raw.next:null,commands,terminalEnabled:raw.terminalEnabled===true,activityRetention:str(raw.activityRetention,240),
+    partial:raw.partial===true||(raw.sessions?.length??0)>LIMITS.sessions};
 }
-export function createPresentationModel({snapshot,notify=()=>{}}){
-  let generation=0,disposed=false;
-  let state={connection:"connecting",snapshot:null,selectedId:null,tab:"Activity",error:null,loading:false,gap:false};
+function errorMessage(error){
+  const code=typeof error==="string"?error:error?.message;
+  if(code==="full_outcome_unknown")return "Outcome unknown. Refresh before retrying; the same request key is retained.";
+  if(code==="full_presentation_permission_denied")return "This action is not permitted by the current local settings.";
+  if(code==="full_revision_conflict")return "State changed. Refresh and review the current values.";
+  if(typeof code==="string"&&/^full_[a-z0-9_]+$/.test(code))return code.replace(/^full_/,"").replaceAll("_"," ");
+  return "Action unavailable. Refresh and check the connection.";
+}
+export function createPresentationModel({snapshot,command,notify=()=>{},restoreSelection=()=>null,rememberSelection=()=>{}}){
+  let generation=0,outputGeneration=0,disposed=false;
+  let state={connection:"connecting",snapshot:null,selectedId:null,tab:"Activity",error:null,loading:false,gap:false,after:"",pages:[],busy:false,actionError:null,actionNotice:null,output:null,outputLoading:false};
   const update=patch=>{if(disposed)return;state={...state,...patch};notify(state);};
-  return {
+  const remember=selectedId=>{if(state.snapshot?.scopeId)try{rememberSelection(state.snapshot.scopeId,selectedId);}catch{}};
+  const api={
     get state(){return state;},
-    select(id){if(state.snapshot?.sessions.some(s=>s.taskSessionId===id))update({selectedId:id});},
-    setTab(tab){if(["Activity","Changes","Output"].includes(tab))update({tab});},
+    select(value){
+      if(!id(value))return;
+      generation++;outputGeneration++;
+      update({selectedId:value,loading:false,output:null,outputLoading:false,actionError:null,actionNotice:null});remember(value);
+    },
+    clearSelection(){generation++;outputGeneration++;update({selectedId:null,loading:false,output:null,outputLoading:false});remember(null);},
+    setTab(tab){if(["Activity","Changes","Output","Evidence"].includes(tab))update({tab});},
     async refresh(){
-      const request=++generation;update({loading:true});
+      const request=++generation,selectedId=state.selectedId;
+      update({loading:true});
       try{
-        const next=normalizeSnapshot(await snapshot());
+        const next=normalizeSnapshot(await snapshot({selectedId,after:state.after}));
         if(disposed||request!==generation)return;
+        const sameScope=next.scopeId&&next.scopeId===state.snapshot?.scopeId;
         const sameEpoch=state.snapshot?.ownerEpoch===next.ownerEpoch&&state.snapshot?.cursor.consumerId===next.cursor.consumerId;
         if(sameEpoch&&next.cursor.sequence<state.snapshot.cursor.sequence){update({loading:false});return;}
-        const selectedId=sameEpoch&&next.sessions.some(s=>s.taskSessionId===state.selectedId)?state.selectedId:null;
-        update({snapshot:next,selectedId,connection:"connected",loading:false,error:null,gap:false});
-      }catch{
+        let chosen=selectedId;
+        const changedScope=state.snapshot&&state.snapshot.scopeId!==next.scopeId;
+        if(changedScope||!sameScope&&!sameEpoch){
+          chosen=null;
+          if(next.scopeId)try{const restored=restoreSelection(next.scopeId);if(id(restored))chosen=restored;}catch{}
+        }
+        if(!next.scopeId&&!next.sessions.some(s=>s.taskSessionId===chosen))chosen=null;
+        update({snapshot:next,selectedId:chosen,connection:"connected",loading:false,error:null,gap:false});
+        // Explicitly restored selection is fetched under this new authenticated
+        // scope; the old scope's detail is never reused.
+        if(chosen&&chosen!==selectedId)await api.refresh();
+      }catch(error){
         if(disposed||request!==generation)return;
-        update({connection:"disconnected",loading:false,error:"Host snapshot unavailable. Any displayed data is stale."});
+        const denied=["full_presentation_permission_denied","full_desktop_authorization_unavailable"].includes(typeof error==="string"?error:error?.message);
+        update({connection:"disconnected",loading:false,...(denied?{snapshot:null,output:null}:{}),error:denied?"Current access was denied.":"Host snapshot unavailable. Any displayed data is stale."});
       }
     },
-    disconnected(){generation++;update({connection:"disconnected",loading:false,error:"Host disconnected. Any displayed data is stale."});},
+    async nextPage(){const next=state.snapshot?.next;if(!next||state.loading)return;update({pages:[...state.pages,state.after].slice(-100),after:next});await api.refresh();},
+    async previousPage(){if(!state.pages.length||state.loading)return;const pages=state.pages.slice();const after=pages.pop();update({pages,after});await api.refresh();},
+    async act(action,input){
+      if(state.busy||disposed)return null;
+      if(typeof command!=="function"||!state.snapshot?.commands[action]?.available){update({actionError:"This action is unavailable from the current host."});return null;}
+      const selected=state.selectedId,scope=state.snapshot.scopeId;
+      update({busy:true,actionError:null,actionNotice:null});
+      try{
+        const result=await command(action,input);
+        if(disposed||scope!==state.snapshot?.scopeId)return null;
+        if(result?.session?.taskSessionId&&state.selectedId===selected)api.select(result.session.taskSessionId);
+        update({actionNotice:action==="job.cancel"?(result.stopConfirmed?"Job stop confirmed.":"Cancellation requested. Waiting for confirmed stop."):"Saved by the host."});
+        await api.refresh();return result;
+      }catch(error){if(!disposed){const denied=["full_presentation_permission_denied","full_desktop_authorization_unavailable"].includes(typeof error==="string"?error:error?.message);update({actionError:errorMessage(error),...(denied?{connection:"disconnected",snapshot:null,output:null}:{})});}return null;}
+      finally{update({busy:false});}
+    },
+    async loadOutput(jobId,{reset=false}={}){
+      if(!id(jobId)||!state.selectedId||state.outputLoading||typeof command!=="function")return;
+      const taskSessionId=state.selectedId,request=++outputGeneration;
+      const previous=!reset&&state.output?.jobId===jobId?state.output:null;
+      update({outputLoading:true,actionError:null});
+      try{
+        const result=await command("job.output",{taskSessionId,jobId,afterSeq:previous?.nextSeq??0});
+        if(disposed||request!==outputGeneration||taskSessionId!==state.selectedId)return;
+        const joined=(previous?.text??"")+str(result.text,LIMITS.outputChars);
+        update({output:{jobId,text:joined.slice(-LIMITS.outputChars),nextSeq:result.nextSeq??0,hasMore:result.hasMore===true,truncated:result.truncated===true||previous?.truncated===true||joined.length>LIMITS.outputChars,unavailable:result.outputAvailable!==true},outputLoading:false});
+      }catch(error){if(!disposed&&request===outputGeneration)update({outputLoading:false,actionError:errorMessage(error)});}
+    },
+    disconnected(){generation++;outputGeneration++;update({connection:"disconnected",loading:false,outputLoading:false,error:"Host disconnected. Any displayed data is stale."});},
     events(message){
       if(disposed||!message||message.kind!=="events")return false;
       const cursor=message.cursor,previous=state.snapshot?.cursor;
@@ -63,6 +130,7 @@ export function createPresentationModel({snapshot,notify=()=>{}}){
       if(cursor.producerEpoch===previous.producerEpoch&&cursor.sequence<=previous.sequence&&!message.gap)return false;
       update({gap:message.gap===true||cursor.producerEpoch!==previous.producerEpoch});return true;
     },
-    dispose(){disposed=true;generation++;}
+    dispose(){disposed=true;generation++;outputGeneration++;}
   };
+  return api;
 }

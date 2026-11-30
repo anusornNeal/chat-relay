@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { performance } from "node:perf_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { validateSessionIdentity, validateResourceClaim } from "../packages/full-contracts/index.mjs";
 
@@ -90,6 +91,9 @@ export class FullResourceAdmission {
     this.sampling = false;
     this.wakePending = false;
     this.recoveryBlocked = false;
+    this.resourceMetrics = null;
+    this.resourceSampleAt = null;
+    this.resourceCpuBaseline = null;
   }
 
   subscribe(listener) {
@@ -156,7 +160,7 @@ export class FullResourceAdmission {
     }
     this.pending.delete(ticket);
     const id = randomUUID();
-    const entry = { ...ticket, id, retained:false, state:"reserved", jobId:null, process:null, rootExited:false, launchFailed:false };
+    const entry = { ...ticket, id, retained:false, state:"reserved", jobId:null, process:null, containment:null, rootExited:false, launchFailed:false };
     delete entry.ready;
     this.active.set(id,entry);
     const get = () => this.active.get(id);
@@ -170,6 +174,11 @@ export class FullResourceAdmission {
         if (!validId(jobId) || item.retained || item.state !== "reserved") throw error("full_invalid_job_binding");
         item.retained=true;item.jobId=jobId;
         return snapshot();
+      },
+      recordContainment: descriptor => {
+        const item=assert();
+        if(!item.retained||item.process||item.containment||descriptor?.protocol!=="windows-job-guard-v1"||typeof descriptor.token!=="string"||!/^[a-f0-9]{64}$/.test(descriptor.token)||Object.keys(descriptor).length!==2)throw error("full_invalid_job_containment");
+        item.containment=Object.freeze({...descriptor});
       },
       recordProcess: identity => {
         const item=assert();
@@ -186,6 +195,20 @@ export class FullResourceAdmission {
         // Actual spawn failure with no PID is known absent, but durable claims
         // must still be persisted as released before a new writer may start.
         item.launchFailed=true;item.state="quarantined";
+      },
+      confirmRequestSettled: proof => {
+        const item=get();if(!item)return false;
+        // Trusted same-Core I/O receipt plus the sole store's durable ACK.
+        // A Full child exit, timeout, or arbitrary caller boolean is not a receipt.
+        if(item.retained||item.process||item.state!=="quarantined"||proof?.commitConfirmed!==true||proof.ownerEpoch!==item.ownerEpoch||proof.attemptId!==item.attemptId)throw error("full_reconciliation_required");
+        this.#release(id);return true;
+      },
+      confirmRequestOwnerStopped: proof => {
+        const item=get();if(!item)return false;
+        // Only the Core supervisor may supply its actual Full child exit.
+        // Native/retained claims always require their separate tree proof.
+        if(item.retained||item.process||item.state!=="quarantined"||proof?.confirmed!==true||proof.ownerEpoch!==item.ownerEpoch)throw error("full_reconciliation_required");
+        this.#release(id);return true;
       },
       finishRequest: failed => {
         const item=get();if(!item)return;
@@ -217,7 +240,7 @@ export class FullResourceAdmission {
     const item=this.active.get(id);
     if(!item) return {released:false,reason:"full_claim_not_active"};
     if (!item.retained || item.state !== "quarantined" || item.reconciling || typeof this.commitRelease!=="function" ||
-      (!item.launchFailed&&(!item.process||typeof this.proveStopped!=="function")))
+      (!item.launchFailed&&((!item.process&&!item.containment)||typeof this.proveStopped!=="function")))
       return {released:false,reason:"full_reconciliation_required"};
     // Only an injected trusted containment/identity provider can prove the tree
     // stopped. A client boolean, missing PID, or parent exit alone is insufficient.
@@ -225,11 +248,11 @@ export class FullResourceAdmission {
     try {
     if(!item.launchFailed){
       let proof;
-      try { proof=await this.proveStopped(this.#describe(item)); }
+      try { proof=await this.proveStopped({...this.#describe(item),...(item.containment?{containment:item.containment}:{})}); }
       catch { return {released:false,reason:"full_reconciliation_required"}; }
       if (this.active.get(id)!==item || proof?.treeStopped!==true || proof.ownerEpoch!==item.ownerEpoch ||
           proof.attemptId!==item.attemptId || proof.jobId!==item.jobId ||
-          !sameProcessIdentity(proof.identity,item.process)) return {released:false,reason:"full_reconciliation_required"};
+          (item.process?!sameProcessIdentity(proof.identity,item.process):!item.containment||proof.containment?.protocol!==item.containment.protocol||proof.containment?.token!==item.containment.token)) return {released:false,reason:"full_reconciliation_required"};
     }
     const claims=this.#describe(item).claims.map(claim=>({...claim,state:"released"}));
     try{if(await this.commitRelease({owner:item.identity,claims})!==true)return {released:false,reason:"full_claim_persist_failed"};}
@@ -250,9 +273,31 @@ export class FullResourceAdmission {
     }
   }
 
+  // Diagnostics reuse this single sampler on demand. Merely enabling Full or
+  // reading queue counts starts no timer and performs no process measurement.
+  observeResources() {
+    if(this.resourceSampleAt===null||performance.now()-this.resourceSampleAt>=this.sampleMs)this.#sample();
+    return this.resourceMetrics?structuredClone(this.resourceMetrics):null;
+  }
+
   #sample() {
     if(this.sampling)return;
     this.sampling=true;
+    const sampledAt=performance.now();
+    try {
+      const memory=process.memoryUsage(),cpu=process.cpuUsage(),prior=this.resourceCpuBaseline;
+      const windowMs=prior?sampledAt-prior.at:null;
+      const cpuMs=prior?((cpu.user-prior.cpu.user)+(cpu.system-prior.cpu.system))/1000:null;
+      this.resourceMetrics={source:"core-process-and-system",observedAt:this.now(),
+        memory:{scope:"core-process-only",rssBytes:memory.rss,heapUsedBytes:memory.heapUsed,heapTotalBytes:memory.heapTotal,externalBytes:memory.external},
+        systemMemory:{freeBytes:os.freemem(),totalBytes:os.totalmem()},
+        cpu:{scope:"core-process-only",denominator:"one-logical-core",windowMs,
+          percent:windowMs>0&&cpuMs>=0?cpuMs/windowMs*100:null},
+        limitations:["Core metrics exclude the Full host, GUI and job children; they are not a managed process-tree budget.",
+          "CPU is an observed interval for the whole Core process, not attribution to this task."]};
+      this.resourceCpuBaseline={at:sampledAt,cpu};
+    } catch {this.resourceMetrics=null;}
+    this.resourceSampleAt=sampledAt;
     // Unknown pressure conservatively pauses background; control remains usable.
     try {
       const result=this.samplePressure();
@@ -276,7 +321,8 @@ export class FullResourceAdmission {
     const scoped=owner?validateSessionIdentity(owner):null;
     const claims=scoped?entries.filter(x=>x.identity.accountId===scoped.accountId&&x.identity.agentId===scoped.agentId&&x.identity.taskSessionId===scoped.taskSessionId).map(x=>this.#describe(x)):[];
     return {pending:this.pending.size, active:entries.length, quarantined:entries.filter(x=>x.state==="quarantined").length,
-      pressure:this.pressure, sampling:Boolean(this.sampler), recoveryBlocked:this.recoveryBlocked, claims};
+      pressure:this.pressure, sampling:Boolean(this.sampler), recoveryBlocked:this.recoveryBlocked, claims,
+      ...(this.resourceMetrics?{resourceMetrics:structuredClone(this.resourceMetrics)}:{})};
   }
 }
 
