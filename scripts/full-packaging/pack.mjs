@@ -53,7 +53,7 @@ async function collect(root,relative="",result=[],budget={bytes:1024}){
     const stat=await fs.lstat(path.join(root,name));
     assert(stat.isFile()&&!stat.isSymbolicLink(),"unsafe_packaging_source");
     budget.bytes+=BLOCK+Math.ceil(stat.size/BLOCK)*BLOCK;assert(budget.bytes<=MAX_ARTIFACT_BYTES,"full_artifact_too_large");
-    result.push({name,data:await fs.readFile(path.join(root,name)),executable:name==="gui/chat-relay-full-desktop"||name==="gui/chat-relay-full-desktop.exe"});
+    result.push({name,data:await fs.readFile(path.join(root,name)),executable:name==="gui/chat-relay-full-desktop"||name==="gui/chat-relay-full-desktop.exe"||name==="native/relay-full-job.exe"});
   }
   return result;
 }
@@ -119,6 +119,15 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
       const native=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
       await copyRegular(path.resolve(binary),native);await verifyNativeBinary(native);
     }else assert(!binary,"headless_must_not_include_gui");
+    // Native helper is optional and built only for the actual Windows target.
+    // It is covered by the same signed artifact digest as the runtime.
+    const nativeJobs=process.platform==="win32"&&["x64","arm64"].includes(process.arch);
+    if(nativeJobs){
+      const native=path.join(root,"native","relay-full-job.exe");
+      await fs.mkdir(path.dirname(native),{recursive:true});
+      execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort","-C","strip=symbols",path.join(repo,"packages/full-runtime/src/resources/windows-job.rs"),"-o",native],{timeout:120000,stdio:"inherit",windowsHide:true});
+      await verifyNativeBinary(native);
+    }
     const core=JSON.parse(await fs.readFile(path.join(repo,"package.json"),"utf8"));
     const metadata={version:artifactVersion,sourceCommit:git("rev-parse","HEAD").trim(),sourceDirty:!!git("status","--porcelain","--untracked-files=normal").trim(),platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",parser:{name:"typescript",version:parser.version,integrity:lock.packages["node_modules/typescript"].integrity},prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:process.platform==="win32"?["Compatible Node.js with node:sqlite","System WebView2"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
     await fs.writeFile(path.join(root,"release-metadata.json"),JSON.stringify(metadata,null,2)+"\n");
@@ -126,7 +135,7 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     const archive=encodeArchive(await collect(root));
     // Advertise integrated session, workspace and intelligence
     // providers. All other module implementations remain private.
-    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:[...REMOTE_FULL_CAPABILITIES],entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
+    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:REMOTE_FULL_CAPABILITIES.filter(cap=>cap!=="full.jobs"||nativeJobs),entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
     parseManifest(raw);
     const destination=path.resolve(output,artifactVersion+"-"+process.platform+"-"+process.arch);
     await fs.mkdir(path.resolve(output),{recursive:true});

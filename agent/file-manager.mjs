@@ -425,13 +425,13 @@ export class FileManager {
   }
 
   // One entry per file, multiple exact replacements per entry. Separate from read-only batch.
-  editMany(operations, basePath) {
-    const run = this.editBatchTail.then(() => this.#editMany(operations, basePath));
+  editMany(operations, basePath, {strictPaths=false}={}) {
+    const run = this.editBatchTail.then(() => this.#editMany(operations, basePath,strictPaths));
     this.editBatchTail = run.catch(() => {});
     return run;
   }
 
-  async #editMany(operations, basePath) {
+  async #editMany(operations, basePath, strictPaths) {
     if (!Array.isArray(operations) || !operations.length || operations.length > MAX_BATCH_OPERATIONS) {
       throw new Error("invalid_edit_batch");
     }
@@ -439,6 +439,7 @@ export class FileManager {
     const count = operations.reduce((sum, op) => sum + (Array.isArray(op?.edits) ? op.edits.length : 0), 0);
     if (count > MAX_BATCH_EDITS) throw new Error("too_many_batch_edits");
     const base = await this.#resolveBatchBase(basePath);
+    if(strictPaths&&(!base||path.relative(basePath,base)!==""))throw new Error("target_changed");
     const resolved = [];
     const targets = new Map();
     for (const [index, operation] of operations.entries()) {
@@ -449,6 +450,7 @@ export class FileManager {
         const create = operation.op === "create";
         const selected = await this.#batchPath(input, base, create);
         const target = create ? selected : await this.#resolveExisting(selected);
+        if(strictPaths&&path.relative(path.resolve(base,input),target)!=="")throw new Error("target_changed");
         const key = process.platform === "win32" ? target.toLowerCase() : target;
         resolved.push({ row, operation, target, key });
         targets.set(key, (targets.get(key) || 0) + 1);

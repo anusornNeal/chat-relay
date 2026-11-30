@@ -5,7 +5,8 @@ import {randomUUID,createHash} from "node:crypto";
 import {pathToFileURL} from "node:url";
 import {FullContractError} from "../packages/full-contracts/index.mjs";
 import {canonicalFileResource} from "./full-resources.mjs";
-import {ISOLATION_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,REMOTE_INTELLIGENCE_OPERATIONS} from "../packages/full-contracts/remote-session.mjs";
+import {ISOLATION_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,RESOURCE_HEALTH_OPERATION,EDIT_BROKER_OPERATION} from "../packages/full-contracts/remote-session.mjs";
+import {createRemoteJobBroker,AGENT_EFFECT_KEY} from "./full-job-broker.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const within=(root,target)=>{
@@ -19,9 +20,11 @@ const MAX_READ_BYTES=8192;
 
 // The verified first-party artifact supplies the existing workspace service.
 // Core remains the sole authority for Git and filesystem operations; the host
-// remains the single durable session writer. No scoped mutation or terminal
-// capability is exposed until legacy effects share the same admission broker.
-export async function createRemoteWorkspaceBroker({host,artifact,git,roots,scheduler,terminalEnabled=false}){
+// remains the single durable session writer. Arbitrary terminal jobs reserve
+// an agent-wide effect claim in addition to their bound Git workspace.
+export async function createRemoteWorkspaceBroker({host,artifact,git,roots,scheduler,files,terminalEnabled=false,legacyBusy=()=>false}){
+  const scopedEdits=artifact.capabilities.includes("full.workspace.edit")&&host.operations.includes(EDIT_BROKER_OPERATION)&&typeof files?.editMany==="function";
+  let scopedWriteStarts=0;
   const intelligence=artifact.capabilities.includes("full.intelligence")&&host.operations.includes(INTELLIGENCE_BROKER_OPERATION);
   const isolation=terminalEnabled===true&&artifact.capabilities.includes("full.workspace.isolated")&&host.operations.includes(ISOLATION_BROKER_OPERATION)&&["planOwned","assertOwnedFresh","provisionOwned","inspectOwned"].every(key=>typeof git?.[key]==="function");
   require(typeof git?.planShared==="function"&&typeof roots==="function"&&scheduler?.fullAdmission,"full_capability_unavailable");
@@ -51,43 +54,64 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     },
     inspectShared:binding=>git.inspectShared(binding)
   };
-  const dispatch=async (invocation,parsed)=>{
+  async function snapshotFor(invocation,parsed){
+    const view=await host.request(parsed.operation==="full.workspace.edit"?EDIT_BROKER_OPERATION:"full.internal.workspace.snapshot",{invocation},{taskSessionId:parsed.input.taskSessionId,timeoutMs:10000});
+    require(!view.workspace||safeBinding(view.workspace,isolation),"full_capability_unavailable");
+    return view;
+  }
+  async function verifyWorkspace(binding){
+    require(binding?.state==="ready"&&binding.workspaceKind==="git","full_workspace_not_ready");
+    if(binding.mode==="isolated")await git.inspectOwned(binding);else await git.inspectShared(binding);
+    const root=await fs.realpath(binding.rootRef);
+    require(samePath(root,binding.rootRef)&&await checkTarget(root),"full_unauthorized");
+    return root;
+  }
+  if(host.operations.includes(RESOURCE_HEALTH_OPERATION)){
+    const health=await host.request(RESOURCE_HEALTH_OPERATION);
+    require(Number.isSafeInteger(health?.unresolved)&&health.unresolved>=0,"full_recovery_state_unknown");
+    scheduler.fullAdmission.setRecoveryBlocked(health.unresolved>0);
+  }
+  const jobs=await createRemoteJobBroker({host,artifact,scheduler,terminalEnabled,legacyBusy,
+    workspaceFor:async(invocation,parsed)=>(await snapshotFor(invocation,parsed)).workspace,verifyWorkspace,canonicalKey});
+  const dispatchOperation=async (invocation,parsed)=>{
+    if(REMOTE_JOB_OPERATIONS.includes(parsed.operation)){
+      require(jobs,"full_capability_unavailable");
+      return jobs.dispatch(invocation,parsed);
+    }
     const {principal,input,operation}=parsed;
     const taskSessionId=input.taskSessionId;
     const request=(name,fields={})=>host.request(name,{invocation,...fields},{taskSessionId,timeoutMs:10000});
-    const snapshot=async()=>{
-      const view=await request("full.internal.workspace.snapshot");
-      require(!view.workspace||safeBinding(view.workspace,isolation),"full_capability_unavailable");
-      return view;
-    };
+    const snapshot=()=>snapshotFor(invocation,parsed);
     const store={
       snapshot,
       setWorkspace:({expectedRevision,binding})=>request(binding.mode==="isolated"?ISOLATION_BROKER_OPERATION:"full.internal.workspace.set",{expectedRevision,binding})
     };
     const attemptId=randomUUID();
-    const admission=(options,work)=>scheduler.runFull("fs.read",work,options);
+    const admission=(options,work)=>scheduler.runFull("fs.read",work,{...options,claims:[{key:AGENT_EFFECT_KEY,mode:"read"},...options.claims]});
     if(operation==="full.workspace.ensure"){
       require(input.mode!=="isolated"||isolation,"full_capability_unavailable");
       const service=createWorkspaceService({store,git:planGit,canonicalKey,admit:admission,ownerEpoch:host.ownerEpoch});
       const result=await service.ensure({...input,principal,attemptId});
-      return {...result,binding:visibleBinding(result.binding),readOnly:true};
+      return {...result,binding:visibleBinding(result.binding),readOnly:!scopedEdits||result.binding.workspaceKind!=="git"};
     }
-    const isIntelligence=REMOTE_INTELLIGENCE_OPERATIONS.includes(operation);
-    require(operation==="full.workspace.read"||isIntelligence&&intelligence,"full_capability_unavailable");
+    const isIntelligence=REMOTE_INTELLIGENCE_OPERATIONS.includes(operation),isEdit=operation==="full.workspace.edit";
+    require(operation==="full.workspace.read"||isEdit&&scopedEdits||isIntelligence&&intelligence,"full_capability_unavailable");
     const {workspace:binding}=await snapshot();
     require(binding?.state==="ready","full_workspace_not_ready");
     const code=binding.workspaceKind==="git";
     require(code||isIntelligence&&["full.intelligence.context","full.intelligence.acknowledge"].includes(operation),"full_workspace_not_ready");
-    const claims=[{key:"workspace:"+binding.workspaceId,mode:"read"}];
-    if(code)claims.push({key:"git:"+await canonicalKey(binding.primaryRootRef),mode:"read"},{key:await canonicalKey(binding.rootRef),mode:"read"});
+    const mode=isEdit?"write":"read";
+    const claims=[{key:"workspace:"+binding.workspaceId,mode}];
+    if(code)claims.push({key:"git:"+await canonicalKey(binding.primaryRootRef),mode:"read"},{key:await canonicalKey(binding.rootRef),mode});
     return admission({owner:{accountId:principal.accountId,agentId:principal.agentId,taskSessionId},ownerEpoch:host.ownerEpoch,attemptId,claims,priority:operation==="full.intelligence.refresh"?"background":"task",dependenciesReady:true},async(_meta,lease)=>{
       const {workspace:current}=await snapshot();
       require(current?.workspaceId===binding.workspaceId&&current.state==="ready"&&current.rootRef===binding.rootRef,"full_workspace_conflict");
-      let root=null;
-      if(code){
-        if(current.mode==="isolated")await git.inspectOwned(current);else await git.inspectShared(current);
-        root=await fs.realpath(current.rootRef);
-        require(samePath(root,current.rootRef)&&await checkTarget(root),"full_unauthorized");
+      const root=code?await verifyWorkspace(current):null;
+      if(isEdit){
+        require(!legacyBusy(),"full_legacy_effect_active");
+        const operations=input.operations.map(({relativePath,...op})=>({...op,path:relativePath}));
+        const result=await files.editMany(operations,root,{strictPaths:true});
+        return {...result,workspaceId:current.workspaceId,provenance:"core-scoped-file-edit",requiresIntelligenceRefresh:result.succeeded>0,atomicity:"per-file"};
       }
       if(isIntelligence){
         try{return await host.request(INTELLIGENCE_BROKER_OPERATION,{invocation,workspaceId:current.workspaceId,verifiedRoot:root},{taskSessionId,timeoutMs:12000,waitForSettlement:true});}
@@ -122,5 +146,10 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
       }finally{await handle.close();}
     });
   };
-  return Object.freeze({dispatch,capabilities:["full.workspace.readonly",...(isolation?["full.workspace.isolated"]:[]),...(intelligence?["full.intelligence"]:[])]});
+  async function dispatch(invocation,parsed){
+    if(parsed.operation!=="full.workspace.edit")return dispatchOperation(invocation,parsed);
+    scopedWriteStarts++;
+    try{return await dispatchOperation(invocation,parsed);}finally{scopedWriteStarts--;}
+  }
+  return Object.freeze({dispatch,close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(isolation?["full.workspace.isolated"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence"]:[]),...(jobs?["full.jobs"]:[])]});
 }

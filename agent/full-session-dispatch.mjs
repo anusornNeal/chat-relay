@@ -1,5 +1,5 @@
 import {fullUnavailable,FullContractError} from "../packages/full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,REMOTE_FULL_CAPABILITIES} from "../packages/full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,REMOTE_FULL_CAPABILITIES} from "../packages/full-contracts/remote-session.mjs";
 import path from "node:path";
 
 export const FULL_STARTUP_EXIT_CODE=6;
@@ -46,13 +46,19 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
       try{
         const parsed=parseAuthorizedFullInvocation(payload,agentId);
         let response;
-        if(REMOTE_WORKSPACE_OPERATIONS.includes(parsed.operation)||REMOTE_INTELLIGENCE_OPERATIONS.includes(parsed.operation)){
+        if(REMOTE_WORKSPACE_OPERATIONS.includes(parsed.operation)||REMOTE_INTELLIGENCE_OPERATIONS.includes(parsed.operation)||REMOTE_JOB_OPERATIONS.includes(parsed.operation)){
           require(workspace,"full_capability_unavailable");
           response=await workspace.dispatch(payload,parsed);
         }else response=await host.request(parsed.operation,payload,{taskSessionId:parsed.input.taskSessionId,timeoutMs:15000});
         return {ok:true,result:response};
       }catch(error){return {ok:false,error:typeof error?.code==="string"&&/^full_[a-z0-9_]+$/.test(error.code)?error.code:"full_operation_failed"};}finally{pending--;}
     },
-    dispose:()=>host.dispose()
+    blocksLegacyEffects:()=>!!workspace?.blocksLegacyEffects(),
+    async dispose(){
+      let clean=true;
+      try{clean=(await workspace?.close())!==false;}catch{clean=false;}
+      const result=await host.dispose();
+      return clean?result:{...result,forced:true,reason:"full_jobs_unresolved"};
+    }
   });
 }

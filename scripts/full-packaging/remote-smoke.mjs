@@ -91,7 +91,11 @@ try{
   const admin=async(route,body)=>{const r=await post(route,"test-admin",body);assert.ok(r.ok,JSON.stringify(r));return r.data;};
   const configReady=async()=>{
     const r=await direct(owner,{action:"agent.config"});
-    return r.ok&&["full.sessions","full.workspace.readonly","full.workspace.isolated","full.intelligence"].every(cap=>r.data.payload?.protocol?.capabilities?.includes(cap))?r.data.payload:null;
+    if(!r.ok)return null;
+    const caps=r.data.payload?.protocol?.capabilities??[];
+    const missing=["full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence",...(raw.capabilities.includes("full.jobs")?["full.jobs"]:[])].filter(cap=>!caps.includes(cap));
+    if(missing.length)throw new Error("missing capabilities: "+missing.join(", "));
+    return r.data.payload;
   };
   await waitFor("verified Full agent",configReady,45000);
   console.log("PASS signed candidate -> actual CLI -> supervised host -> local Worker");
@@ -133,7 +137,7 @@ try{
   const mainId=await newSession("main-workspace"),sharedId=await newSession("shared-workspace"),researchId=await newSession("research-workspace"),deniedId=await newSession("denied-workspace");
   const bind={taskSessionId:mainId,kind:"git",mode:"main",repoPath:allowed};
   const bound=await call(owner,"full.workspace.ensure",bind);
-  assert.equal(bound.binding.state,"ready");assert.equal(bound.binding.mode,"main");assert.equal(bound.readOnly,true);
+  assert.equal(bound.binding.state,"ready");assert.equal(bound.binding.mode,"main");assert.equal(bound.readOnly,false);
   assert.equal(bound.binding.rootRef,undefined);
   assert.equal((await call(owner,"full.workspace.ensure",bind)).binding.workspaceId,bound.binding.workspaceId);
   const sharedBound=await call(owner,"full.workspace.ensure",{taskSessionId:sharedId,kind:"git",mode:"shared",repoPath:allowed,sharedPath:shared});
@@ -191,8 +195,20 @@ try{
   assert.equal((await call(owner,"full.intelligence.context",{...contextInput,consumerId:"intelligence-two",cursor:contextAck.cursor})).pack.mode,"full");
   await denied(reader.token,"full.intelligence.search",{taskSessionId:isolatedId,query:"relayValue"});
   assert.equal((await call(owner,"full.intelligence.context",{taskSessionId:researchId,consumerId:"research"})).freshness,"session-metadata");
-  // Fixture-only external edit, not a scoped write API.
-  await fs.writeFile(path.join(isolatedRoot,"src.ts"),"export function relayValue(){ return 2; }\n");
+  // Actual scoped edits use the existing FileManager, not a fixture writer.
+  const patch={taskSessionId:isolatedId,operations:[{op:"edit",relativePath:"src.ts",edits:[{oldText:"return 1",newText:"return 2"}]},{op:"create",relativePath:"scoped.txt",content:"scoped"}]};
+  const patched=await call(owner,"full.workspace.edit",patch);
+  assert.equal(patched.succeeded,2,JSON.stringify(patched));assert.equal(patched.atomicity,"per-file");
+  assert.equal(patched.requiresIntelligenceRefresh,true);
+  const stale=await call(owner,"full.workspace.edit",patch);assert.equal(stale.failed,2);
+  assert.equal((await call(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePath:"scoped.txt"})).content,"scoped");
+  await denied(reader.token,"full.workspace.edit",patch);
+  await denied(owner,"full.workspace.edit",{...patch,operations:[{op:"create",relativePath:"../escape.txt",content:"bad"}]});
+  await denied(owner,"full.workspace.edit",{...patch,operations:[{op:"create",relativePath:".git/config",content:"bad"}]});
+  const aliasEdit=await call(owner,"full.workspace.edit",{taskSessionId:mainId,operations:[{op:"create",relativePath:"outside-alias/escape.txt",content:"bad"}]});
+  assert.equal(aliasEdit.failed,1);
+  await assert.rejects(fs.access(path.join(home,"escape.txt")));
+  console.log("PASS scoped exact edits, create/no-clobber, stale replacement, ACL and junction denial");
   await fs.writeFile(path.join(isolatedRoot,".env"),"RELAY_FIXTURE_SENSITIVE_8118=true\n");
   const refreshed=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId});
   assert.equal(refreshed.published,true,JSON.stringify(refreshed));
@@ -216,8 +232,58 @@ try{
   assert.equal(ownMcp.error,false,JSON.stringify(ownMcp));assert.equal(ownMcp.payload.payload.result.session.taskSessionId,id);
   assert.equal((await mcp(reader.token,"full.session.snapshot",{taskSessionId:id})).error,true);
   console.log("PASS MCP full_session uses authenticated Worker principal");
+  let durableJobId=null,runningJobId=null;
+  if(raw.capabilities.includes("full.jobs")){
+    const command={taskSessionId:isolatedId,idempotencyKey:"native-exit",command:"Write-Output 'native-fixture'; [IO.File]::WriteAllText((Join-Path (Get-Location) 'job-marker.txt'),'owned'); exit 7",timeoutMs:10000};
+    const started=await call(owner,"full.job.start",command);
+    durableJobId=started.job.jobId;
+    const jobInput={taskSessionId:isolatedId,jobId:durableJobId};
+    const complete=await waitFor("native terminal exit",async()=>{
+      const value=await call(owner,"full.job.status",jobInput);
+      return value.job.state==="exited"&&!value.liveOwner?value:false;
+    });
+    assert.equal(complete.job.exitCode,7);assert.equal(complete.liveOwner,false);
+    const output=await call(owner,"full.job.read",jobInput);
+    assert.equal(output.outputAvailable,true);assert.ok(output.chunks.some(x=>x.text.includes("native-fixture")));
+    assert.equal(await fs.readFile(path.join(isolatedRoot,"job-marker.txt"),"utf8"),"owned");
+    await assert.rejects(fs.access(path.join(allowed,"job-marker.txt")));
+    assert.equal((await call(owner,"full.job.start",command)).job.jobId,durableJobId);
+    await denied(owner,"full.job.start",{...command,command:"Write-Output 'different'"});
+    await denied(reader.token,"full.job.status",jobInput);
+    await denied(reader.token,"full.job.read",jobInput);
+    await denied(reader.token,"full.job.cancel",jobInput);
+    const legacyJob=await direct(owner,{action:"terminal.start",command:"Start-Sleep -Seconds 15",cwd:allowed});
+    assert.ok(legacyJob.data.payload?.sessionId,JSON.stringify(legacyJob));
+    await denied(owner,"full.job.start",{...command,idempotencyKey:"legacy-conflict"});
+    const killed=await direct(owner,{action:"terminal.kill",sessionId:legacyJob.data.payload.sessionId});
+    assert.ok(killed.ok,JSON.stringify(killed));
+    await waitFor("legacy fixture stopped",async()=>{
+      const list=await direct(owner,{action:"terminal.list"});
+      return Array.isArray(list.data.payload)&&list.data.payload.every(s=>s.status!=="running");
+    });
+    const long=await call(owner,"full.job.start",{taskSessionId:isolatedId,idempotencyKey:"native-cancel",command:"Start-Sleep -Seconds 20",timeoutMs:25000});
+    runningJobId=long.job.jobId;
+    const deniedLegacy=await direct(owner,{action:"fs.write",path:path.join(allowed,"legacy-conflict.txt"),content:"bad"});
+    assert.equal(deniedLegacy.data.payload?.ok,false,JSON.stringify(deniedLegacy));
+    await assert.rejects(fs.access(path.join(allowed,"legacy-conflict.txt")));
+    console.log("PASS real native terminal launch, nonzero exit, scoped cwd, output, idempotency, ACL and legacy conflict guard");
+  }else await denied(owner,"full.job.start",{taskSessionId:isolatedId,idempotencyKey:"unsupported",command:"echo fixture"});
   const drain=await direct(owner,{action:"agent.lifecycle.drain"});
   assert.ok(drain.data.payload?.ok,JSON.stringify(drain));
+  if(runningJobId){
+    const blockedRestart=await direct(owner,{action:"agent.lifecycle.restart"});
+    assert.equal(blockedRestart.data.payload?.ok,false);
+    const cancelInput={taskSessionId:isolatedId,jobId:runningJobId};
+    const cancel=await call(owner,"full.job.cancel",cancelInput);
+    assert.equal(cancel.requested,true);assert.equal(cancel.stopConfirmed,false);
+    const stopped=await waitFor("native cancellation and durable release",async()=>{
+      const value=await call(owner,"full.job.status",cancelInput);
+      return value.job.state==="cancelled"&&!value.liveOwner?value:false;
+    });
+    assert.equal(stopped.job.stopReason,"cancelled");
+    assert.equal((await call(owner,"full.job.reconcile",cancelInput)).released,true);
+    console.log("PASS drain blocks restart until confirmed tree cancellation and durable claim release");
+  }
   const restart=await direct(owner,{action:"agent.lifecycle.restart"});
   assert.ok(restart.data.payload?.ok,JSON.stringify(restart));
   const restored=await waitFor("restarted Full session",async()=>{
@@ -232,7 +298,14 @@ try{
   assert.equal(afterRefresh.published,true);
   assert.ok(afterRefresh.baselineRevision.generation>impact.currentRevision.generation);
   assert.equal((await call(owner,"full.intelligence.context",{...contextInput,cursor:contextAck.cursor})).pack.mode,"full");
-  console.log("PASS real CLI restart, verified cache reactivation, durable SQLite and workspace continuity");
+  if(durableJobId){
+    const jobInput={taskSessionId:isolatedId,jobId:durableJobId};
+    assert.equal((await call(owner,"full.job.status",jobInput)).job.exitCode,7);
+    assert.equal((await call(owner,"full.job.read",jobInput)).outputAvailable,false);
+    const state=await call(owner,"full.session.snapshot",{taskSessionId:isolatedId});
+    assert.equal(state.claimSummary.unresolved,0);assert.equal(state.jobSummary.unresolved,0);
+  }
+  console.log("PASS real CLI restart, verified cache reactivation, durable SQLite, jobs and workspace continuity");
   console.log(JSON.stringify({ok:true,node:process.version,schema:raw.schema.writeVersion,artifactVersion:raw.version,fixtureTrust:true}));
 }catch(error){
   console.error("Runner log:",runnerLogs);console.error("Worker log:",workerLogs);throw error;

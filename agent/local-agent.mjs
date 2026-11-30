@@ -139,6 +139,18 @@ const heartbeatAckWatchdog = new HeartbeatAckWatchdog({
   },
 });
 
+// Legacy requests do not carry a task binding. While a Full terminal job
+// holds agent-wide effects, reject overlapping legacy mutations. Existing
+// legacy terminal sessions/batches must finish before a new owned job starts.
+let legacyEffectsInFlight=0;
+const LEGACY_EFFECTS=new Set(["fs.editMany","fs.write","fs.edit","fs.mkdir","fs.move","fs.delete","git.worktree.cleanup","process.kill",
+  "desktop.clipboard.write","desktop.window.focus","desktop.mouse.click_image","desktop.mouse.click","desktop.keyboard.input","desktop.step",
+  "terminal.exec","terminal.exec.compact","terminal.batch.start","terminal.batch.cancel","terminal.start","terminal.shell.start","terminal.write","terminal.kill"]);
+function legacyBusy(){
+  if(legacyEffectsInFlight)return true;
+  const observed=terminals.observability();
+  return observed.sessions.some(s=>s.status==="running")||observed.activeExecJobs>0||observed.queuedJobs>0;
+}
 function currentWorkSummary() {
   const work=summarizeAgentWork({
     terminal: terminals.observability(),
@@ -176,7 +188,7 @@ async function handlePayload(payload) {
   const action = String(payload.action ?? "");
   if (action === "full.invoke") {
     if (stopping || reauthorizationRequired || !fullRuntime?.available) return fullUnavailable();
-    const gate=lifecycle.guard(action);
+    const gate=lifecycle.guard(String(payload.operation??action));
     if(gate)return gate;
     return fullRuntime.dispatch(payload);
   }
@@ -587,7 +599,11 @@ function connect() {
         scheduleMeta = { ...scheduleMeta, ...meta };
         const handlerStartedAt = Date.now();
         try {
-          return await handlePayload(message.payload);
+          const effect=!!fullRuntime&&LEGACY_EFFECTS.has(action);
+          if(effect&&fullRuntime.blocksLegacyEffects())return {ok:false,error:"full_scoped_effect_active"};
+          if(effect)legacyEffectsInFlight++;
+          try{return await handlePayload(message.payload);}
+          finally{if(effect)legacyEffectsInFlight--;}
         } finally {
           handlerDurationMs = Math.max(0, Date.now() - handlerStartedAt);
         }
@@ -770,7 +786,7 @@ if(fullBootstrap){
   process.on("message",message=>{if(message?.type==="chat-relay-runner"&&message.command==="shutdown")shutdown("runner_shutdown");});
   process.once("disconnect",()=>shutdown("runner_disconnected"));
   try {
-    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),scheduler,terminalEnabled},onUnavailable:()=>{
+    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),files,scheduler,terminalEnabled,legacyBusy},onUnavailable:()=>{
       if(!fullRuntime||stopping||reauthorizationRequired)return;
       plainError("Full host became unavailable; scoped calls fail closed. No implicit Lite fallback.");
       shutdown("full_host_unavailable");

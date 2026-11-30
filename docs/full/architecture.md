@@ -7,9 +7,12 @@ distribution, digest verification, archive extraction and schema migration.
 Do not advertise any capability until its live provider is ready. In this
 integrated candidate, `remote --full --headless` supports explicitly configured
 verified artifacts, authenticated session/task metadata, isolated Git provisioning,
-read-only workspace access and observed code intelligence/context. Unimplemented
-scoped file mutations, terminal/job effects and GUI activation still fail closed;
-REL-60 owns trusted effect adapters.
+bounded workspace reads, exact file edits and observed code intelligence/context.
+Windows native terminal jobs use an authenticated, durable job journal and a
+verified Job Object provider. Unsupported providers and GUI activation fail
+closed; REL-60 owns trusted effect adapters. Arbitrary shell commands are not
+filesystem-sandboxed: their agent-wide exclusive effect claim serializes Full
+workspace operations and blocks known conflicting legacy effects.
 No change to the existing agent protocol version or cloud connection.
 
 ## Identity and authority

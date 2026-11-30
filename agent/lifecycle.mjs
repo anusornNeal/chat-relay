@@ -34,6 +34,10 @@ const ALLOWED_WHILE_DRAINING = new Set([
   "terminal.kill",
   "terminal.list",
   "terminal.observability",
+  "full.job.status",
+  "full.job.read",
+  "full.job.cancel",
+  "full.job.reconcile",
 ]);
 
 const ALLOWED_WHILE_FINALIZING = new Set([

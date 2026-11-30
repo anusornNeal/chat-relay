@@ -57,7 +57,7 @@ jobs:
         run: |
           binary=apps/full-desktop/src-tauri/target/release/chat-relay-full-desktop
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
-          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs
+          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs test/full-resources/native-job.test.mjs
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode headless
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode gui --binary "$binary"
           for dir in full-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done
@@ -80,6 +80,8 @@ jobs:
           node-version: '24.22.1'
           cache: npm
       - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Windows'
       - name: Build and exercise supervised headless candidate on loopback
         shell: bash
         run: |

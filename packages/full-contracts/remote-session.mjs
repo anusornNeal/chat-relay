@@ -6,6 +6,7 @@ const id=value=>typeof value==="string"&&ID.test(value);
 const record=value=>value!==null&&typeof value==="object"&&!Array.isArray(value);
 const require=(condition,code)=>{if(!condition)throw new FullContractError(code);};
 const exact=(value,fields)=>record(value)&&Object.keys(value).every(key=>fields.includes(key));
+const relativePath=relative=>typeof relative==="string"&&relative.length>0&&relative.length<=512&&relative.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&![".git",".workspace"].includes(part.toLowerCase())&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
 const descriptors={
   "full.session.ensure":{fields:["intent","taskSessionId","idempotencyKey","title","projectKey"],write:true},
   "full.session.list":{fields:["after","limit"]},
@@ -18,22 +19,32 @@ const descriptors={
   "full.task.status":{fields:["taskSessionId","expectedRevision","status"],session:true,write:true},
   "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath","baseRef"],session:true,write:true},
   "full.workspace.read":{fields:["taskSessionId","relativePath"],session:true},
+  "full.workspace.edit":{fields:["taskSessionId","operations"],session:true,write:true},
   "full.intelligence.refresh":{fields:["taskSessionId"],session:true,write:true},
   "full.intelligence.search":{fields:["taskSessionId","query","limit","cursor"],session:true},
   "full.intelligence.symbols":{fields:["taskSessionId","query","limit","cursor"],session:true},
   "full.intelligence.dependencies":{fields:["taskSessionId","files","direction","depth"],session:true},
   "full.intelligence.impact":{fields:["taskSessionId","baseGeneration","proposedPaths","proposedSymbolIds","mandatoryChecks"],session:true},
   "full.intelligence.context":{fields:["taskSessionId","consumerId","phase","query","budgetBytes","requirements","learn","cursor","refresh"],session:true},
-  "full.intelligence.acknowledge":{fields:["taskSessionId","consumerId","deliveryId"],session:true}
+  "full.intelligence.acknowledge":{fields:["taskSessionId","consumerId","deliveryId"],session:true},
+  "full.job.start":{fields:["taskSessionId","idempotencyKey","command","timeoutMs"],session:true,terminal:true,write:true},
+  "full.job.status":{fields:["taskSessionId","jobId"],session:true},
+  "full.job.read":{fields:["taskSessionId","jobId","afterSeq"],session:true,terminal:true},
+  "full.job.cancel":{fields:["taskSessionId","jobId"],session:true,terminal:true,write:true},
+  "full.job.reconcile":{fields:["taskSessionId","jobId"],session:true,terminal:true,write:true}
 };
 export const REMOTE_FULL_OPERATIONS=Object.freeze(Object.keys(descriptors));
 export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.session.")||op.startsWith("full.task.")));
 export const REMOTE_WORKSPACE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.workspace.")));
 export const REMOTE_INTELLIGENCE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.intelligence.")));
+export const REMOTE_JOB_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.job.")));
+export const JOB_BROKER_OPERATION="full.internal.jobs.run";
+export const RESOURCE_HEALTH_OPERATION="full.internal.resources.health";
 export const INTELLIGENCE_BROKER_OPERATION="full.internal.intelligence.run";
 export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace.snapshot","full.internal.workspace.set"]);
+export const EDIT_BROKER_OPERATION="full.internal.workspace.edit";
 export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.intelligence"]);
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.jobs"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
  * an evidence producer, an arbitrary absolute read target or host capability. */
@@ -66,7 +77,17 @@ export function parseRemoteFullRequest(value){
     }else require(!has("repoPath")&&!has("sharedPath")&&!has("baseRef")&&(!has("mode")||input.mode==="none"),"full_invalid_workspace_mode");
   }
   if(operation==="full.workspace.read"){
-    require(typeof input.relativePath==="string"&&input.relativePath.length>0&&input.relativePath.length<=512&&input.relativePath.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&![".git",".workspace"].includes(part.toLowerCase())&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)),"full_invalid_resource_path");
+    require(relativePath(input.relativePath),"full_invalid_resource_path");
+  }
+  if(operation==="full.workspace.edit"){
+    const ops=input.operations;
+    require(Array.isArray(ops)&&ops.length>=1&&ops.length<=8,"full_invalid_edit_batch");
+    for(const op of ops){
+      require(record(op)&&relativePath(op.relativePath),"full_invalid_resource_path");
+      if(op.op==="create")require(exact(op,["op","relativePath","content"])&&typeof op.content==="string"&&op.content.isWellFormed()&&!op.content.includes("\u0000"),"full_invalid_edit_batch");
+      else require(op.op==="edit"&&exact(op,["op","relativePath","edits"])&&Array.isArray(op.edits)&&op.edits.length>=1&&op.edits.length<=20&&op.edits.every(e=>exact(e,["oldText","newText","expectedReplacements"])&&typeof e.oldText==="string"&&e.oldText.length>0&&e.oldText.isWellFormed()&&typeof e.newText==="string"&&e.newText.isWellFormed()&&!e.oldText.includes("\u0000")&&!e.newText.includes("\u0000")&&(e.expectedReplacements===undefined||Number.isSafeInteger(e.expectedReplacements)&&e.expectedReplacements>=1&&e.expectedReplacements<=100)),"full_invalid_edit_batch");
+    }
+    require(new TextEncoder().encode(JSON.stringify(ops)).byteLength<=44000,"full_frame_too_large");
   }
   if(operation==="full.intelligence.search"||operation==="full.intelligence.symbols"){
     require(typeof input.query==="string"&&input.query.trim().length>0&&input.query.length<=(operation.endsWith("symbols")?128:256),"full_invalid_index_query");
@@ -85,9 +106,17 @@ export function parseRemoteFullRequest(value){
   if(operation==="full.intelligence.context"||operation==="full.intelligence.acknowledge")require(id(input.consumerId),"full_invalid_identifier");
   if(operation==="full.intelligence.context")require(input.budgetBytes===undefined||Number.isSafeInteger(input.budgetBytes)&&input.budgetBytes>=4096&&input.budgetBytes<=32000,"full_context_invalid_budget_or_query");
   if(operation==="full.intelligence.acknowledge")require(id(input.deliveryId),"full_invalid_identifier");
+  if(operation==="full.job.start"){
+    require(id(input.idempotencyKey)&&typeof input.command==="string"&&input.command.trim().length>0&&input.command.length<=4000&&!input.command.includes("\u0000"),"full_invalid_job_request");
+    input.timeoutMs=input.timeoutMs===undefined?120000:input.timeoutMs;
+    require(Number.isSafeInteger(input.timeoutMs)&&input.timeoutMs>=1000&&input.timeoutMs<=1800000,"full_invalid_timeout");
+  }else if(REMOTE_JOB_OPERATIONS.includes(operation)){
+    require(id(input.jobId),"full_invalid_job");
+    if(operation==="full.job.read")require(input.afterSeq===undefined||Number.isSafeInteger(input.afterSeq)&&input.afterSeq>=0,"full_invalid_cursor");
+  }
   let encoded;try{encoded=JSON.stringify(input);}catch{throw new FullContractError("full_invalid_remote_input");}
   require(typeof encoded==="string"&&new TextEncoder().encode(encoded).byteLength<=FULL_LIMITS.frameBytes-4096,"full_frame_too_large");
-  return {operation,input:JSON.parse(encoded),requiredScopes:operation==="full.workspace.ensure"&&input.mode==="isolated"?["read","write","terminal"]:descriptor.write?["read","write"]:["read"]};
+  return {operation,input:JSON.parse(encoded),requiredScopes:operation==="full.workspace.ensure"&&input.mode==="isolated"?["read","write","terminal"]:["read",...(descriptor.write?["write"]:[]),...(descriptor.terminal?["terminal"]:[])]};
 }
 /** Trusted Worker only, AFTER selecting an explicit agent and checking all
  * required ACL scopes. The public /relay route never accepts full.invoke. */

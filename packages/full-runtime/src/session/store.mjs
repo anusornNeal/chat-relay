@@ -245,12 +245,7 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return {acknowledged:true,revision:value};
     });
   }
-  function setClaim({principal,taskSessionId,claim}){
-    const value=asContract(validateResourceClaim,claim);
-    requireStore(value.taskSessionId===taskSessionId,"full_unauthorized");
-    return write(()=>{
-      const row=owned(principal,taskSessionId,"write");
-      requireStore(!closed(row.status),"full_session_terminal");
+  function putClaim(row,value){
       const old=db.prepare("SELECT value FROM claims WHERE resource_id=? AND session_id=?").get(value.resourceId,row.id);
       if(old){
         const before=parse(old.value);
@@ -269,6 +264,75 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       requireStore(old||db.prepare("SELECT count(*) n FROM claims WHERE session_id=?").get(row.id).n<LIMITS.claims,"full_claim_limit");
       db.prepare("INSERT INTO claims(resource_id,session_id,value) VALUES(?,?,?) ON CONFLICT(resource_id,session_id) DO UPDATE SET value=excluded.value").run(value.resourceId,row.id,json(value));
       return {acknowledged:true,claim:value};
+  }
+  function setClaim({principal,taskSessionId,claim}){
+    const value=asContract(validateResourceClaim,claim);
+    requireStore(value.taskSessionId===taskSessionId,"full_unauthorized");
+    return write(()=>{const row=owned(principal,taskSessionId,"write");
+      requireStore(!closed(row.status),"full_session_terminal");
+      return putClaim(row,value);
+    });
+  }
+  function unresolvedResources(){
+    return read(()=>({unresolved:db.prepare("SELECT count(*) n FROM claims WHERE json_extract(value,'$.state')<>'released'").get().n}));
+  }
+  // Only the inherited, trusted Core broker calls these methods. The accepted
+  // job and ALL resource claims commit together, before a process can launch.
+  function lookupOwnedJob({principal,taskSessionId,jobId}){
+    return read(()=>{const row=owned(principal,taskSessionId);
+      const entry=db.prepare("SELECT value FROM jobs WHERE job_id=? AND session_id=?").get(id(jobId),row.id);
+      return entry?parse(entry.value):null;
+    });
+  }
+  function reserveOwnedJob({principal,taskSessionId,workspaceId,jobId,attemptId,requestFingerprint,claims}){
+    const value=asContract(newJob,{jobId,attemptId,ownerEpoch});
+    requireStore(typeof requestFingerprint==="string"&&/^[a-f0-9]{64}$/.test(requestFingerprint),"full_invalid_job_request");
+    requireStore(Array.isArray(claims)&&claims.length>0&&claims.length<=16,"full_invalid_claims");
+    const normalized=claims.map(claim=>asContract(validateResourceClaim,claim));
+    requireStore(new Set(normalized.map(c=>c.resourceId)).size===normalized.length&&normalized.every(c=>c.taskSessionId===taskSessionId&&c.attemptId===attemptId&&c.ownerEpoch===ownerEpoch&&c.state==="reserved"),"full_invalid_claims");
+    return write(()=>{
+      const row=owned(principal,taskSessionId,"terminal");scopePrincipal(principal,"write");
+      const old=db.prepare("SELECT session_id,value FROM jobs WHERE job_id=?").get(jobId);
+      if(old){const previous=parse(old.value);
+        requireStore(old.session_id===row.id&&previous.requestFingerprint===requestFingerprint,"full_idempotency_conflict");
+        return {acknowledged:true,disposition:"retry",job:previous};
+      }
+      requireStore(!closed(row.status),"full_session_terminal");
+      const binding=db.prepare("SELECT value FROM workspaces WHERE session_id=?").get(row.id);
+      requireStore(binding&&parse(binding.value).workspaceId===workspaceId&&parse(binding.value).state==="ready","full_workspace_not_ready");
+      requireStore(db.prepare("SELECT count(*) n FROM jobs WHERE session_id=?").get(row.id).n<LIMITS.jobs,"full_job_limit");
+      for(const claim of normalized)putClaim(row,claim);
+      const job={...value,requestFingerprint};
+      db.prepare("INSERT INTO jobs(job_id,session_id,value) VALUES(?,?,?)").run(jobId,row.id,json(job));
+      return {acknowledged:true,disposition:"accepted",job};
+    });
+  }
+  function finishOwnedJob({principal,taskSessionId,jobId,event}){
+    return write(()=>{
+      const row=owned(principal,taskSessionId,"terminal");scopePrincipal(principal,"write");
+      const previous=jobRow(principal,taskSessionId,jobId,"terminal");
+      requireStore(previous.requestFingerprint&&previous.ownerEpoch===ownerEpoch,"full_job_owner_mismatch");
+      requireStore(["exited","cancelled","outcome-unknown"].includes(event?.state),"full_invalid_job_outcome");
+      const claims=db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id).map(x=>parse(x.value))
+        .filter(c=>c.attemptId===previous.attemptId&&c.ownerEpoch===previous.ownerEpoch);
+      requireStore(claims.length>0,"full_claim_not_active");
+      // A lost finish ACK is reconciled from already committed terminal data,
+      // never by replaying an OS action.
+      if(["exited","cancelled"].includes(previous.state)){
+        requireStore(event.jobId===previous.jobId&&event.attemptId===previous.attemptId&&event.ownerEpoch===previous.ownerEpoch&&event.state===previous.state&&
+          (previous.state==="exited"?previous.exitCode===event.exitCode:event.stopConfirmed===true&&previous.stopReason===event.stopReason)&&claims.every(c=>c.state==="released"),"full_job_outcome_conflict");
+        return {acknowledged:true,job:previous,released:true};
+      }
+      const next=applyJobEvent(previous,event);
+      requireStore(next!==previous,"full_invalid_job_event");
+      const terminal=["exited","cancelled"].includes(next.state);
+      if(next.state==="cancelled"){
+        requireStore(["cancelled","timed-out"].includes(event.stopReason),"full_invalid_job_outcome");
+        next.stopReason=event.stopReason;
+      }
+      for(const claim of claims)putClaim(row,{...claim,state:terminal?"released":"quarantined"});
+      db.prepare("UPDATE jobs SET value=? WHERE job_id=? AND session_id=?").run(json(next),jobId,row.id);
+      return {acknowledged:true,job:next,released:terminal};
     });
   }
   function registerJob({principal,taskSessionId,jobId,attemptId,ownerEpoch:jobEpoch}){
@@ -400,5 +464,5 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     try{transaction(db,()=>{guard();reconcileUncertain(db);db.prepare("UPDATE store_owner SET epoch=NULL WHERE id=1").run();});}
     finally{disposed=true;db.close();}
   }
-  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
+  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,unresolvedResources,lookupOwnedJob,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
 }
