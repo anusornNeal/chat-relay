@@ -1,31 +1,14 @@
 import fs from "node:fs/promises";
-import {constants} from "node:fs";
 import path from "node:path";
 import {createHash,randomUUID} from "node:crypto";
 import {configDir} from "./config.mjs";
 import {getAgentVersion} from "../agent/protocol.mjs";
-import {resolveFullMod} from "./mod-loader.mjs";
-import {releaseSourceUrl,fetchFullRelease} from "./full-release-source.mjs";
-import {ModError,MAX_ARTIFACT_BYTES,MAX_MANIFEST_BYTES} from "./mod-manifest.mjs";
-import {REMOTE_FULL_CAPABILITIES} from "../packages/full-contracts/remote-session.mjs";
+import {prepareFullArtifact} from "./full-prepare.mjs";
+import {regularFile,readBounded} from "./full-release-files.mjs";
+import {releaseSourceUrl} from "./full-release-source.mjs";
+import {ModError,MAX_MANIFEST_BYTES} from "./mod-manifest.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new ModError(code);};
-async function regularFile(file,max){
-  const stat=await fs.lstat(file);
-  require(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<=max,"full_unsafe_release_file");
-  return stat;
-}
-async function readBounded(file,max){
-  await regularFile(file,max);
-  const handle=await fs.open(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
-  try{
-    const stat=await handle.stat();require(stat.isFile()&&stat.size<=max,"full_unsafe_release_file");
-    const bytes=Buffer.alloc(stat.size+1);let used=0;
-    while(used<bytes.length){const {bytesRead}=await handle.read(bytes,used,bytes.length-used,null);if(!bytesRead)break;used+=bytesRead;}
-    require(used===stat.size,"full_unsafe_release_file");
-    return bytes.subarray(0,used);
-  }finally{await handle.close();}
-}
 export function supportedFullNode(version=process.versions.node){
   const match=/^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   if(!match)return false;
@@ -50,20 +33,6 @@ export async function readFullReleaseSettings({home=configDir(),headless=true}={
   const sourceUrl=headless?raw.sourceUrl:raw.guiSourceUrl??(raw.guiSourceDirectory?undefined:raw.sourceUrl);
   require(!(sourceDirectory&&sourceUrl),"full_invalid_release_configuration");
   return {headless,requestedVersion,trustedKeys:new Map(entries),sourceDirectory,sourceUrl};
-}
-async function* artifactBytes(file,signal){
-  await regularFile(file,MAX_ARTIFACT_BYTES);
-  const handle=await fs.open(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
-  try{
-    const stat=await handle.stat();require(stat.isFile()&&stat.size<=MAX_ARTIFACT_BYTES,"full_unsafe_release_file");
-    for await(const chunk of handle.createReadStream({autoClose:false,signal}))yield chunk;
-  }finally{await handle.close();}
-}
-async function localRelease(directory,signal){
-  const stat=await fs.lstat(directory);require(stat.isDirectory()&&!stat.isSymbolicLink(),"full_unsafe_release_file");
-  const root=await fs.realpath(directory);
-  const envelope=JSON.parse((await readBounded(path.join(root,"manifest.json"),MAX_MANIFEST_BYTES*2)).toString("utf8"));
-  return {envelope,artifact:artifactBytes(path.join(root,"artifact.tar"),signal)};
 }
 export function fullStateDirectory(home,{relayUrl,agentId}){
   require(typeof relayUrl==="string"&&typeof agentId==="string"&&/^[a-z0-9_-]{1,64}$/.test(agentId),"full_invalid_host_configuration");
@@ -105,15 +74,13 @@ export function localFullPrincipal(config,authentication){
   require(scopes.includes("read"),"full_unauthorized");
   return {accountId,agentId:config.agentId,scopes};
 }
-export async function prepareFullLaunch({settings,config,principal,home=configDir(),nodeVersion=process.versions.node,coreVersion=getAgentVersion()}){
+export async function prepareFullLaunch({settings,config,principal,home=configDir(),nodeVersion=process.versions.node,coreVersion=getAgentVersion(),signal}){
   require(supportedFullNode(nodeVersion),"full_node_unsupported");
-  const sessionDirectory=fullStateDirectory(home,config);
-  const schemaVersion=await inspectFullSchema(sessionDirectory);
-  const result=await resolveFullMod({full:true,cacheRoot:path.resolve(home,"full-cache"),requestedVersion:settings.requestedVersion,coreVersion,platform:process.platform,arch:process.arch,schemaVersion,trustedKeys:settings.trustedKeys,supportedCapabilities:[...REMOTE_FULL_CAPABILITIES],...(settings.sourceDirectory?{provider:({signal})=>localRelease(settings.sourceDirectory,signal)}:settings.sourceUrl?{provider:({signal})=>fetchFullRelease(settings.sourceUrl,signal)}:{})});
-  require(result.ok,result.reason??"full_unavailable");
-  const artifact=result.artifact;
-  require(artifact.capabilities.includes("full.sessions"),"full_capability_unavailable");
   const headless=settings.headless!==false;
   if(!headless)require(principal?.agentId===config.agentId&&principal.scopes?.includes("read"),"full_unauthorized");
+  const sessionDirectory=fullStateDirectory(home,config);
+  const schemaVersion=await inspectFullSchema(sessionDirectory);
+  const artifact=await prepareFullArtifact({settings,cacheRoot:path.resolve(home,"full-cache"),schemaVersion,coreVersion,signal});
+  require(artifact.capabilities.includes("full.sessions"),"full_capability_unavailable");
   return {headless,coreRunnerId:randomUUID(),sessionDirectory,...(!headless?{localPrincipal:principal}:{}),artifact:{artifactId:artifact.artifactId,executablePath:artifact.executablePath,capabilities:[...artifact.capabilities]}};
 }

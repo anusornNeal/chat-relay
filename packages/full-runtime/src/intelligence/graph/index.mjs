@@ -13,15 +13,23 @@ const evidence=(file,ref)=>({path:file.path,fingerprint:file.fingerprint,line:re
 const order=(a,b)=>a<b?-1:a>b?1:0;
 function createParser({timeoutMs=5000,signal}={}){
   const worker=new Worker(new URL("./worker.mjs",import.meta.url),{resourceLimits:{maxOldGenerationSizeMb:128,stackSizeMb:4}});
-  let seq=0,pending=null,closed=false;
+  let seq=0,pending=null,closed=false,termination=null;
   function finish(error,result){if(!pending)return;const p=pending;pending=null;clearTimeout(p.timer);error?p.reject(error):p.resolve(result);}
-  const abort=()=>{finish(Error("full_graph_cancelled"));void close();};
-  async function close(){signal?.removeEventListener("abort",abort);if(closed)return;closed=true;finish(Error("full_graph_parser_closed"));await worker.terminate();}
+  const abort=()=>{finish(Error("full_graph_cancelled"));void close().catch(()=>{});};
+  function close(){
+    if(termination)return termination;
+    signal?.removeEventListener("abort",abort);
+    if(closed)return termination=Promise.resolve();
+    closed=true;finish(Error("full_graph_parser_closed"));
+    // Abort/timeout and the build finalizer must await the same observed stop.
+    // Defer the native call so even a synchronous failure remains shared.
+    return termination=Promise.resolve().then(()=>worker.terminate());
+  }
   worker.on("error",()=>finish(Error("full_graph_parser_failed")));
   worker.on("exit",()=>{closed=true;signal?.removeEventListener("abort",abort);finish(Error("full_graph_parser_exited"));});
   worker.on("message",message=>{if(pending?.id===message.requestId)finish(message.error?Error(message.error):null,message.results);});
   signal?.addEventListener("abort",abort,{once:true});
-  return {parse(files){if(closed||signal?.aborted)return Promise.reject(Error("full_graph_cancelled"));assert(!pending,"full_graph_parser_busy");return new Promise((resolve,reject)=>{const requestId=++seq;pending={id:requestId,resolve,reject,timer:setTimeout(()=>{finish(Error("full_graph_parser_timeout"));void close();},timeoutMs)};try{worker.postMessage({requestId,files});}catch{finish(Error("full_graph_parser_failed"));}});},close};
+  return {parse(files){if(closed||signal?.aborted)return Promise.reject(Error("full_graph_cancelled"));assert(!pending,"full_graph_parser_busy");return new Promise((resolve,reject)=>{const requestId=++seq;pending={id:requestId,resolve,reject,timer:setTimeout(()=>{finish(Error("full_graph_parser_timeout"));void close().catch(()=>{});},timeoutMs)};try{worker.postMessage({requestId,files});}catch{finish(Error("full_graph_parser_failed"));}});},close};
 }
 function resolveRelative(source,spec,files){
   if(typeof spec!=="string"||!spec.startsWith("."))return [];

@@ -75,8 +75,22 @@ delete env.CHAT_RELAY_FULL_BOOTSTRAP;
 process.env.TEST_ADMIN_TOKEN="test-admin";
 let worker,runner,dbFile,report,clean=true;
 let measuredIdentities=[],workerIdentities=[],managedRootIdentity=null,workerRootIdentity=null;
-const cleanup={managedRunners:0,storeOwnersReleased:0,remainingManagedProcesses:0,unknownManagedProcesses:0,workerStopped:false,remainingWorkerProcesses:null,unknownWorkerProcesses:null,fixtureRemoved:false,managedFallback:null,workerStop:null};
+const cleanup={managedRunners:0,storeOwnersReleased:0,remainingManagedProcesses:0,unknownManagedProcesses:0,workerStopped:false,remainingWorkerProcesses:null,unknownWorkerProcesses:null,fixtureRemoved:false,managedFallback:null,workerStop:null,managedStops:[]};
 const rows=[];
+let currentStep="fixture-setup",currentVariant=null,currentLaunch=null,lastRefresh=null,measurementFailed=false;
+const safeCode=value=>typeof value==="string"&&/^[A-Za-z0-9_.:-]{1,128}$/.test(value)?value:null;
+function refreshEvidence(value,depth=0){
+  if(value===null||typeof value==="boolean"||typeof value==="number"&&Number.isFinite(value))return value;
+  if(typeof value==="string")return safeCode(value)??"[redacted]";
+  if(Array.isArray(value))return {omittedArrayItems:value.length};
+  if(!value||typeof value!=="object"||depth>=4)return "[omitted]";
+  const allowed=new Set(["published","error","reason","code","state","coverage","generation","sourceGeneration","files","graph","revision","baselineRevision","stats","counts","scanned","indexed","reused","parsedFiles","symbols","edges","unsupported","parsed","omitted","read","whole","skipped","bytes","fileCount","symbolCount","edgeCount","durationMs","cancelled","limited","truncated","fingerprint","freshness","maxFiles","maxBytes","timeoutMs"]);
+  const out={};for(const [key,item] of Object.entries(value))if(allowed.has(key))out[key]=refreshEvidence(item,depth+1);
+  if(depth===0&&JSON.stringify(out).length>4096)return {evidenceTruncated:true,published:typeof value.published==="boolean"?value.published:null,
+    files:{published:typeof value.files?.published==="boolean"?value.files.published:null,error:safeCode(value.files?.error),code:safeCode(value.files?.error?.code)},
+    graph:{published:typeof value.graph?.published==="boolean"?value.graph.published:null,error:safeCode(value.graph?.error),code:safeCode(value.graph?.error?.code)}};
+  return out;
+}
 const {privateKey,publicKey}=generateKeyPairSync("ed25519");
 const trustedKeys={fixture:publicKey.export({type:"spki",format:"pem"})};
 async function signedFixture(directory,expectedMode){
@@ -89,9 +103,17 @@ async function signedFixture(directory,expectedMode){
   return {raw,source,archiveSha256:createHash("sha256").update(await fs.readFile(path.join(directory,"artifact.tar"))).digest("hex")};
 }
 async function stopRunner(){
-  const exiting=runner,hadStore=!!dbFile;
-  let storeOwnerReleased=null;
+  const exiting=runner,hadStore=!!dbFile,wasMeasured=measuredIdentities.length>0;
+  let storeOwnerReleased=null,identityObservationError=null;
   if(exiting){
+    if(alive(exiting))try{
+      const beforeStop=await processTreeSnapshot(exiting.pid);
+      const rootIdentity=beforeStop.processes.find(row=>row.pid===exiting.pid);
+      assert.ok(rootIdentity?.birth,"managed pre-stop root identity required");
+      if(managedRootIdentity)assert.equal(rootIdentity.birth,managedRootIdentity.birth,"managed root changed before stop");
+      managedRootIdentity={pid:rootIdentity.pid,birth:rootIdentity.birth};
+      measuredIdentities=[...new Map([...measuredIdentities,...beforeStop.processes.map(({pid,birth})=>({pid,birth}))].map(row=>[row.pid+":"+row.birth,row])).values()];
+    }catch(error){clean=false;identityObservationError=safeCode(error.code)??"pre-stop-identity-observation-failed";}
     if(alive(exiting)){
       if(exiting.connected)exiting.disconnect();else exiting.kill("SIGTERM");
       await waitFor("managed CLI exit",()=>!alive(exiting),25000);
@@ -108,7 +130,7 @@ async function stopRunner(){
       storeOwnerReleased=true;
     }catch(error){if(error.code!=="ENOENT")throw error;storeOwnerReleased=false;}
   }
-  if(exiting&&hadStore&&measuredIdentities.length)assert.equal(storeOwnerReleased,true,"measured Full store owner release must be observed");
+  if(exiting&&hadStore&&wasMeasured)assert.equal(storeOwnerReleased,true,"measured Full store owner release must be observed");
   let processCheck=null;
   if(exiting&&measuredIdentities.length){
     processCheck=await remainingProcessIdentities(measuredIdentities);
@@ -116,7 +138,9 @@ async function stopRunner(){
     assert.equal(processCheck.remaining.length,0,"owned managed child survived CLI shutdown");
     assert.equal(processCheck.unknown.length,0,"managed child shutdown identity could not be confirmed");
   }
-  const result=exiting?{cliExitCode:exiting.exitCode,storeOwnerReleased,remainingProcesses:processCheck?.remaining.length??null,unknownProcessIdentities:processCheck?.unknown.length??null}:null;
+  const result=exiting?{cliExitCode:exiting.exitCode,storeOwnerReleased,capturedIdentities:measuredIdentities.length,identityObservationError,remainingProcesses:processCheck?.remaining.length??null,unknownProcessIdentities:processCheck?.unknown.length??null}:null;
+  if(result)cleanup.managedStops.push({variant:currentVariant,launch:currentLaunch,...result});
+  if(exiting)assert.ok(!identityObservationError&&measuredIdentities.length>0,"managed shutdown identity observation incomplete");
   if(exiting){cleanup.managedRunners++;if(storeOwnerReleased)cleanup.storeOwnersReleased++;}
   runner=null;dbFile=null;measuredIdentities=[];managedRootIdentity=null;
   return result;
@@ -153,11 +177,12 @@ try{
       const response=await fetch(base+"/relay?agentId="+agentId,{method:"POST",headers:{authorization:"Bearer "+creds.userToken,"content-type":"application/json"},
         body:JSON.stringify({payload}),signal:AbortSignal.timeout(20000)});
       const data=await response.json();
-      if(!response.ok||data.payload?.ok===false)throw new Error("fixture request failed: "+(data.payload?.error??response.status));
+      if(!response.ok||data.payload?.ok===false)throw Object.assign(new Error("fixture request failed"),{code:safeCode(data.payload?.error)??safeCode(data.payload?.error?.code)??("fixture_http_"+response.status)});
       return data.payload;
     };
     const full=async(action,input)=>(await direct({action,input})).result;
     for(const launch of ["initial-install","verified-cache"]){
+      currentVariant=spec.label;currentLaunch=launch;currentStep="runner-start";lastRefresh=null;
       dbFile=spec.kind==="lite"?null:path.join(fullStateDirectory(home,config),"sessions.sqlite");
       const started=performance.now();
       runner=spawn(process.execPath,[entry,"remote",...(spec.kind==="lite"?[]:["--full"]),...(spec.kind==="headless"?["--headless"]:[]),"--plain"],
@@ -173,17 +198,24 @@ try{
         return observedGui(await processTreeSnapshot(runner.pid),{wait:true});
       },15000):null;
       const startupMs=performance.now()-started;
+      currentStep="session-ensure";
       let taskSessionId;
       if(spec.kind!=="lite"){
         const ensured=await full("full.session.ensure",{intent:"create",idempotencyKey:"benchmark",title:"Performance fixture"});
         taskSessionId=ensured.session.taskSessionId;
+        currentStep="workspace-ensure";
         await full("full.workspace.ensure",{taskSessionId,kind:"git",mode:"main",repoPath:allowed});
+        currentStep="intelligence-refresh";
         const indexed=await full("full.intelligence.refresh",{taskSessionId});
-        assert.equal(indexed.published,true);
+        lastRefresh=refreshEvidence(indexed);
+        assert.equal(indexed.published,true,"fixture refresh did not publish");
+        currentStep="diagnostics-mode";
         await full("full.diagnostics.mode",{taskSessionId,mode:spec.mode,confirmed:true,durationMs:1800000});
       }
+      currentStep="tool-warmup";
       // Warm each actual route before the measured sample window.
       for(let i=0;i<5;i++)await direct({action:"fs.stat",path:path.join(allowed,"source-0.ts")});
+      currentStep="tool-samples";
       const toolMs=[],scopedMs=[];
       for(let i=0;i<samples;i++){
         let at=performance.now();await direct({action:"fs.stat",path:path.join(allowed,"source-0.ts")});toolMs.push(performance.now()-at);
@@ -191,7 +223,9 @@ try{
           at=performance.now();await full("full.workspace.read",{taskSessionId,relativePath:"source-0.ts"});scopedMs.push(performance.now()-at);
         }
       }
+      currentStep="diagnostics-snapshot";
       const state=taskSessionId?await full("full.diagnostics.snapshot",{taskSessionId}):null;
+      currentStep="idle-measurement";
       const beforeIdle=await processTreeSnapshot(runner.pid);
       if(guiIdentity)observedGui(beforeIdle,{expected:guiIdentity});
       await delay(idleMs);
@@ -202,14 +236,17 @@ try{
       if(guiIdentity)observedGui(afterIdle,{expected:guiIdentity});
       const idle={source:afterIdle.source,...compareProcessSnapshots(beforeIdle,afterIdle)};
       const row={variant:spec.label,kind:spec.kind,mode:spec.mode,launch,startupMs,idle,
+        processSnapshots:{before:beforeIdle,after:afterIdle},refresh:lastRefresh,
         managedProcesses:afterIdle.processes.map(({pid,ppid,birth,imageName})=>({pid,parentPid:ppid,birth,...(imageName?{imageName}:{})})),
         sameLegacyTool:{action:"fs.stat",milliseconds:distribution(toolMs)},scopedFullRead:{milliseconds:distribution(scopedMs)},
         eventProcessing:state?.activity?.instrumentation??null,fixture:{sourceFiles:64,indexed:spec.kind!=="lite"},
         guiVerification:guiIdentity?{status:"same-live-GUI-at-readiness-and-both-idle-boundaries",...guiIdentity,visualCorrectness:"separate-QA"}:"not-requested"};
       rows.push(row);console.log(JSON.stringify({progress:spec.label,launch,startupMs,idleRssBytes:idle.maxObservedRssBytes,idleCpuPercent:idle.cpuPercent,toolP95Ms:row.sameLegacyTool.milliseconds.p95}));
+      currentStep="shutdown";
       row.shutdown=await stopRunner();
     }
   }
+  currentStep="budget-evaluation";
   const finite=values=>values.filter(value=>Number.isFinite(value));
   const budgets=[];
   for(const row of rows.filter(value=>value.kind!=="lite")){
@@ -243,8 +280,9 @@ try{
       ...(gui?[]:["No GUI candidate was supplied; GUI process-tree budgets are unmeasured."])]};
 
 }catch(error){
-  clean=false;
+  measurementFailed=true;
   report??={kind:"real-loopback-cli-full-performance",version:1,createdAt:new Date().toISOString(),incomplete:true,rows};
+  report.failure={variant:currentVariant,launch:currentLaunch,step:currentStep,errorName:safeCode(error.name),errorCode:safeCode(error.code),refresh:lastRefresh};
   throw error;
 }finally{
   try{await stopRunner();}catch(error){
@@ -271,13 +309,14 @@ try{
     cleanup.remainingWorkerProcesses=stopped.remaining.length;cleanup.unknownWorkerProcesses=stopped.unknown.length;
     if(stopped.remaining.length||stopped.unknown.length)clean=false;
   }catch{clean=false;}
-  if(clean)try{await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:200});cleanup.fixtureRemoved=true;}catch{clean=false;}
-  if(!clean){console.error("Performance fixture retained:",root);process.exitCode=1;}
+  if(clean&&!measurementFailed)try{await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:200});cleanup.fixtureRemoved=true;}catch{clean=false;}
+  if(!clean||measurementFailed){console.error("Performance fixture retained:",root);process.exitCode=1;}
   if(report){
-    report.cleanup={...cleanup,confirmed:clean};
+    report.cleanup={...cleanup,confirmed:clean,teardownSucceeded:clean,fixtureRetainedForFailure:measurementFailed&&!cleanup.fixtureRemoved};
+    const evaluated=Array.isArray(report.budgets),checks=(report.budgets??[]).flatMap(row=>Object.values(row));
+    report.budgetEvaluation=evaluated?"completed":"not-run";
     if(output){await fs.mkdir(path.dirname(output),{recursive:true});await fs.writeFile(output,JSON.stringify(report,null,2)+"\n");}
     else console.log(JSON.stringify(report,null,2));
-    const checks=(report.budgets??[]).flatMap(row=>Object.values(row));
-    console.log(JSON.stringify({complete:clean&&!report.incomplete,variants:rows.length,budgetMisses:checks.filter(value=>value?.status==="missed-in-this-run").length,budgetUnknowns:checks.filter(value=>value?.status==="unknown").length,cleanupConfirmed:clean}));
+    console.log(JSON.stringify({complete:clean&&!report.incomplete,variants:rows.length,budgetEvaluation:report.budgetEvaluation,budgetMisses:evaluated?checks.filter(value=>value?.status==="missed-in-this-run").length:null,budgetUnknowns:evaluated?checks.filter(value=>value?.status==="unknown").length:null,teardownSucceeded:clean,fixtureRetainedForFailure:report.cleanup.fixtureRetainedForFailure}));
   }
 }
