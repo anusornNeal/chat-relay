@@ -108,3 +108,7 @@ Implementation `73ca858` adds optional scoped retrieval batching, bounded durabl
 ## Candidate 21 — Instant-first task workflow (2026-11-30)
 
 Task-focused one-shot retrieval and scoped multi-file reads implemented in `eb72538`; compact pack in `012bf01`. Candidate 21 matched warm Full discovery 1458.80 -> 1168.52 ms, calls 7 -> 4; focused payload 8632 -> 5927.5 bytes versus Candidate 20. Both blocks pass 40/40 workflows, final targeted regression 19/19, no-quota and installed MCP 24 scenarios. Detailed results, limitations, observed budget misses and raw evidence: [instant-first.md](instant-first.md). Production remains Candidate 18; local Candidate 21 fixture-verified only. Independent Instant model A/B remains unmeasured.
+
+## Candidate 21 — task success proxy (2026-11-30)
+
+Independent Qwen 3.5 4B non-thinking paired local patch-selection benchmark: Lite 1/8 vs Full 3/8 success; acceptance 12/24 -> 18/24, retrieval 6/8 -> 8/8, regression 37/48 -> 39/48. Full still over-edits preview/legacy and misses multi-card scope. Four synthetic tasks, not an actual Instant or free-form coding-agent A/B. See [task-success.md](task-success.md) for controls, per-case failures, token counts, limitations, and remaining quality gates. No production deploy.
