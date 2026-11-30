@@ -48,10 +48,10 @@ test("bounded projection, invalid version, no inferred job completion",()=>{
   const v=normalizeSnapshot(raw);assert.equal(v.sessions.length,100);assert.equal(v.partial,true);assert.equal(v.sessions[0].status,"unknown");
   assert.throws(()=>normalizeSnapshot({...raw,apiVersion:2}));
   assert.throws(()=>normalizeSnapshot({...raw,extra:"x".repeat(70000)}));
-  assert.equal(jobLabel({state:"accepted"}),"Accepted · not started");
-  assert.equal(jobLabel({state:"cancel-requested"}),"Cancellation requested");
-  assert.equal(jobLabel({state:"exited",exitCode:0}),"Exited · success");
-  assert.equal(jobLabel({state:"exited",exitCode:null}),"Exited · outcome unknown");
+  assert.equal(jobLabel({state:"accepted"}),"Waiting to start");
+  assert.equal(jobLabel({state:"cancel-requested"}),"Cancelling…");
+  assert.equal(jobLabel({state:"exited",exitCode:0}),"Completed");
+  assert.equal(jobLabel({state:"exited",exitCode:null}),"Outcome unknown");
 });
 
 test("live active sessions preserve validated workspace kind and explicit history/freshness",()=>{

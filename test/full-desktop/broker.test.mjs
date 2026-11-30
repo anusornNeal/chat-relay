@@ -13,11 +13,12 @@ import {createDesktopService,createFullDesktopBroker,redactPresentationText} fro
 const principal={accountId:"owner-a",agentId:"agent-a",scopes:["read","write","terminal"]};
 const cursor={consumerId:"gui-a",producerEpoch:"host-a",sequence:1};
 
-test("GUI exposes only owned output and confirmed local Quit, never task mutations",async()=>{
+test("GUI exposes owned display reads and confirmed local Quit, never task mutations",async()=>{
   const calls=[];let quits=0;
   const service=createDesktopService({principal,allowTerminal:true,requestQuit:()=>quits++,dispatch:async p=>{calls.push(p);return {ok:true,result:{chunks:[],outputAvailable:true}};}});
   for(const action of ["terminal.exec","session.create","session.resume","session.new-attempt","workspace.ensure","job.cancel","session.delete"])await assert.rejects(service.command({action,input:{}}),/full_invalid_presentation_input/);
-  assert.deepEqual(Object.keys(service.commands),["job.output","agent.quit"]);
+  assert.deepEqual(Object.keys(service.commands),["job.output","changes.list","changes.diff","agent.quit"]);
+  assert.equal(service.commands["changes.list"].available,false);assert.equal(service.commands["changes.diff"].available,false);
   for(const input of [{},{confirmed:false},{confirmed:true,taskSessionId:"s-a"}])await assert.rejects(service.command({action:"agent.quit",input}),/full_/);
   assert.equal(quits,0);assert.equal(calls.length,0);
   assert.deepEqual(await service.command({action:"agent.quit",input:{confirmed:true}}),{acknowledged:true});

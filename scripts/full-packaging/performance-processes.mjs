@@ -12,7 +12,7 @@ async function processRows(){
   if(process.platform==="win32"){
     // The collector is outside the measured tree. It reads only identity and
     // numeric counters and image basename; no command line, environment, path or user name.
-    const source=`$ErrorActionPreference='Stop';$rows=@(Get-CimInstance Win32_Process | ForEach-Object { $row=[ordered]@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;imageName=[string]$_.Name;birth=$null;cpuMs=$null;rssBytes=$null;privateBytes=$null};try { $p=Get-Process -Id $_.ProcessId -ErrorAction Stop;$row.birth=$p.StartTime.ToUniversalTime().ToString('o');$row.cpuMs=$p.TotalProcessorTime.TotalMilliseconds;$row.rssBytes=$p.WorkingSet64;$row.privateBytes=$p.PrivateMemorySize64 } catch {};[pscustomobject]$row });ConvertTo-Json -InputObject $rows -Compress`;
+    const source=`$ErrorActionPreference='Stop';$privateWorkingSet=@{};Get-CimInstance Win32_PerfRawData_PerfProc_Process -ErrorAction SilentlyContinue | ForEach-Object { $privateWorkingSet[[int]$_.IDProcess]=[double]$_.WorkingSetPrivate };$rows=@(Get-CimInstance Win32_Process | ForEach-Object { $row=[ordered]@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;imageName=[string]$_.Name;birth=$null;cpuMs=$null;rssBytes=$null;privateBytes=$null;privateWorkingSetBytes=$privateWorkingSet[[int]$_.ProcessId]};try { $p=Get-Process -Id $_.ProcessId -ErrorAction Stop;$row.birth=$p.StartTime.ToUniversalTime().ToString('o');$row.cpuMs=$p.TotalProcessorTime.TotalMilliseconds;$row.rssBytes=$p.WorkingSet64;$row.privateBytes=$p.PrivateMemorySize64 } catch {};[pscustomobject]$row });ConvertTo-Json -InputObject $rows -Compress`;
     const shell=path.join(process.env.SystemRoot||"C:\\Windows","System32","WindowsPowerShell","v1.0","powershell.exe");
     const {stdout}=await execute(shell,["-NoProfile","-NonInteractive","-EncodedCommand",Buffer.from(source,"utf16le").toString("base64")],
       {timeout:15000,maxBuffer:4*1024*1024,windowsHide:true});
@@ -65,7 +65,7 @@ export async function processTreeSnapshot(rootPid){
   const processes=rows.filter(row=>ids.has(row.pid));
   const total=key=>processes.every(row=>number(row[key])!==null)?processes.reduce((sum,row)=>sum+row[key],0):null;
   return {source,at:(started+finished)/2,collectionMs:finished-started,processes,
-    count:processes.length,rssBytes:total("rssBytes"),privateBytes:total("privateBytes"),
+    count:processes.length,rssBytes:total("rssBytes"),privateBytes:total("privateBytes"),privateWorkingSetBytes:total("privateWorkingSetBytes"),
     complete:processes.every(row=>row.birth!==null&&number(row.cpuMs)!==null&&number(row.rssBytes)!==null)};
 }
 export function compareProcessSnapshots(before,after){
@@ -81,6 +81,7 @@ export function compareProcessSnapshots(before,after){
     cpuPercent:complete?cpuMs/windowMs*100:null,cpuDenominator:"one-logical-core",
     maxObservedRssBytes:before.rssBytes!==null&&after.rssBytes!==null?Math.max(before.rssBytes,after.rssBytes):null,
     maxObservedPrivateBytes:before.privateBytes!==null&&after.privateBytes!==null?Math.max(before.privateBytes,after.privateBytes):null,
+    maxObservedPrivateWorkingSetBytes:before.privateWorkingSetBytes!=null&&after.privateWorkingSetBytes!=null?Math.max(before.privateWorkingSetBytes,after.privateWorkingSetBytes):null,
     beforeProcesses:before.count,afterProcesses:after.count,
     collectionMs:[before.collectionMs,after.collectionMs],
     limitations:["OS snapshots can miss short-lived intermediate processes and are not a lifetime peak.",

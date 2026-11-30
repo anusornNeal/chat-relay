@@ -1,5 +1,5 @@
 {
-  "productName": "Chat Relay Full",
+  "productName": "Chat Relay",
   "version": "0.0.0",
   "identifier": "com.chatrelay.full",
   "build": {
@@ -9,16 +9,18 @@
     "windows": [
       {
         "label": "main",
-        "title": "Chat Relay Full",
-        "width": 420,
-        "height": 620,
-        "minWidth": 320,
-        "minHeight": 420,
-        "resizable": true
+        "title": "Chat Relay",
+        "create": false,
+        "width": 1280,
+        "height": 820,
+        "minWidth": 760,
+        "minHeight": 520,
+        "resizable": true,
+        "backgroundColor": "#171a1f"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

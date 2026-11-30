@@ -66,19 +66,31 @@ export async function createPresentationEndpoint({ownerEpoch,directory,snapshot,
       }
       if(message.ownerEpoch!==ownerEpoch||!["snapshot","subscribe","command"].includes(message.kind)||!validId(message.requestId)){socket.destroy();return;}
       if(message.kind==="snapshot"||message.kind==="command"){
-        let timer;
+        let timer,onDisconnect;
         const controller=new AbortController();
         try{
           const cursor={...ring.readAfter().cursor,consumerId:peer.consumerId};
           const context={consumerId:peer.consumerId,signal:controller.signal,cursor,input:message.input};
           if(message.kind==="command"&&typeof command!=="function")throw new Error("full_presentation_readonly");
-          const value=await Promise.race([message.kind==="snapshot"?snapshot(context):command({...context,action:message.action}),
-            new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new Error(message.kind==="command"?"full_outcome_unknown":"full_snapshot_timeout"));},message.kind==="command"?25000:10000);})]);
+          // Closing a disposable view cancels its reads and releases their IPC
+          // lifetime. An accepted Quit command belongs to the agent lifecycle
+          // and must still complete after its renderer or socket disappears.
+          const readOnly=message.kind==="snapshot"||["job.output","changes.list","changes.diff"].includes(message.action);
+          const disconnected=readOnly?new Promise((_,reject)=>{
+            onDisconnect=()=>{controller.abort();reject(new Error("full_cancelled_before_start"));};
+            socket.once("close",onDisconnect);
+            if(socket.destroyed)onDisconnect();
+          }):null;
+          const value=await Promise.race([Promise.resolve().then(()=>{
+            if(controller.signal.aborted)throw new Error("full_cancelled_before_start");
+            return message.kind==="snapshot"?snapshot(context):command({...context,action:message.action});
+          }),new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new Error(message.kind==="command"?"full_outcome_unknown":"full_snapshot_timeout"));},message.kind==="command"?25000:10000);}),
+            ...(disconnected?[disconnected]:[])]);
           write(peer,{kind:message.kind,ownerEpoch,requestId:message.requestId,ok:true,value});
         }catch(error){
           const code=error?.code??error?.message;
           write(peer,{kind:message.kind,ownerEpoch,requestId:message.requestId,ok:false,error:typeof code==="string"&&/^full_[a-z0-9_]+$/.test(code)?code:"full_presentation_failed"});
-        }finally{clearTimeout(timer);}
+        }finally{clearTimeout(timer);if(onDisconnect)socket.removeListener("close",onDisconnect);}
       }else{
         peer.subscribed=true;
         peer.cursor=message.cursor?.consumerId===peer.consumerId?message.cursor:{producerEpoch:"unbound",sequence:0};

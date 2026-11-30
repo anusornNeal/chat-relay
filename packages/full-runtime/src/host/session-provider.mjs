@@ -1,5 +1,5 @@
 import {FullContractError,FULL_API_VERSION} from "../../../full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_SESSION_LIFECYCLE_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION,WORKSPACE_BROKER_OPERATIONS,EDIT_BROKER_OPERATION,ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,DESKTOP_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_SESSION_LIFECYCLE_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION,WORKSPACE_BROKER_OPERATIONS,PRESENTATION_WORKSPACE_OPERATION,EDIT_BROKER_OPERATION,ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,DESKTOP_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
 import {openSessionStore} from "../session/store.mjs";
 import {createTaskRuntime} from "../tasks/runtime.mjs";
 import {createRemoteIntelligenceProvider} from "./intelligence-provider.mjs";
@@ -63,6 +63,13 @@ export function createSessionProvider(){
     }
   };
   operations[DESKTOP_BROKER_OPERATION]={capability:"full.desktop",available,handler:desktopSessionHandler(()=>({store,agentId}))};
+  // The authenticated local monitor may inspect only the workspace belonging
+  // to its already authorized session. Root refs never cross the WebView IPC.
+  operations[PRESENTATION_WORKSPACE_OPERATION]={capability:"full.workspace.readonly",available,handler:async(payload,context)=>{
+    const call=parseAuthorizedFullInvocation(payload?.invocation,agentId);
+    require(available()&&call.operation==="full.session.snapshot"&&call.input.taskSessionId===context.taskSessionId&&!context.signal.aborted,"full_unauthorized");
+    return store.workspaceSnapshot({principal:call.principal,taskSessionId:call.input.taskSessionId});
+  }};
   // Private inherited-IPC surface. Only Core can supply the binding; public
   // request parsing deliberately excludes these operation names.
   for(const operation of [...WORKSPACE_BROKER_OPERATIONS,ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,EDIT_BROKER_OPERATION])operations[operation]={

@@ -1,5 +1,7 @@
 # Full performance verification — 30 November 2026
 
+This document records REL-60 candidates and their original provisional budgets. REL-61 changes the Windows renderer and must report its own visible/tray, repeated-reopen and sustained-stream evidence; these historical numbers do not verify the redesign. Its approved acceptance has no agreed absolute memory cap.
+
 Evidence paths are relative to `.workspace/p0-verification/` in the REL-60 worktree. The original provisional budget targets remain unchanged. Report completeness and target attainment are assessed separately against the authored criteria. See [P0 verification](p0-verification.md) for source, candidate, functional and platform scope.
 
 ## Candidate.14 R3 — complete measurement, three CPU targets unmet

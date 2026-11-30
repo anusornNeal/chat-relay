@@ -5,9 +5,10 @@ import {randomUUID,createHash} from "node:crypto";
 import {pathToFileURL} from "node:url";
 import {FullContractError} from "../packages/full-contracts/index.mjs";
 import {canonicalFileResource} from "./full-resources.mjs";
-import {ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,RESOURCE_HEALTH_OPERATION,EDIT_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION} from "../packages/full-contracts/remote-session.mjs";
+import {ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,RESOURCE_HEALTH_OPERATION,EDIT_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION,PRESENTATION_WORKSPACE_OPERATION} from "../packages/full-contracts/remote-session.mjs";
 import {createRemoteJobBroker,AGENT_EFFECT_KEY} from "./full-job-broker.mjs";
 import {verificationEnvironment} from "./full-native-job.mjs";
+import {readPresentationChanges,presentationChangePath} from "./full-presentation-changes.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const within=(root,target)=>{
@@ -242,11 +243,48 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
       return input.relativePaths?readBatch(root,current,input.relativePaths,{workspaceId:current.workspaceId,readOnly:true}):readObservedFile(root,current,input.relativePath);
     });
   };
+  async function presentationChanges(invocation,parsed,input,signal,redact){
+    require(parsed.operation==="full.session.snapshot"&&parsed.input.taskSessionId===input.taskSessionId,"full_unauthorized");
+    require(input.relativePath===undefined||presentationChangePath(input.relativePath),"full_invalid_presentation_input");
+    const checkCancelled=()=>require(!signal?.aborted,"full_cancelled_before_start");
+    const taskSessionId=parsed.input.taskSessionId,principal=parsed.principal;
+    const snapshot=()=>host.request(PRESENTATION_WORKSPACE_OPERATION,{invocation},{taskSessionId,timeoutMs:10000,signal});
+    checkCancelled();
+    const {workspace:binding}=await snapshot();
+    checkCancelled();
+    const unavailable=reason=>({taskSessionId,workspaceId:binding?.workspaceId??null,source:"git-working-tree",observedAt:new Date().toISOString(),readOnly:true,state:"unavailable",reason,truncated:false,
+      ...(input.relativePath!==undefined?{relativePath:input.relativePath,text:"",additions:null,deletions:null,binary:false}:{files:[]})});
+    if(!binding||binding.workspaceKind!=="git"||binding.state!=="ready")return unavailable("This session has no ready Git workspace.");
+    require(safeBinding(binding,isolation,artifacts),"full_capability_unavailable");
+    const targets=[...new Set([binding.primaryRootRef,binding.rootRef])];
+    const observations=await Promise.allSettled(targets.map(target=>canonicalFileResource(target,{checkTarget,requireExistingCanonical:true})));
+    const failed=observations.find(result=>result.status==="rejected");if(failed)throw failed.reason;
+    const keys=new Map(targets.map((target,index)=>[target,observations[index].value]));
+    checkCancelled();
+    const claims=[{key:AGENT_EFFECT_KEY,mode:"read"},{key:"workspace:"+binding.workspaceId,mode:"read"},
+      {key:"git:"+keys.get(binding.primaryRootRef),mode:"read"},{key:keys.get(binding.rootRef),mode:"read"}];
+    // A monitor must not wait behind a retained job lease. Keep the same
+    // read claims, but bound interactive waiting and withdraw on disposal.
+    try{
+      return await scheduler.runFull("fs.read",async()=>{
+        checkCancelled();
+        const {workspace:current}=await snapshot();
+        require(current?.state==="ready"&&["workspaceId","workspaceKind","mode","rootRef","primaryRootRef","branch","baseCommit"].every(key=>current[key]===binding[key]),"full_workspace_conflict");
+        const root=await verifyWorkspace(current);
+        checkCancelled();
+        return readPresentationChanges({root,taskSessionId,workspaceId:current.workspaceId,relativePath:input.relativePath,checkTarget,signal,redact});
+      },{owner:{accountId:principal.accountId,agentId:principal.agentId,taskSessionId},ownerEpoch:host.ownerEpoch,attemptId:randomUUID(),claims,priority:"background",dependenciesReady:true,queueTimeoutMs:250,signal});
+    }catch(error){
+      checkCancelled();
+      if(error?.code==="queue_timeout")return unavailable("Workspace is busy. Refresh Changes after the running operation finishes.");
+      throw error;
+    }
+  }
   async function dispatch(invocation,parsed){
     const protectsFiles=parsed.operation==="full.workspace.edit"||parsed.operation==="full.workspace.ensure"&&(parsed.input.kind==="artifact"||parsed.input.kind==="git"&&parsed.input.mode==="isolated");
     if(!protectsFiles)return dispatchOperation(invocation,parsed);
     scopedWriteStarts++;
     try{return await dispatchOperation(invocation,parsed);}finally{scopedWriteStarts--;}
   }
-  return Object.freeze({dispatch,assertSessionIdle:owner=>jobs?.assertSessionIdle(owner),forgetSession:owner=>jobs?.forgetSession(owner),close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(readBatchEnabled?["full.workspace.read-batch"]:[]),...(isolation?["full.workspace.isolated"]:[]),...(artifacts?["full.workspace.artifacts"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence",...(intelligenceBatch?["full.intelligence.batch"]:[]),...(taskContext?["full.intelligence.task-context",...(taskContextExpand?["full.intelligence.task-context.expand"]:[])]:[])]:[]),...(verification?["full.verification"]:[]),...(jobs?["full.jobs",...(jobs.recoveryEnabled?["full.jobs.recovery"]:[]),...(jobs.waitEnabled?["full.jobs.wait"]:[])]:[])]});
+  return Object.freeze({dispatch,presentationChanges:host.operations.includes(PRESENTATION_WORKSPACE_OPERATION)?presentationChanges:null,assertSessionIdle:owner=>jobs?.assertSessionIdle(owner),forgetSession:owner=>jobs?.forgetSession(owner),close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(readBatchEnabled?["full.workspace.read-batch"]:[]),...(isolation?["full.workspace.isolated"]:[]),...(artifacts?["full.workspace.artifacts"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence",...(intelligenceBatch?["full.intelligence.batch"]:[]),...(taskContext?["full.intelligence.task-context",...(taskContextExpand?["full.intelligence.task-context.expand"]:[])]:[])]:[]),...(verification?["full.verification"]:[]),...(jobs?["full.jobs",...(jobs.recoveryEnabled?["full.jobs.recovery"]:[]),...(jobs.waitEnabled?["full.jobs.wait"]:[])]:[])]});
 }

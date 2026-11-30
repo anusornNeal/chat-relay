@@ -1,6 +1,10 @@
 # Full desktop feasibility and platform matrix (REL-44)
 
-## Current decision — 30 November 2026
+## REL-61 presentation revision
+
+REL-61 replaces the Windows native-controls renderer with the approved Tauri 2/Svelte 5 workspace UI. X disposes the window/WebView while the native tray and existing Core/host/jobs remain. Reopen creates a fresh authorized view and restores only scoped metadata. The new acceptance measures actual visible versus tray resource use, repeated reopen and sustained-stream behavior; it has no agreed absolute memory cap. See [the current companion contract](../../apps/full-desktop/README.md). The REL-44/REL-60 evidence below belongs to the earlier candidates and cannot establish the redesigned renderer's performance or lifecycle.
+
+## Historical REL-44 decision — 30 November 2026
 
 Use native Win32 controls for the Windows Full companion. Keep the Tauri/Svelte shell as a separately unverified non-Windows presentation path. Shared authorization, IPC, SQLite, scheduling and job ownership remain in Core/Full. The renderer owns no execution.
 
@@ -8,7 +12,7 @@ This is a material child presentation change within the approved optional Full M
 
 Windows x64 candidate.14 has actual package/dependency closure, 87/87 affected source tests, authenticated installed MCP (21 scenarios) and fresh native GUI build/state/integration evidence. The installed GUI observed retained output, confirmed session export/logical deletion, empty selected state and independent reopen on the same Core/host, with normal cleanup. Current R3 completed all 16 rows: 45 of 48 numeric checks met, three CPU checks missed and none were unknown. All 12 incremental-RSS, legacy-tool-delta and event-processing checks met the original targets. This supports a scoped Windows demo and the current renderer recommendation; it does not establish universal performance, native support on other targets or automatic product approval.
 
-## Current evidence matrix
+## Historical REL-44 evidence matrix
 
 | Target | Companion | Owned native jobs | Open acceptance |
 | --- | --- | --- | --- |

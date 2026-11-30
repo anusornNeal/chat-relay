@@ -222,23 +222,27 @@ namespace/pidfd containment have actual native evidence. Linux packaged install,
 Linux arm64 and Windows arm64 still require target evidence. macOS owned-job
 containment/recovery remains unavailable and its capability is not advertised.
 These are separate open requirements, not a reduction of the intended target
-matrix. The Windows companion uses native controls; the non-Windows Tauri shell
-still needs native build and lifecycle evidence. See platform-matrix.md and p0-verification.md
+matrix. REL-61 uses the Tauri/Svelte presentation on Windows as well as the other
+targets. X disposes the window/WebView while the native tray and Core ownership
+continue; other targets still need their own native build and lifecycle evidence. See platform-matrix.md and p0-verification.md
 for exact scope and source provenance. Lite starts no Full process, loads no
 Full runtime/native package, performs no automatic Full download and gains no
 new per-tool cloud polling.
 
 ## Presentation and transport constraints
 
-Task selection is explicit. Duplicate titles expose bounded ID suffixes with a
-hash/full-ID fallback, and details retain the full task ID. Unassigned tasks are
+Task selection is explicit. Meaningful titles are preserved without ID or hash
+prefixes; missing titles display `Untitled session`. Bounded project/time metadata
+helps distinguish rows, and Details offers the exact task ID with a copy action. Unassigned tasks are
 never silently adopted by project/title/time. Scope or authority changes clear
 private output and metadata; selection generations fence delayed snapshots,
 output and cancellation notices, including repeated task IDs. A definitive
 operation ACK still reaches cleanup even when its notice no longer belongs to
 the current selection. Offline cached state is visibly stale; denied authority
-clears private cache. Native output is bounded to 23,000 UTF-16 units with a
-pruning footer and intact surrogate pairs. Delivery, native tree stop and
+clears private cache. Output and lazy read-only Git diffs are bounded to 12,000
+characters with explicit truncation and intact surrogate pairs. Scoped view state
+stores only selection, tab and scroll metadata. UI reads are cancelled when their
+window is destroyed; a confirmed graceful Quit request continues independently. Delivery, native tree stop and
 semantic success remain distinct states.
 
 Windows Core uses explicit UTF-8 pipe readers/writers and streaming terminal

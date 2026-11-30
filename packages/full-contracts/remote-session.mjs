@@ -60,6 +60,8 @@ export const JOB_BROKER_OPERATION="full.internal.jobs.run";
 export const RESOURCE_HEALTH_OPERATION="full.internal.resources.health";
 export const INTELLIGENCE_BROKER_OPERATION="full.internal.intelligence.run";
 export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace.snapshot","full.internal.workspace.set"]);
+// Private inherited IPC only. This is deliberately absent from remote operations.
+export const PRESENTATION_WORKSPACE_OPERATION="full.internal.presentation.workspace";
 export const EDIT_BROKER_OPERATION="full.internal.workspace.edit";
 export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
 export const ARTIFACT_BROKER_OPERATION="full.internal.workspace.set-artifact";
