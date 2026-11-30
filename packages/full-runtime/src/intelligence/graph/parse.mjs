@@ -5,7 +5,7 @@ const MAX_SYMBOLS=256,MAX_IMPORTS=128;
 function sourcePos(file,node){const p=file.getLineAndCharacterOfPosition(node.getStart(file));return {offset:node.getStart(file),line:p.line+1,column:p.character+1};}
 function parseTs(path,text){
   const file=ts.createSourceFile(path,text,ts.ScriptTarget.Latest,true);
-  const symbols=[],imports=[],limitations=["Syntax declarations and relative file imports only; no type checking, alias/path mapping, overload resolution or reference analysis."];
+  const symbols=[],imports=[],limitations=["Syntax declarations and relative module-file candidates only; no type checking, alias/path mapping, require binding/shadowing analysis, overload resolution or reference analysis."];
   let truncated=false;
   const add=(target,value,max)=>{if(target.length<max)target.push(value);else truncated=true;};
   function declaration(node,scope){
@@ -34,7 +34,7 @@ function parseTs(path,text){
     }else if(ts.isImportEqualsDeclaration(node)&&ts.isExternalModuleReference(node.moduleReference)&&node.moduleReference.expression&&ts.isStringLiteral(node.moduleReference.expression)){
       const spec=node.moduleReference.expression;add(imports,{specifier:spec.text.length<=1024?spec.text:null,kind:"import-equals",...sourcePos(file,spec),confidence:"syntax"},MAX_IMPORTS);
     }else if(ts.isCallExpression(node)&&(node.expression.kind===ts.SyntaxKind.ImportKeyword||(ts.isIdentifier(node.expression)&&node.expression.text==="require"))){
-      const argument=node.arguments[0];add(imports,{specifier:argument&&ts.isStringLiteral(argument)&&argument.text.length<=1024?argument.text:null,kind:"dynamic",...sourcePos(file,node),confidence:"unresolved"},MAX_IMPORTS);
+      const argument=node.arguments[0];add(imports,{specifier:argument&&ts.isStringLiteralLike(argument)&&argument.text.length<=1024?argument.text:null,kind:"dynamic",...sourcePos(file,node),confidence:"unresolved"},MAX_IMPORTS);
     }
     ts.forEachChild(node,child=>visit(child,next));
   }
@@ -62,20 +62,32 @@ function maskKotlin(text){
   return result;
 }
 function parseKotlin(path,text){
-  const masked=maskKotlin(text),symbols=[],imports=[];
+  const masked=maskKotlin(text),symbols=[],imports=[],qualified=[];
   let offset=0,line=0,truncated=false,pkg="",depth=0;
   const add=(target,value,max)=>{if(target.length<max)target.push(value);else truncated=true;};
   for(const row of masked.split("\n")){
     line++;
-    const packageMatch=row.match(/^\s*package\s+([\w.]+)/);if(packageMatch)pkg=packageMatch[1].slice(0,512);
-    const imp=row.match(/^\s*import\s+([\w.]+\*?)(?:\s+as\s+\w+)?/);
+    const packageMatch=row.match(/^\s*package\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*;?\s*$/);if(packageMatch)pkg=packageMatch[1].slice(0,512);
+    const imp=row.match(/^\s*import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\.\*)?)(?:\s+as\s+[A-Za-z_]\w*)?\s*;?\s*$/);
     if(imp){const start=row.indexOf(imp[1]);add(imports,{specifier:imp[1].length<=1024?imp[1]:null,kind:"kotlin-import",line,column:start+1,offset:offset+start,confidence:"lexical"},MAX_IMPORTS);}
-    const dec=row.match(/^\s*(?:(?:public|private|protected|internal|open|abstract|override|suspend|inline|data|sealed|enum|annotation|companion|actual|expect|lateinit|const|tailrec|operator|infix|external)\s+)*(class|interface|object|fun|val|var|typealias)\s+([A-Za-z_]\w*)/);
-    if(dec&&dec[2].length<=256){const start=dec[0].lastIndexOf(dec[2]);add(symbols,{name:dec[2],kind:dec[1],scope:depth===0?[pkg]:[pkg,"lexical-depth:"+depth],qualified:depth===0&&pkg?pkg+"."+dec[2]:null,line,column:start+1,offset:offset+start,end:offset+start+dec[2].length,confidence:"lexical"},MAX_SYMBOLS);}
+    const prefix=row.match(/^\s*(?:(?:public|private|protected|internal|open|abstract|override|suspend|inline|data|sealed|enum|annotation|companion|actual|expect|lateinit|const|tailrec|operator|infix|external|value|inner)\s+)*(fun\s+interface|class|interface|object|fun|val|var|typealias)\s+/);
+    if(prefix){
+      const kind=prefix[1].replace(/^fun\s+interface$/,"interface"),tail=row.slice(prefix[0].length);
+      // Match the actual extension name rather than its receiver. Complex
+      // multiline/nested generic receivers remain explicitly unsupported.
+      const declaration=kind==="fun"?tail.match(/^(?:<[^>\n]+>\s*)?(?:[\w.]+(?:<[^>\n]+>)?\??\.)?([A-Za-z_]\w*|\x60[^\x60\n]+\x60)\s*\(/d):
+        ["val","var"].includes(kind)?tail.match(/^(?:[\w.]+(?:<[^>\n]+>)?\??\.)?([A-Za-z_]\w*|\x60[^\x60\n]+\x60)/d):
+        tail.match(/^([A-Za-z_]\w*|\x60[^\x60\n]+\x60)/d);
+      if(declaration&&declaration[1].length<=256){
+        const raw=declaration[1],name=raw.replace(/^\x60|\x60$/g,""),start=prefix[0].length+declaration.indices[1][0],qualifiedName=depth===0&&pkg?pkg+"."+name:null;
+        add(symbols,{name,kind,scope:depth===0?[pkg]:[pkg,"lexical-depth:"+depth],qualified:qualifiedName,line,column:start+1,offset:offset+start,end:offset+start+raw.length,confidence:"lexical"},MAX_SYMBOLS);
+        if(qualifiedName)add(qualified,qualifiedName,MAX_SYMBOLS);
+      }
+    }
     for(const c of row){if(c==="{")depth++;else if(c==="}")depth=Math.max(0,depth-1);}
     offset+=row.length+1;
   }
-  return {language:"kotlin-lexical",symbols,imports,limitations:["Lexical candidates only; Kotlin multiline syntax, extensions, generics, backticks, DI, generated sources and semantic resolution are not supported."],truncated,partial:true};
+  return {language:"kotlin-lexical",symbols,imports,qualified,packageName:pkg,limitations:["Lexical candidates only; Kotlin multiline syntax, complex receivers/generics, backtick imports, DI, generated sources and semantic resolution remain incomplete."],truncated,partial:true};
 }
 export function parseFile(file){
   const language=supportedLanguage(file.path);

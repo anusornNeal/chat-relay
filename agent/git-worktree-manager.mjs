@@ -167,15 +167,22 @@ export class GitWorktreeManager {
        planned.branch!==binding.branch||! /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(binding.baseCommit||""))
       throw new Error("full_workspace_intent_mismatch");
     await this.#parents(root);
-    const ignored=await runGit(root,["check-ignore","-q","--",path.relative(root,planned.rootRef)],{safe:true,allowExitCodes:[1]});
-    if(!ignored.ok)throw new Error("full_workspace_directory_not_ignored");
     const target=entries.find(x=>comparablePath(x.path,this.platform)===comparablePath(planned.rootRef,this.platform));
     const other=entries.find(x=>x.branch===planned.branch&&x!==target);
     if(other)throw new Error("full_workspace_branch_in_use");
     const stat=await this.#exists(planned.rootRef);
     if(stat&&(!stat.isDirectory()||stat.isSymbolicLink()||comparablePath(await fs.realpath(planned.rootRef),this.platform)!==comparablePath(planned.rootRef,this.platform)))
       throw new Error("full_workspace_path_alias");
-    return {root,planned,target,stat,branchHead:await this.#branch(root,planned.branch)};
+    // Both Git observations are independent and read-only. Wait for both
+    // even on failure; no subprocess may outlive this admission boundary.
+    const results=await Promise.allSettled([
+      runGit(root,["check-ignore","-q","--",path.relative(root,planned.rootRef)],{safe:true,allowExitCodes:[1]}),
+      this.#branch(root,planned.branch)
+    ]);
+    const failure=results.find(result=>result.status==="rejected");
+    if(failure)throw failure.reason;
+    if(!results[0].value.ok)throw new Error("full_workspace_directory_not_ignored");
+    return {root,planned,target,stat,branchHead:results[1].value};
   }
 
   async assertOwnedFresh(binding){
@@ -217,6 +224,7 @@ export class GitWorktreeManager {
 
   async inspectShared(binding){
     const {root,entries}=await this.#primary(binding.primaryRootRef);
+    if(comparablePath(root,this.platform)!==comparablePath(binding.primaryRootRef,this.platform))throw new Error("full_shared_workspace_changed");
     const selected=entries.find(x=>comparablePath(x.path,this.platform)===comparablePath(binding.rootRef,this.platform));
     if(!selected||selected.detached||selected.branch!==binding.branch||selected.branch.startsWith("relay-full/"))
       throw new Error("full_shared_workspace_changed");

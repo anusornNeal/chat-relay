@@ -132,3 +132,17 @@ test("bounded fallback observes current files, partial cache is explicit, and or
   index.dispose({principal:scope});
   assert.throws(()=>index.capture({principal:scope}),/disposed/);
 });
+
+test("parallel observations are bounded, ordered and settled before refresh failure",async()=>{
+  const paths=Array.from({length:24},(_,i)=>"f"+String(i).padStart(2,"0")+".ts");
+  let active=0,peak=0,fail=false;
+  const wait=async(work)=>{active++;peak=Math.max(peak,active);try{await new Promise(r=>setImmediate(r));return work();}finally{active--;}};
+  const source={list:async()=>({paths,head:"head",complete:true}),head:async()=>"head",
+    read:p=>wait(()=>{if(fail&&p===paths[0])throw Error("full_unauthorized");return {state:"ready",stamp:p,entry:Object.freeze({path:p,stamp:p,bytes:1,text:"x",fingerprint:"sha256:"+"a".repeat(64)})};}),
+    stamp:p=>wait(()=>p)};
+  const auth=authority(),index=createFileIndex({scope,source,readRevision:auth.readRevision,publishRevision:auth.publishRevision,limits:{chunk:32}});
+  const initial=await index.refresh({principal:scope});assert.equal(initial.published,true);assert.ok(peak>1&&peak<=8);
+  assert.deepEqual(index.capture({principal:scope}).files.map(f=>f.path),paths);
+  fail=true;const result=await index.refresh({principal:scope,force:true});
+  assert.equal(result.error,"full_unauthorized");assert.equal(active,0);assert.equal(index.capture({principal:scope}).revision,initial.revision);
+});

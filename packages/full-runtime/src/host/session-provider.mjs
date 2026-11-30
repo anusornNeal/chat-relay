@@ -74,8 +74,7 @@ export function createSessionProvider(){
       const args={principal:call.principal,taskSessionId:call.input.taskSessionId};
       if(operation==="full.internal.workspace.snapshot"||operation===EDIT_BROKER_OPERATION){
         require(operation===EDIT_BROKER_OPERATION?call.operation==="full.workspace.edit":call.operation!=="full.workspace.edit","full_unauthorized");
-        const view=store.snapshot({...args,consumerId:"workspace-broker"});
-        return {session:{revision:view.session.revision,status:view.session.status},workspace:view.workspace};
+        return store.workspaceSnapshot(args);
       }
       require(call.operation==="full.workspace.ensure","full_unauthorized");
       const binding=payload.binding;

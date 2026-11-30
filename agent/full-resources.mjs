@@ -13,7 +13,7 @@ const validId = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:
 const bounded = (value, fallback, min, max) => Number.isSafeInteger(value) ? Math.max(min, Math.min(max, value)) : fallback;
 const resourceId = key => "r:" + createHash("sha256").update(key).digest("hex");
 
-export async function canonicalFileResource(target, { checkTarget, platform = process.platform } = {}) {
+export async function canonicalFileResource(target, { checkTarget, platform = process.platform, requireExistingCanonical = false } = {}) {
   // Resolve the nearest existing ancestor to avoid aliases through symlinks.
   // Broker must recheck authorization at effect time (TOCTOU is not eliminated).
   if (typeof target !== "string" || !path.isAbsolute(target) || typeof checkTarget !== "function") throw error("full_invalid_resource_path");
@@ -37,6 +37,7 @@ export async function canonicalFileResource(target, { checkTarget, platform = pr
     }
   }
   const resolved = path.join(current, ...tail);
+  if(requireExistingCanonical&&(tail.length||path.relative(resolved,path.resolve(target))!==""))throw error("full_workspace_changed");
   if (await checkTarget(resolved) !== true) throw error("full_unauthorized");
   let key = resolved.split(path.sep).join("/");
   if (platform === "win32" || platform === "darwin") key = key.toLowerCase();

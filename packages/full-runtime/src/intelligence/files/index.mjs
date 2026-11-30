@@ -10,6 +10,14 @@ const within=(relative,hint)=>relative===hint||relative.startsWith(hint+"/");
 const digest=value=>"sha256:"+createHash("sha256").update(value).digest("hex");
 const bounded=(value,fallback,max)=>Number.isSafeInteger(value)&&value>0&&value<=max?value:fallback;
 const sortedFiles=map=>[...map.values()].sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
+// Bounded batches always settle before an admission lease can be released,
+// including when one read fails authorization or detects an external edit.
+async function settledMap(rows,work){
+  const results=await Promise.allSettled(rows.map(async row=>work(row)));
+  const failed=results.find(r=>r.status==="rejected");
+  if(failed)throw failed.reason;
+  return results.map(r=>r.value);
+}
 function fingerprint(files,head,coverage){
   const hash=createHash("sha256");hash.update(JSON.stringify([head,coverage]));
   for(const file of files)hash.update(JSON.stringify([file.path,file.fingerprint]));
@@ -99,29 +107,36 @@ export function createFileIndex({scope,source,readRevision,publishRevision,check
     let total=[...files.values()].reduce((sum,f)=>sum+f.bytes,0);
     let incomplete=!listed.complete||(!whole&&previous.revision.coverage!=="complete"),omitted=listed.omitted??0,reused=0,read=0;
     const observed=new Map(),states={};
-    for(let i=0;i<listed.paths.length;i++){
-      if(i%chunk===0)await checkpoint(signal);
-      const relative=listed.paths[i];
+    const concurrency=Math.min(chunk,8);
+    for(let i=0;i<listed.paths.length;){
+      await checkpoint(signal);
       if(files.size>=maxFiles){incomplete=true;omitted+=listed.paths.length-i;break;}
-      const result=await source.read(relative,previousMap.get(relative));
-      if(result.state==="changed")throw new Error("full_index_inputs_changed");
-      if(result.stamp!==undefined)observed.set(relative,result.stamp);
-      states[result.state]=(states[result.state]??0)+1;
-      if(result.state==="ready"){
-        if(result.reused)reused++;else read++;
-        if(total+result.entry.bytes>maxBytes){incomplete=true;omitted++;continue;}
-        files.set(relative,result.entry);total+=result.entry.bytes;
-      }else if(!["excluded","missing"].includes(result.state)){incomplete=true;omitted++;}
+      const batch=listed.paths.slice(i,i+Math.min(concurrency,maxFiles-files.size));
+      const results=await settledMap(batch,relative=>source.read(relative,previousMap.get(relative)));
+      i+=batch.length;
+      for(let j=0;j<batch.length;j++){
+        const relative=batch[j],result=results[j];
+        if(result.state==="changed")throw new Error("full_index_inputs_changed");
+        if(result.stamp!==undefined)observed.set(relative,result.stamp);
+        states[result.state]=(states[result.state]??0)+1;
+        if(result.state==="ready"){
+          if(result.reused)reused++;else read++;
+          if(total+result.entry.bytes>maxBytes){incomplete=true;omitted++;continue;}
+          files.set(relative,result.entry);total+=result.entry.bytes;
+        }else if(!["excluded","missing"].includes(result.state)){incomplete=true;omitted++;}
+      }
     }
     // Verify the covered manifest and observed stat fingerprints before atomic
     // publication. Watcher hints during build also invalidate the generation.
     await checkpoint(signal);
     const again=await source.list(whole?{}:{paths:changed});
     if(again.head!==listed.head||JSON.stringify(again.paths)!==JSON.stringify(listed.paths)||again.complete!==listed.complete)throw new Error("full_index_inputs_changed");
-    let i=0;
-    for(const [relative,stamp] of observed){
-      if(i++%chunk===0)await checkpoint(signal);
-      if(await source.stamp(relative)!==stamp)throw new Error("full_index_inputs_changed");
+    const observations=[...observed];
+    for(let i=0;i<observations.length;i+=concurrency){
+      await checkpoint(signal);
+      const batch=observations.slice(i,i+concurrency);
+      const stamps=await settledMap(batch,([relative])=>source.stamp(relative));
+      if(stamps.some((stamp,j)=>stamp!==batch[j][1]))throw new Error("full_index_inputs_changed");
     }
     if(token!==mutation||await source.head()!==listed.head)throw new Error("full_index_inputs_changed");
     const authoritative=await readRevision(scope);
@@ -138,7 +153,7 @@ export function createFileIndex({scope,source,readRevision,publishRevision,check
     if(disposed)throw new Error("full_index_cancelled");
     // The immutable generation may already be stale after an asynchronous
     // authority ACK. Never discard intervening watcher hints.
-    current={revision,files,head:listed.head,bytes:total,stats:Object.freeze({files:files.size,bytes:total,read,reused,omitted,states:Object.freeze(states),whole})};
+    current={revision,files,ordered:Object.freeze(ordered),head:listed.head,bytes:total,stats:Object.freeze({files:files.size,bytes:total,read,reused,omitted,states:Object.freeze(states),whole})};
     if(token===mutation){full=false;hints.clear();}
     lastAccess=clock();
     return {published:true,revision,state:stale()?"stale":coverage==="complete"?"current":"partial",stats:{...current.stats}};
@@ -160,7 +175,7 @@ export function createFileIndex({scope,source,readRevision,publishRevision,check
   function capture({principal}){
     check(principal);evictExpired();lastAccess=clock();
     return {scope,revision:current?.revision??null,state:state(),head:current?.head??null,
-      files:current?sortedFiles(current.files):[],stats:current?{...current.stats}:null,
+      files:current?current.ordered.slice():[],stats:current?{...current.stats}:null,
       limitations:["Git ignore and sensitive/generated path policy excludes content","watcher hints plus bounded manifest/stat reconciliation, not an atomic filesystem snapshot"]};
   }
   function query({principal,query,limit=30,cursor}){

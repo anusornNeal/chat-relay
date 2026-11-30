@@ -143,11 +143,18 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     const needsFiles=code||ownedArtifact&&!contextOnly;
     const mode=isEdit?"write":"read";
     const claims=[{key:"workspace:"+binding.workspaceId,mode}];
-    if(code)claims.push({key:"git:"+await canonicalKey(binding.primaryRootRef),mode:"read"});
-    if(needsFiles)claims.push({key:await canonicalKey(binding.rootRef),mode});
+    // The same root needs only one pre-admission observation. Distinct roots
+    // are resolved concurrently; effect-time checks below still run fresh.
+    const targets=[...new Set([...(code?[binding.primaryRootRef]:[]),...(needsFiles?[binding.rootRef]:[])])];
+    const results=await Promise.allSettled(targets.map(target=>canonicalFileResource(target,{checkTarget,requireExistingCanonical:true})));
+    const failure=results.find(result=>result.status==="rejected");
+    if(failure)throw failure.reason;
+    const keys=new Map(targets.map((target,i)=>[target,results[i].value]));
+    if(code)claims.push({key:"git:"+keys.get(binding.primaryRootRef),mode:"read"});
+    if(needsFiles)claims.push({key:keys.get(binding.rootRef),mode});
     return admission({owner:{accountId:principal.accountId,agentId:principal.agentId,taskSessionId},ownerEpoch:host.ownerEpoch,attemptId,claims,priority:operation==="full.intelligence.refresh"?"background":"task",dependenciesReady:true},async(_meta,lease)=>{
       const {workspace:current}=await snapshot();
-      require(current?.workspaceId===binding.workspaceId&&current.state==="ready"&&current.rootRef===binding.rootRef,"full_workspace_conflict");
+      require(current?.state==="ready"&&["workspaceId","workspaceKind","mode","rootRef","primaryRootRef","branch","baseCommit"].every(key=>current[key]===binding[key]),"full_workspace_conflict");
       const root=needsFiles?await verifyWorkspace(current):null;
       if(isEdit){
         require(!legacyBusy(),"full_legacy_effect_active");

@@ -5,6 +5,17 @@ const sameRevision=(a,b)=>a&&b&&a.workspaceId===b.workspaceId&&a.generation===b.
 const assert=(ok,code)=>{if(!ok)throw Error(code);};
 const bound=(v,d,m)=>Number.isSafeInteger(v)&&v>0&&v<=m?v:d;
 const testPath=p=>/(^|\/)(?:test|tests|__tests__|androidTest|spec|testFixtures)(\/|$)|\.(?:test|spec)\.[^.]+$|(?:Test|Tests)\.(?:kt|java)$/.test(p);
+// Conservative naming fallback for same-package Android tests and
+// colocated JS/TS tests, distinct from an observed dependency edge.
+function testAssociation(p,isTest){
+  const android=p.match(/^((?:.*\/)?src)\/(?:main|test|androidTest|testFixtures)\/(?:java|kotlin)\/(.+)\.(?:kt|java)$/);
+  if(android)return "android:"+android[1]+"/"+(isTest?android[2].replace(/Tests?$/,""):android[2]);
+  if(/\.(?:[cm]?[jt]s|jsx|tsx)$/.test(p)){
+    const stem=p.replace(/\.(?:[cm]?[jt]s|jsx|tsx)$/,"");
+    return "js:"+ (isTest?stem.replace(/(^|\/)__tests__\//,"$1").replace(/\.(?:test|spec)$/,""):stem);
+  }
+  return null;
+}
 const configPath=p=>/(?:^|\/)(?:package(?:-lock)?\.json|(?:build|settings)\.gradle(?:\.kts)?|gradle\.properties|libs\.versions\.toml|tsconfig[^/]*\.json|\.gitignore|\.gitattributes|AndroidManifest\.xml|Cargo\.toml|Cargo\.lock|wrangler[^/]*\.toml)$/.test(p);
 function manifest(view,scope){
   assert(view&&sameScope(view.scope,scope)&&Array.isArray(view.files)&&view.files.length<=50000,"full_impact_scope_or_manifest");
@@ -93,7 +104,12 @@ export function analyzeImpact({scope,binding,base,current,baseGraph,currentGraph
   const tests=new Map();
   for(const p of roots)if(testPath(p))tests.set(p,{path:p,reason:"changed or proposed test path"});
   for(const row of observed)if(testPath(row.path)&&after.entries.has(row.path))tests.set(row.path,{path:row.path,reason:"observed bounded module consumer",evidence:row.evidence});
+  const rootAssociations=new Set(roots.filter(p=>!testPath(p)).map(p=>testAssociation(p,false)).filter(Boolean));
+  if(rootAssociations.size)for(const p of after.entries.keys()){
+    if(!tests.has(p)&&testPath(p)&&rootAssociations.has(testAssociation(p,true)))tests.set(p,{path:p,reason:"same module/package or colocated test naming candidate; no dependency edge inferred"});
+  }
   const reasons=[];
+  if(tests.size>128)reasons.push("test candidate budget reached");
   if(!before.current||!after.current)reasons.push("partial or stale file manifest");
   if(!oldGraph||!newGraph)reasons.push("matching base/current graph unavailable");
   if(oldGraph?.partial||newGraph?.partial)reasons.push("graph has unresolved or unsupported coverage");
@@ -110,5 +126,5 @@ export function analyzeImpact({scope,binding,base,current,baseGraph,currentGraph
     if(relevant.has(symbol.source.path)&&["function","class","interface","type","enum","method","object","fun"].includes(symbol.kind))
       contractCandidates.push({origin,name:symbol.name,kind:symbol.kind,source:symbol.source,confidence:"candidate; visibility and signature change not inferred"});
   }
-  return {mode,baseRevision:before.revision,currentRevision:after.revision,attribution:["shared","main"].includes(b.mode)?"workspace-wide":"isolated-workspace",changes:diff.rows,consumers:observed.slice(0,maxNodes),truncated:diff.truncated||old.truncated||next.truncated||observed.length>maxNodes,contractCandidates,testCandidates:[...tests.values()].slice(0,128),mandatoryChecks:structuredClone(mandatoryChecks),unknownSymbols,coverage:"partial",assessment:observed.length?"observed-consumers":"no-observed-consumers-with-insufficient-coverage",riskReasons:[...new Set(reasons)],limitations:["Observed manifest difference includes dirty/untracked files when covered; removal from a partial manifest is not proof of filesystem deletion.","Test candidates are advisory; no runtime correctness or session ownership inferred."]};
+  return {mode,baseRevision:before.revision,currentRevision:after.revision,attribution:["shared","main"].includes(b.mode)?"workspace-wide":"isolated-workspace",changes:diff.rows,consumers:observed.slice(0,maxNodes),truncated:diff.truncated||old.truncated||next.truncated||observed.length>maxNodes||tests.size>128,contractCandidates,testCandidates:[...tests.values()].slice(0,128),mandatoryChecks:structuredClone(mandatoryChecks),unknownSymbols,coverage:"partial",assessment:observed.length?"observed-consumers":"no-observed-consumers-with-insufficient-coverage",riskReasons:[...new Set(reasons)],limitations:["Observed manifest difference includes dirty/untracked files when covered; removal from a partial manifest is not proof of filesystem deletion.","Test candidates are advisory; no runtime correctness or session ownership inferred."]};
 }

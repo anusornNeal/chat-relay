@@ -40,6 +40,12 @@ test("local P0: actual worktree, Core admission, AST, context handoff, durable r
     attemptId:randomUUID(),claims:[{key:await key(binding.rootRef),mode:"read"}],priority:"background",dependenciesReady:true,signal:request.signal
   })});
   local=await make();
+  const projection=store.workspaceSnapshot(scope),fullSnapshot=store.snapshot({...scope,consumerId:"projection-test"});
+  assert.deepEqual(projection,{session:{revision:fullSnapshot.session.revision,status:fullSnapshot.session.status},workspace:fullSnapshot.workspace});
+  assert.throws(()=>store.workspaceSnapshot({...scope,principal:{...principal,accountId:"foreign"}}),/unauthorized/);
+  const filesOnly=await local.refresh({filesOnly:true});
+  assert.equal(filesOnly.published,true);assert.equal(filesOnly.graph,null);
+  assert.equal(local.capture().graph.revision,null);
   assert.equal((await local.refresh()).published,true);
   const base=local.capture();
   assert.equal(base.files.revision.generation,1);

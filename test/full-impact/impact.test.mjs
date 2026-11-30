@@ -16,3 +16,13 @@ test("dirty/untracked/config and deleted baseline consumers; shared attribution 
 test("pre-change proposals and stale graph never imply no impact",()=>{const v=analyzeImpact({...args,proposedPaths:["unknown.ts"],proposedSymbolIds:["missing"],currentGraph:{...currentGraph,state:"stale"}});assert.equal(v.mode,"pre-change");assert.equal(v.coverage,"partial");assert.deepEqual(v.unknownSymbols,["missing"]);assert.match(v.assessment,/insufficient/);assert.ok(v.riskReasons.includes("matching base/current graph unavailable"));});
 test("reject foreign revision/workspace and cap traversal without dropping required checks",()=>{assert.throws(()=>analyzeImpact({...args,current:{...current,scope:{...scope,workspaceId:"foreign"}}}),/scope/);const v=analyzeImpact({...args,limits:{maxNodes:4,maxChanges:1}});assert.equal(v.truncated,true);assert.deepEqual(v.mandatoryChecks,args.mandatoryChecks);});
 test("stale source and unsupported relations remain explicit, never attribute to chat",()=>{const v=analyzeImpact({...args,binding:{...binding,mode:"isolated"},current:{...current,state:"stale"},currentGraph:null});assert.equal(v.attribution,"isolated-workspace");assert.ok(v.riskReasons.includes("partial or stale file manifest"));assert.equal(v.coverage,"partial");});
+
+test("same-package Android tests are naming candidates even without explicit import edges",()=>{
+  const source="app/src/main/kotlin/example/Foo.kt",same="app/src/test/kotlin/example/FooTest.kt",wrong="other/src/test/kotlin/example/FooTest.kt";
+  const b={...base,files:[file(source,"old"),file(same,"test"),file(wrong,"test")]};
+  const c={...current,files:[file(source,"new"),file(same,"test"),file(wrong,"test")]};
+  const v=analyzeImpact({...args,base:b,current:c,baseGraph:graph(b,[]),currentGraph:graph(c,[])});
+  assert.deepEqual(v.testCandidates.map(t=>t.path),[same]);
+  assert.match(v.testCandidates[0].reason,/no dependency edge inferred/);
+  assert.equal(v.consumers.length,0);assert.equal(v.coverage,"partial");
+});

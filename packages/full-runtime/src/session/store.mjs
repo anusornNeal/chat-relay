@@ -547,6 +547,15 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return {acknowledged:true,sequence:seq,gap:floor>0};
     });
   }
+  // Private binding projection: same scoped store read without loading jobs,
+  // claims, history or serializing durable task facts for admission checks.
+  function workspaceSnapshot({principal,taskSessionId}){
+    return read(()=>{
+      const row=owned(principal,taskSessionId);
+      const workspace=db.prepare("SELECT value FROM workspaces WHERE session_id=?").get(row.id);
+      return {session:{revision:row.revision,status:row.status},workspace:workspace?parse(workspace.value):null};
+    });
+  }
   function snapshot({principal,taskSessionId,consumerId,cursor}){
     id(consumerId);
     return read(()=>{
@@ -679,5 +688,5 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     try{transaction(db,()=>{guard();reconcileUncertain(db);db.prepare("UPDATE store_owner SET epoch=NULL WHERE id=1").run();});}
     finally{disposed=true;try{db.close();}finally{ownerGuard.close();}}
   }
-  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,lookupDesktopAction,beginDesktopAction,finishDesktopAction,unresolvedResources,listRecoverableJobs,recoverOwnedJob,lookupOwnedJob,verificationJobs,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,readSessionExport,checkDeleteSession,deleteSession,close});
+  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,lookupDesktopAction,beginDesktopAction,finishDesktopAction,unresolvedResources,listRecoverableJobs,recoverOwnedJob,lookupOwnedJob,verificationJobs,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,workspaceSnapshot,acknowledgeConsumer,listSessions,readSessionExport,checkDeleteSession,deleteSession,close});
 }

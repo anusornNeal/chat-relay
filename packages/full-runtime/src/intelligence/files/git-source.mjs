@@ -43,7 +43,13 @@ export async function createGitFileSource({root,checkTarget,maxPaths=20000,maxFi
   async function list({paths}={}){
     if(await checkTarget(root)!==true)throw new Error("full_unauthorized");
     if(paths!==undefined&&(!Array.isArray(paths)||paths.length>256||paths.some(p=>!eligiblePath(p))))throw new Error("full_invalid_file_hints");
-    const raw=await git(root,["ls-files","-z","--cached","--others","--exclude-standard",...(paths?["--",...paths]:[])],gitTimeoutMs);
+    const observations=await Promise.allSettled([
+      git(root,["ls-files","-z","--cached","--others","--exclude-standard",...(paths?["--",...paths]:[])],gitTimeoutMs),
+      head()
+    ]);
+    const failed=observations.find(result=>result.status==="rejected");
+    if(failed)throw failed.reason;
+    const raw=observations[0].value,observedHead=observations[1].value;
     const unique=new Map();
     let aliases=0;
     for(const name of raw.split("\0")){
@@ -53,7 +59,7 @@ export async function createGitFileSource({root,checkTarget,maxPaths=20000,maxFi
       unique.set(key,name);
     }
     const names=[...unique.values()].sort();
-    return {paths:names.slice(0,maxPaths),head:await head(),complete:names.length<=maxPaths&&aliases===0,omitted:Math.max(0,names.length-maxPaths)+aliases};
+    return {paths:names.slice(0,maxPaths),head:observedHead,complete:names.length<=maxPaths&&aliases===0,omitted:Math.max(0,names.length-maxPaths)+aliases};
   }
   async function locate(relative){
     if(!eligiblePath(relative))return {state:"excluded"};

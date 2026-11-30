@@ -122,9 +122,9 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
         // Full manifest reconciliation on explicit refresh, with unchanged
         // stat/AST reuse. No polling or fabricated watcher coverage.
         const budget=AbortSignal.timeout(8000);
-        const result=await service.refresh({force:true,signal:signal?AbortSignal.any([signal,budget]):budget});
-        const view=service.capture();
-        if(!entry.baseline&&view.files.revision&&result.files?.published)entry.baseline=baselineOf(view);
+        const result=await service.refresh({force:true,filesOnly:Boolean(verificationPaths),signal:signal?AbortSignal.any([signal,budget]):budget});
+        const view=verificationPaths?{files:service.captureFiles()}:service.capture();
+        if(!verificationPaths&&!entry.baseline&&view.files.revision&&result.published&&view.graph.revision?.generation===view.files.revision.generation)entry.baseline=baselineOf(view);
         if(verificationPaths){
           assert(result.published&&view.files.revision?.coverage==="complete"&&view.files.state==="current","full_verification_revision_unavailable");
           const inputs=verificationPaths.map(key=>{
@@ -140,7 +140,7 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
         return {pack,freshness:code?"observed-revision":"session-metadata",observationLimit:code?OBSERVATION:"No code workspace is bound."};
       }
       if(operation==="full.intelligence.acknowledge")return await service.acknowledge(options);
-      assert(code&&service.capture().files.revision,"full_index_refresh_required");
+      assert(code&&service.captureFiles().revision,"full_index_refresh_required");
       if(operation==="full.intelligence.search")return boundedResult(observed(service.search({...options,limit:options.limit??8})));
       if(operation==="full.intelligence.symbols")return boundedResult(observed(service.lookup({...options,limit:options.limit??8})));
       if(operation==="full.intelligence.dependencies")return boundedResult(observed(service.dependencies({...options,maxNodes:32,maxEdges:48})),["edges","nodes"]);

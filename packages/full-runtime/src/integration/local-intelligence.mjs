@@ -20,49 +20,55 @@ export async function createLocalIntelligence({store,principal,taskSessionId,adm
   const binding=initial.workspace;
   const args={principal:scope,taskSessionId};
   let closed=false;
-  function current(){
+  function current({bindingOnly=false}={}){
     if(closed)throw Error("full_integration_closed");
-    const snap=taskRuntime.read(args);
+    const snap=bindingOnly?store.workspaceSnapshot(args):taskRuntime.read(args);
     if(snap.workspace?.workspaceId!==binding.workspaceId||snap.workspace?.state!=="ready"||snap.workspace.rootRef!==binding.rootRef)throw Error("full_integration_binding_changed");
     return snap;
   }
+  const assertBinding=()=>current({bindingOnly:true});
   const source=await createGitFileSource({...limits.source,root:binding.rootRef,checkTarget});
   const authority={...args,workspaceId:binding.workspaceId};
   const index=createFileIndex({scope,source,limits:limits.index,checkPressure,
-    readRevision:()=>{current();return store.readWorkspaceRevision(authority);},
-    publishRevision:({expectedGeneration,revision})=>{current();return store.publishWorkspaceRevision({...authority,expectedGeneration,revision});}});
+    readRevision:()=>{assertBinding();return store.readWorkspaceRevision(authority);},
+    publishRevision:({expectedGeneration,revision})=>{assertBinding();return store.publishWorkspaceRevision({...authority,expectedGeneration,revision});}});
   const graph=createSymbolGraph({scope,fileIndex:index,checkPressure,limits:limits.graph});
   const context=createContextService({scope,store,taskRuntime,graph});
   const verification=createVerificationService({store,taskRuntime,broker});
   const controller=new AbortController();
-  let inFlight=null;
-  async function refresh({force=false,signal}={}){
-    current();
-    if(inFlight)return inFlight;
+  let inFlight=null,inFlightFilesOnly=false;
+  async function refresh({force=false,signal,filesOnly=false}={}){
+    assertBinding();
+    if(inFlight){
+      if(!filesOnly&&inFlightFilesOnly)return inFlight.then(()=>refresh({force,signal,filesOnly}));
+      return inFlight;
+    }
     const combined=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
     const pending=Promise.resolve().then(async()=>{
       try{
         return await admit({principal:scope,taskSessionId,binding,signal:combined,operation:"intelligence.refresh"},async()=>{
-          current();
+          assertBinding();
           const files=await index.refresh({principal:scope,force,signal:combined});
           if(files.error)return {published:false,files,graph:null};
-          const symbols=await graph.refresh({principal:scope,force,signal:combined});
+          if(filesOnly)return {published:true,files,graph:null};
+          const symbols=await graph.refresh({principal:scope,signal:combined});
           return {published:!symbols.error,files,graph:symbols};
         });
       }finally{inFlight=null;}
     });
-    inFlight=pending;return pending;
+    inFlightFilesOnly=filesOnly;inFlight=pending;return pending;
   }
-  function capture(){current();return {files:index.capture({principal:scope}),graph:graph.capture({principal:scope})};}
+  function capture(){assertBinding();return {files:index.capture({principal:scope}),graph:graph.capture({principal:scope})};}
   return Object.freeze({
     refresh,capture,
-    markDirty(paths){current();index.markDirty({principal:scope,paths});},
-    search(input){current();return index.query({...input,principal:scope});},
-    lookup(query){current();return graph.lookup({...(typeof query==="string"?{query}:query),principal:scope});},
-    dependencies(input){current();return graph.traverse({...input,principal:scope});},
+    captureFiles(){assertBinding();return index.capture({principal:scope});},
+    markDirty(paths){assertBinding();index.markDirty({principal:scope,paths});},
+    search(input){assertBinding();return index.query({...input,principal:scope});},
+    lookup(query){assertBinding();return graph.lookup({...(typeof query==="string"?{query}:query),principal:scope});},
+    dependencies(input){assertBinding();return graph.traverse({...input,principal:scope});},
     impact(base,options={}){const latest=capture();return analyzeImpact({...options,scope,binding,base:base.files,current:latest.files,baseGraph:base.graph,currentGraph:latest.graph});},
-    compose(input){current();return context.compose({...input,...args});},
-    acknowledge(input){current();return context.acknowledge({...input,...args});},
+    compose(input){assertBinding();return context.compose({...input,...args});},
+    acknowledge(input){assertBinding();return context.acknowledge({...input,...args});},
     task(){return current();},
     checkpoint(input){current();return taskRuntime.checkpoint({...input,...args});},
     recordJob(input){current();return verification.recordJob({...input,...args});},
