@@ -68,3 +68,44 @@ test("literal modules, TS substitutions, Kotlin extensions, wildcard and ambigui
   assert.equal(g.lookup({principal:scope,query:"target"}).results[0].name,"target");
   assert.equal(v.coverage,"partial");assert.ok(v.stats.resolutionCounts.unresolved>=1);
 });
+
+test("lookup preserves rank, deterministic ties and pagination across repeated queries",async()=>{
+  const names={
+    "a.ts":["alpha","Alpha","ALPHA","alphaOne","AlphaOne","preAlpha","xalpha","ตรวจสอบAlpha","alpha"],
+    "b.ts":["alpha","ALPHA","alphaTwo","prealpha","beta"]
+  };
+  const rows=Object.keys(names).map(key=>file(key,names[key].join("\n")));
+  const f=fixture(rows);
+  const g=createSymbolGraph({scope,fileIndex:f.index,parserFactory:()=>({
+    parse:async files=>files.map(row=>({path:row.path,parsed:{
+      symbols:names[row.path].map((name,offset)=>({name,offset,line:offset+1,column:1,end:offset+1,kind:"function",scope:[],confidence:"syntax"})),
+      imports:[],qualified:[],limitations:[],partial:false
+    }})),close:async()=>{}
+  })});
+  try{
+    assert.equal((await g.refresh({principal:scope})).published,true);
+    const original=g.capture({principal:scope}).symbols;
+    const expected=["a.ts:0","a.ts:8","b.ts:0","a.ts:2","b.ts:1","a.ts:1","a.ts:4","a.ts:3","b.ts:2","a.ts:5","b.ts:3","a.ts:6","a.ts:7"];
+    const collect=()=>{
+      const found=[];let cursor;
+      do{
+        const page=g.lookup({principal:scope,query:"alpha",limit:4,cursor});
+        found.push(...page.results);
+        cursor=page.nextCursor;
+      }while(cursor);
+      assert.ok(found.every(symbol=>original.includes(symbol)));
+      return found.map(symbol=>symbol.source.path+":"+symbol.source.offset);
+    };
+    assert.deepEqual(collect(),expected);
+    assert.deepEqual(g.lookup({principal:scope,query:"ALPHA",limit:2}).results.map(s=>s.name),["ALPHA","ALPHA"]);
+    assert.deepEqual(g.lookup({principal:scope,query:"ตรวจสอบ"}).results.map(s=>s.name),["ตรวจสอบAlpha"]);
+    assert.deepEqual(g.lookup({principal:scope,query:"beta"}).results.map(s=>s.name),["beta"]);
+    assert.equal(g.lookup({principal:scope,query:"absent"}).results.length,0);
+    assert.deepEqual(collect(),expected);
+    const cursor=g.lookup({principal:scope,query:"alpha",limit:4}).nextCursor;
+    assert.throws(()=>g.lookup({principal:scope,query:"ALPHA",cursor}),/full_graph_cursor_stale/);
+    f.set(rows);
+    await g.refresh({principal:scope});
+    assert.throws(()=>g.lookup({principal:scope,query:"alpha",cursor}),/full_graph_cursor_stale/);
+  }finally{g.dispose({principal:scope});}
+});

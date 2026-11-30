@@ -2275,7 +2275,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
 
   register(
     "terminal_kill",
-    "Terminate a terminal session and its child process tree.",
+    "Request terminal process-tree termination. After the root has exited, explicitly abandon remaining output capture without claiming descendants stopped.",
     "terminal",
     { sessionId: terminalSessionIdSchema },
     ({ sessionId }) => ({ action: "terminal.kill", sessionId }),
@@ -2337,7 +2337,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
 
   register(
     "force_terminate",
-    "Desktop-Commander-compatible alias for terminating a terminal session.",
+    "Desktop-Commander-compatible alias for terminal_kill. After root exit, abandons remaining capture without claiming descendants stopped.",
     "terminal",
     { sessionId: terminalSessionIdSchema },
     ({ sessionId }) => ({ action: "terminal.kill", sessionId }),

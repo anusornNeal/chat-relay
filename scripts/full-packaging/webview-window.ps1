@@ -12,6 +12,7 @@ public static class RelayQaWindow {
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd,StringBuilder text,int max);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,StringBuilder text,int max);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
 }
 '@
@@ -22,7 +23,11 @@ $script:matches=[Collections.Generic.List[object]]::new()
  if ($owner -eq $GuiProcessId -and [RelayQaWindow]::IsWindowVisible($window)) {
   $title=[Text.StringBuilder]::new(512)
   [void][RelayQaWindow]::GetWindowText($window,$title,512)
-  if ($title.Length -gt 0) { $script:matches.Add([pscustomobject]@{handle=$window.ToInt64();title=$title.ToString()}) }
+  if ($title.Length -gt 0) {
+   $className=[Text.StringBuilder]::new(256)
+   [void][RelayQaWindow]::GetClassName($window,$className,256)
+   $script:matches.Add([pscustomobject]@{handle=$window.ToInt64();title=$title.ToString();className=$className.ToString()})
+  }
  }
  return $true
 },[IntPtr]::Zero) | Out-Null

@@ -154,6 +154,22 @@ try{
  await page.getByRole("tab",{name:"Activity",exact:true}).focus();await page.keyboard.press("ArrowRight");
  assert.equal(await page.getByRole("tab",{name:"Changes",exact:true}).getAttribute("aria-selected"),"true");await tab("Activity");
  record("keyboardSearchAndTabs");
+ await page.locator(".event-row").first().waitFor({state:"visible"});
+ const languageContinuity=await page.evaluate(async()=>{
+  const read=()=>[...document.querySelectorAll(".event-time")].map(el=>({at:el.getAttribute("datetime"),text:el.textContent}));
+  const before=read(),NativeDateTimeFormat=Intl.DateTimeFormat;let created=0;
+  Intl.DateTimeFormat=function(...args){created++;return new NativeDateTimeFormat(...args);};
+  try{
+   window.dispatchEvent(new Event("languagechange"));
+   document.getElementById("tab-evidence").click();await new Promise(resolve=>requestAnimationFrame(resolve));
+   document.getElementById("tab-activity").click();await new Promise(resolve=>requestAnimationFrame(resolve));
+   const after=read(),options={hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false};
+   return {before,after,created,expected:after.map(row=>new Date(row.at).toLocaleTimeString([],options))};
+  }finally{Intl.DateTimeFormat=NativeDateTimeFormat;window.dispatchEvent(new Event("languagechange"));}
+ });
+ assert.ok(languageContinuity.before.length>0);assert.deepEqual(languageContinuity.after,languageContinuity.before);
+ assert.deepEqual(languageContinuity.after.map(row=>row.text),languageContinuity.expected);assert.equal(languageContinuity.created,1);
+ record("languageChangeTimestampContinuity",{rows:languageContinuity.after.length,formattersCreated:languageContinuity.created,localeParity:true});
  const fonts=await page.evaluate(()=>({thai:document.fonts.check('16px "LINE Seed Sans TH"'),inter:document.fonts.check('12px "Inter Variable"')}));assert.ok(fonts.thai&&fonts.inter);record("localFontsLoaded",fonts);
  await page.getByRole("button",{name:"Session details",exact:true}).click();await expectText("Waiting to start");await expectText(ids[0]);
  await page.getByRole("button",{name:"Copy session ID",exact:true}).click();
@@ -186,12 +202,24 @@ try{
  assert.equal(saved.selectedId,ids[0]);assert.equal(saved.tab,"Output");assert.ok(JSON.stringify(saved).length<=2048);assert.equal(JSON.stringify(saved).includes("Build output"),false);
  record("smallMetadataOnlyPersistence");
  await sample("visible-warm");
+ const immediateScroll=await page.locator(".panel-scroll").evaluate(el=>new Promise((resolve,reject)=>{
+  let timer;
+  const changed=()=>queueMicrotask(()=>{
+   clearTimeout(timer);
+   const value=JSON.parse(localStorage.getItem("relay-full-view:v1"));
+   resolve({top:el.scrollTop,saved:value?.scroll?.Output});
+  });
+  el.addEventListener("scroll",changed,{once:true});
+  timer=setTimeout(()=>{el.removeEventListener("scroll",changed);reject(Error("changed scroll event missing"));},3000);
+  el.scrollTop=337;
+ }));
+ assert.equal(immediateScroll.top,337);assert.equal(immediateScroll.saved,immediateScroll.top,"changed scroll is durable before native close without a debounce delay");
  await closeWindow();await sleep(1200);await sample("tray-settled");const requestsBeforeClose=requests;
  for(let i=0;i<10;i++)invalidate();await sleep(500);assert.equal(requests,requestsBeforeClose,"Hidden UI must not request snapshots");
  record("hiddenHasNoSnapshotWork");
  const reopenMs=await reopen();await expectText("[redacted]");assert.equal(await page.getByRole("tab",{name:"Output",exact:true}).getAttribute("aria-selected"),"true");
- const scroll=await page.locator(".panel-scroll").evaluate(el=>el.scrollTop);assert.ok(scroll>0,"restored output scroll");
- record("restoredSessionTabScroll",{reopenMs,scroll});await sample("reopened");
+ const scroll=await until(async()=>{const value=await page.locator(".panel-scroll").evaluate(el=>el.scrollTop);return value===immediateScroll.top?value:false;},"exact output scroll restored after native X");
+ record("restoredSessionTabScroll",{reopenMs,scroll,expectedScroll:immediateScroll.top,changedScrollPersistedSynchronously:true});await sample("reopened");
  for(let i=0;i<cycles;i++){
   await closeWindow();invalidate();const began=performance.now();
   invalidate("presentation.open");invalidate("presentation.open");invalidate("presentation.open");await connect();await expectText("Fix Windows job exit handling");

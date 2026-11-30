@@ -42,6 +42,16 @@ export function activityView(event){
   const detail=safeText(event?.path)||safeText(event?.project);
   return {title,icon,detail,failed:event?.ok===false,running:event?.status==="running",action:safeText(event?.action)||safeText(event?.type)};
 }
+// Rows share their presentation between filtering and rendering for one snapshot.
+export function activityRows(events){
+  return events.map(event=>({event,formatted:activityView(event)}));
+}
+export function filterActivityRows(rows,query="",issuesOnly=false){
+  const needle=safeText(query).trim().toLocaleLowerCase();
+  if(!needle&&!issuesOnly)return rows;
+  return rows.filter(({event,formatted})=>(!issuesOnly||event.ok===false)&&
+    (!needle||[formatted.title,formatted.detail,event.project].join(" ").toLocaleLowerCase().includes(needle)));
+}
 export function sessionLabel(status){
   return ({active:"In progress",pending:"Pending",running:"Running",blocked:"Blocked","ready-for-review":"Ready for review",completed:"Completed",failed:"Failed",cancelled:"Cancelled","outcome-unknown":"Outcome unknown",monitoring:"Monitoring",observing:"Monitoring"})[status]??"Unknown";
 }
@@ -66,10 +76,18 @@ export function durationLabel(seconds){
   const hours=Math.floor(total/3600),minutes=Math.floor(total%3600/60),rest=total%60;
   return hours?`${hours}h ${minutes}m`:minutes?`${minutes}m ${rest}s`:`${rest}s`;
 }
+let timeFormatter;
+export function resetTimeFormatter(){timeFormatter=undefined;}
 export function timeLabel(value){
   if(!value)return "";
   const date=new Date(value);
-  return Number.isNaN(date.valueOf())?safeText(value).slice(0,16):date.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+  if(Number.isNaN(date.valueOf()))return safeText(value).slice(0,16);
+  // Read local clock fields on every call, so an OS timezone change or a DST
+  // boundary cannot leave a cached default-zone formatter showing stale time.
+  // UTC is only the formatting carrier; locale digits/hour cycle stay native.
+  const clock=Date.UTC(2000,0,1,date.getHours(),date.getMinutes(),date.getSeconds());
+  timeFormatter??=new Intl.DateTimeFormat([],{hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false,timeZone:"UTC"});
+  return timeFormatter.format(clock);
 }
 export function verificationLabel(outcome){
   return ({pass:"Passed",passed:"Passed",fail:"Failed",failed:"Failed",blocked:"Blocked","not-run":"Not run",unknown:"Outcome unknown"})[outcome]??"Not verified";

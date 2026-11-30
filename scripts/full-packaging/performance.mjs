@@ -80,10 +80,15 @@ delete env.CHAT_RELAY_FULL_BOOTSTRAP;
 process.env.TEST_ADMIN_TOKEN="test-admin";
 let worker,runner,dbFile,report,clean=true;
 let measuredIdentities=[],workerIdentities=[],managedRootIdentity=null,workerRootIdentity=null;
-const cleanup={managedRunners:0,storeOwnersReleased:0,remainingManagedProcesses:0,unknownManagedProcesses:0,workerStopped:false,remainingWorkerProcesses:null,unknownWorkerProcesses:null,fixtureRemoved:false,managedFallback:null,workerStop:null,managedStops:[]};
+const cleanup={managedRunners:0,storeOwnersReleased:0,remainingManagedProcesses:0,unknownManagedProcesses:0,workerStopped:false,remainingWorkerProcesses:null,unknownWorkerProcesses:null,fixtureRemoved:false,managedFallback:null,workerStop:null,managedStops:[],managedIdentityChecks:[]};
 const rows=[];
 let currentStep="fixture-setup",currentVariant=null,currentLaunch=null,lastRefresh=null,measurementFailed=false;
 const safeCode=value=>typeof value==="string"&&/^[A-Za-z0-9_.:-]{1,128}$/.test(value)?value:null;
+function recordFailure(error){
+  report??={kind:codingWorkflow?"real-loopback-coding-e2e":"real-loopback-cli-full-performance",version:codingWorkflow?2:1,transport,createdAt:new Date().toISOString(),incomplete:true,rows};
+  // A later cleanup attempt must not replace the first measurement failure.
+  report.failure??={variant:currentVariant,launch:currentLaunch,step:currentStep,errorName:safeCode(error.name),errorCode:safeCode(error.code),refresh:lastRefresh};
+}
 function refreshEvidence(value,depth=0){
   if(value===null||typeof value==="boolean"||typeof value==="number"&&Number.isFinite(value))return value;
   if(typeof value==="string")return safeCode(value)??"[redacted]";
@@ -138,8 +143,46 @@ async function stopRunner(){
   if(exiting&&hadStore&&wasMeasured)assert.equal(storeOwnerReleased,true,"measured Full store owner release must be observed");
   let processCheck=null;
   if(exiting&&measuredIdentities.length){
-    processCheck=await remainingProcessIdentities(measuredIdentities);
+    // CIM may enumerate an exiting child whose counters/birth are already
+    // unavailable. Reconcile only the same captured identities; never signal
+    // a PID or treat an unreadable identity as confirmed exit.
+    const started=performance.now(),pollBudgetMs=5000,pollIntervalMs=250;
+    const identityCheck={variant:currentVariant,launch:currentLaunch,startedAt:new Date().toISOString(),
+      pollBudgetMs,pollIntervalMs,observationLimit:24,omittedObservations:0,
+      // A collector has its own timeout; this is a polling budget, not a hard
+      // five-second wall-clock bound for a collection already in progress.
+      identities:measuredIdentities.map(({pid,birth})=>({pid,birth})),observations:[],complete:false};
+    cleanup.managedIdentityChecks.push(identityCheck);
+    try{
+      do{
+        processCheck=await remainingProcessIdentities(identityCheck.identities);
+        identityCheck.observations.push({at:new Date().toISOString(),elapsedMs:performance.now()-started,
+          remaining:processCheck.remaining,unknown:processCheck.unknown});
+        if(identityCheck.observations.length>identityCheck.observationLimit){
+          identityCheck.observations.splice(1,1);identityCheck.omittedObservations++;
+        }
+        if(processCheck.remaining.length===0&&processCheck.unknown.length===0){identityCheck.complete=true;break;}
+        const remainingMs=pollBudgetMs-(performance.now()-started);
+        if(remainingMs<=0)break;
+        await delay(Math.min(pollIntervalMs,remainingMs));
+      }while(performance.now()-started<pollBudgetMs);
+    }catch(error){
+      identityCheck.observationError=safeCode(error.code)??safeCode(error.name)??"identity-observation-failed";throw error;
+    }finally{
+      identityCheck.finishedAt=new Date().toISOString();identityCheck.elapsedMs=performance.now()-started;
+    }
     cleanup.remainingManagedProcesses=processCheck.remaining.length;cleanup.unknownManagedProcesses=processCheck.unknown.length;
+    if(!identityCheck.complete){
+      recordFailure({name:"AssertionError",code:"ERR_ASSERTION"});
+      report.shutdownIdentityFailure??=identityCheck;
+      report.cleanup={...cleanup,confirmed:false,teardownSucceeded:false,fixtureRetainedForFailure:true};
+      // Checkpoint the initial ambiguity before either strict assertion throws.
+      // A later finally retry appends evidence without replacing this record.
+      try{
+        if(output){await fs.mkdir(path.dirname(output),{recursive:true});await fs.writeFile(output,JSON.stringify(report,null,2)+"\n");}
+        else console.error(JSON.stringify({failure:report.failure,shutdownIdentityFailure:identityCheck}));
+      }catch(error){identityCheck.checkpointError=safeCode(error.code)??"identity-checkpoint-failed";}
+    }
     assert.equal(processCheck.remaining.length,0,"owned managed child survived CLI shutdown");
     assert.equal(processCheck.unknown.length,0,"managed child shutdown identity could not be confirmed");
   }
@@ -395,8 +438,7 @@ try{
 
 }catch(error){
   measurementFailed=true;
-  report??={kind:codingWorkflow?"real-loopback-coding-e2e":"real-loopback-cli-full-performance",version:codingWorkflow?2:1,transport,createdAt:new Date().toISOString(),incomplete:true,rows};
-  report.failure={variant:currentVariant,launch:currentLaunch,step:currentStep,errorName:safeCode(error.name),errorCode:safeCode(error.code),refresh:lastRefresh};
+  recordFailure(error);
   throw error;
 }finally{
   try{await stopRunner();}catch(error){

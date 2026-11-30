@@ -163,7 +163,7 @@ const LEGACY_EFFECTS=new Set(["fs.editMany","fs.write","fs.edit","fs.mkdir","fs.
 function legacyBusy(){
   if(legacyEffectsInFlight)return true;
   const observed=terminals.observability();
-  return observed.sessions.some(s=>s.status==="running")||observed.activeExecJobs>0||observed.queuedJobs>0;
+  return observed.sessions.some(s=>s.status==="running")||observed.drainingSessions>0||observed.activeExecJobs>0||observed.queuedJobs>0;
 }
 function currentWorkSummary() {
   const work=summarizeAgentWork({

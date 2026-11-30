@@ -183,10 +183,15 @@ export function createSymbolGraph({scope,fileIndex,checkPressure=()=>false,limit
   function lookup({principal,query,limit=30,cursor}){
     const view=capture({principal});assert(typeof query==="string"&&query.length>0&&query.length<=128,"full_invalid_symbol_query");limit=bound(limit,30,100);
     const key=digest([view.revision,query]);let offset=0;if(cursor){assert(cursor.key===key&&Number.isSafeInteger(cursor.offset)&&cursor.offset>=0,"full_graph_cursor_stale");offset=cursor.offset;}
-    const needle=query.toLowerCase();
-    const rank=s=>s.name===query?0:s.name.toLowerCase()===needle?1:s.name.toLowerCase().startsWith(needle)?2:3;
-    const matches=view.symbols.filter(s=>s.name.toLowerCase().includes(needle)).sort((a,b)=>rank(a)-rank(b)||order(a.name,b.name)||order(a.source.path,b.source.path)||a.source.offset-b.source.offset);
-    return {state:view.state,revision:view.revision,coverage:view.coverage,results:matches.slice(offset,offset+limit),nextCursor:offset+limit<matches.length?{key,offset:offset+limit}:null,limitations:view.limitations};
+    const needle=query.toLowerCase(),matches=[];
+    // Fold and rank once per candidate instead of repeating both in sort.
+    // Query-local ranks leave immutable graph nodes and cursor identity intact.
+    for(const symbol of view.symbols){
+      const folded=symbol.name.toLowerCase();
+      if(folded.includes(needle))matches.push({symbol,rank:symbol.name===query?0:folded===needle?1:folded.startsWith(needle)?2:3});
+    }
+    matches.sort((a,b)=>a.rank-b.rank||order(a.symbol.name,b.symbol.name)||order(a.symbol.source.path,b.symbol.source.path)||a.symbol.source.offset-b.symbol.source.offset);
+    return {state:view.state,revision:view.revision,coverage:view.coverage,results:matches.slice(offset,offset+limit).map(match=>match.symbol),nextCursor:offset+limit<matches.length?{key,offset:offset+limit}:null,limitations:view.limitations};
   }
   function traverse({principal,files,direction="consumers",depth=3,maxNodes=128,maxEdges=256}){
     check(principal);const view=capture({principal});assert(Array.isArray(files)&&files.length>0&&files.length<=64&&files.every(p=>typeof p==="string"&&p.length<=1024),"full_invalid_graph_roots");

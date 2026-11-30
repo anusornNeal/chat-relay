@@ -17,6 +17,8 @@ const MAX_OUTPUT_WAIT_MS = 15_000;
 const MAX_WAITERS_PER_SESSION = 8;
 const MAX_INPUT_CHARS = 8 * 1024;
 const MAX_SESSIONS = 8;
+const MAX_RETAINED_SESSIONS = 128;
+const MAX_RETAINED_SESSION_CHARS = 4 * 1024 * 1024;
 const MAX_BATCH_SIZE = 20;
 const MAX_BATCH_CONCURRENCY = 8;
 const DEFAULT_BATCH_CONCURRENCY = 4;
@@ -31,6 +33,10 @@ const MAX_BATCH_READ_CHARS = 24 * 1024;
 const MAX_JOB_READ_CHARS = 8 * 1024;
 const MAX_RETAINED_BATCHES = 64;
 const ENDED_TTL_MS = 30 * 60 * 1000;
+
+// Stdin errors can outlive the root and pending write callbacks. Once capture
+// closes, keep only a session-free sink rather than retaining its buffer graph.
+const ignoreClosedStdinError = () => {};
 
 const BLOCKED_COMMANDS = [
   /\b(mkfs|mount|umount|fdisk|dd|parted|diskpart|sudo|su|passwd)\b/i,
@@ -540,6 +546,9 @@ export class TerminalManager {
     this.platform = options.platform ?? process.platform;
     this.shell = shellForPlatform(this.platform, options.shell);
     this.sessions = new Map();
+    this.spawnSession = options.spawnSession ?? spawn;
+    this.terminateSession = options.terminateSession ?? terminateProcessTree;
+    this.completionSequence = 0;
     this.processEpoch = options.processEpoch ?? randomUUID();
     this.execOutputs = new CompactExecOutputStore(this.processEpoch);
     this.batches = new Map();
@@ -710,18 +719,27 @@ export class TerminalManager {
   getContinuityConfig() {
     const activeSessions = [...this.sessions.values()]
       .filter((session) => session.status === "running").length;
-    return terminalContinuityConfig(this.processEpoch, activeSessions);
+    return {
+      ...terminalContinuityConfig(this.processEpoch, activeSessions),
+      drainingSessions: [...this.sessions.values()].filter(session => !session.closed && session.status !== "running").length,
+      completedSessionRetention: {
+        scope: "legacy", ttlMs: ENDED_TTL_MS, maxSessions: MAX_RETAINED_SESSIONS,
+        maxOutputChars: MAX_RETAINED_SESSION_CHARS, eviction: "oldest-completed",
+      },
+    };
   }
 
   observability() {
     this.#cleanup();
     return {
       ok: true,
+      drainingSessions: [...this.sessions.values()].filter(session => !session.owned && !session.closed && session.status !== "running").length,
       sessions: [...this.sessions.values()].filter(session=>!session.owned).map((session) => ({
         sessionId: session.id,
         processEpoch: session.processEpoch,
         type: session.type,
         status: session.status,
+        ...this.#captureState(session),
         exitCode: session.exitCode,
         startedAt: session.startedAt,
         endedAt: session.endedAt,
@@ -760,6 +778,10 @@ export class TerminalManager {
     const session = this.#get(sessionId);
     if (!session) return terminalSessionMiss(sessionId, this.processEpoch);
     if(session.owned&&session.owned.reservation!==reservation)throw new Error("full_owned_job_requires_broker");
+    return this.#readSession(session, afterSeq, maxChars);
+  }
+
+  #readSession(session, afterSeq, maxChars) {
     const limit = Math.min(Math.max(Number(maxChars) || MAX_READ_CHARS, 1024), MAX_READ_CHARS);
     const oldestSeq = session.chunks[0]?.seq ?? session.nextSeq;
     const chunks = [];
@@ -786,7 +808,7 @@ export class TerminalManager {
       throw new Error("invalid_wait_ms");
     }
     const initial = this.read(sessionId, afterSeq, maxChars,reservation);
-    if (!waitMs || initial.status !== "running" || initial.chunks.length || initial.truncated) {
+    if (!waitMs || (initial.status !== "running" && !initial.outputDraining) || initial.chunks.length || initial.truncated) {
       return initial;
     }
     const session = this.#get(sessionId);
@@ -799,8 +821,11 @@ export class TerminalManager {
         if (timer === null) return;
         clearTimeout(timer);
         timer = null;
+        // This waiter already passed ownership checks. Snapshot its capture
+        // before cleanup: an old root may reach close after its replay TTL.
+        const page = this.#readSession(session, afterSeq, maxChars);
         session.waiters.delete(finish);
-        resolve(this.read(sessionId, afterSeq, maxChars,reservation));
+        resolve(page);
       };
       session.waiters.add(finish);
       timer = setTimeout(finish, waitMs);
@@ -831,9 +856,21 @@ export class TerminalManager {
     const session = this.#get(sessionId);
     if (!session) return terminalSessionMiss(sessionId, this.processEpoch);
     if(session.owned)throw new Error("full_owned_job_requires_broker");
-    if (session.status !== "running") return this.#summary(session);
+    if (session.status !== "running") {
+      if (!session.closed && !session.captureAbandoned) {
+        // A descendant may still hold an inherited output pipe. The exited
+        // root's PID is no longer safe to signal. An explicit legacy kill can
+        // abandon only our capture, preserving buffered output and its limits.
+        session.captureAbandoned = true;
+        session.process.stdin?.destroy();
+        session.process.stdout.destroy();
+        session.process.stderr.destroy();
+        this.#notifyWaiters(session);
+      }
+      return this.#summary(session);
+    }
 
-    await terminateProcessTree(this.platform, session.pid);
+    await this.terminateSession(this.platform, session.pid);
     return this.#summary(session);
   }
 
@@ -990,8 +1027,8 @@ export class TerminalManager {
 
   #spawnSession({ type, command, cwd, args, observability, owned = null }) {
     this.#cleanup();
-    const running = [...this.sessions.values()].filter((session) => session.status === "running").length;
-    if (running >= MAX_SESSIONS) throw new Error("too_many_sessions");
+    const open = [...this.sessions.values()].filter(session => !session.closed).length;
+    if (open >= MAX_SESSIONS) throw new Error("too_many_sessions");
 
     const spawnOptions={cwd,windowsHide:true,stdio:["pipe","pipe","pipe"],detached:this.platform!=="win32"};
     let child;
@@ -1003,7 +1040,7 @@ export class TerminalManager {
         child=owned.launchOwned(this.shell.file,args,spawnOptions,{jobId:owned.jobId});
         if(!child?.on||!child.stdout||!child.stderr)throw new Error("full_owned_launch_unknown");
       }catch(error){owned.reservation.quarantine();throw error;}
-    }else child=spawn(this.shell.file,args,spawnOptions);
+    }else child=this.spawnSession(this.shell.file,args,spawnOptions);
 
     const session = {
       id: createTerminalSessionId(this.processEpoch, randomUUID()),
@@ -1013,6 +1050,8 @@ export class TerminalManager {
       cwd,
       pid: child.pid,
       process: child,
+      closed: false,
+      completionSequence: null,
       status: "running",
       exitCode: null,
       signal: null,
@@ -1030,18 +1069,26 @@ export class TerminalManager {
     // Preserve multibyte characters split across OS pipe reads.
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (data) => this.#append(session, "stdout", data));
-    child.stderr.on("data", (data) => this.#append(session, "stderr", data));
-    child.on("error", (error) => {
-      this.#append(session,"stderr",error.message+os.EOL);
-      if(owned){
-        if(!child.pid){
-          session.status="exited";session.exitCode=null;session.endedAt=new Date().toISOString();
-          owned.reservation.spawnFailed();
-          this.#notifyWaiters(session);
-        }else owned.reservation.quarantine();
-      }
-    });
+    const onStdout = data => this.#append(session, "stdout", data);
+    const onStderr = data => this.#append(session, "stderr", data);
+    const onError = error => {
+      this.#append(session, "stderr", error.message + os.EOL);
+      if (!child.pid) {
+        session.status = "exited";
+        session.exitCode = null;
+        session.endedAt = new Date().toISOString();
+        owned?.reservation.spawnFailed();
+        this.#notifyWaiters(session);
+      } else owned?.reservation.quarantine();
+    };
+    const onStdinError = error => {
+      session.inputError = typeof error.code === "string" ? error.code.slice(0, 64) : "terminal_input_failed";
+      this.#notifyWaiters(session);
+    };
+    child.stdout.on("data", onStdout);
+    child.stderr.on("data", onStderr);
+    child.stdin?.on("error", onStdinError);
+    child.on("error", onError);
     if(owned&&child.pid){
       // Capture OS birth identity, not a guessed start time from this process.
       // Failure or a fast exit remains unknown; never clear a claim on that basis.
@@ -1053,13 +1100,30 @@ export class TerminalManager {
         owned.identity=identity;
       }).catch(()=>{try{owned.reservation.quarantine();}catch{}});
     }
-    child.on("exit", (code, signal) => {
+    const onExit = (code, signal) => {
       session.status = "exited";
       session.exitCode = code;
       session.signal = signal;
       session.endedAt = new Date().toISOString();
       if(owned)owned.reservation.rootExited();
       this.#notifyWaiters(session);
+    };
+    child.on("exit", onExit);
+    child.once("close", (code, signal) => {
+      if (session.status === "running") onExit(code, signal);
+      // Exit can precede final pipe data. Retain the capture and active slot
+      // until close, then release only this session's process/listener graph.
+      session.closed = true;
+      session.completionSequence = ++this.completionSequence;
+      child.stdout.off("data", onStdout);
+      child.stderr.off("data", onStderr);
+      child.stdin?.off("error", onStdinError);
+      child.stdin?.on("error", ignoreClosedStdinError);
+      child.off("error", onError);
+      child.off("exit", onExit);
+      session.process = null;
+      this.#notifyWaiters(session);
+      this.#cleanup();
     });
 
     return this.#summary(session);
@@ -1174,6 +1238,16 @@ export class TerminalManager {
     for (const notify of session.waiters) notify();
   }
 
+  #captureState(session) {
+    return {
+      outputDraining: !session.closed && session.status !== "running",
+      ...(session.captureAbandoned ? {
+        captureAbandoned: true, outputIncomplete: true, descendantState: "unknown",
+      } : {}),
+      ...(session.inputError ? { inputError: session.inputError } : {}),
+    };
+  }
+
   #summary(session) {
     return {
       sessionId: session.id,
@@ -1183,6 +1257,7 @@ export class TerminalManager {
       cwd: session.cwd,
       pid: session.pid,
       status: session.status,
+      ...this.#captureState(session),
       exitCode: session.exitCode,
       signal: session.signal,
       startedAt: session.startedAt,
@@ -1207,8 +1282,23 @@ export class TerminalManager {
   #cleanup() {
     const now = Date.now();
     for (const [id, session] of this.sessions) {
-      if (session.status === "running" || !session.endedAt) continue;
+      if (!session.closed || session.status === "running" || !session.endedAt) continue;
       if (now - Date.parse(session.endedAt) > ENDED_TTL_MS) this.sessions.delete(id);
+    }
+    // Same-process replay is bounded by age, count and captured characters.
+    // Never evict a running/draining session or a Full-owned compatibility
+    // session under legacy capacity pressure; native Full has its own owner.
+    const completed = [...this.sessions.values()].filter(session => session.closed && !session.owned);
+    let retainedChars = completed.reduce((total, session) => total + session.totalChars, 0);
+    let retainedCount = completed.length;
+    if (retainedCount > MAX_RETAINED_SESSIONS || retainedChars > MAX_RETAINED_SESSION_CHARS) {
+      completed.sort((a, b) => a.completionSequence - b.completionSequence);
+    }
+    for (const session of completed) {
+      if (retainedCount <= MAX_RETAINED_SESSIONS && retainedChars <= MAX_RETAINED_SESSION_CHARS) break;
+      this.sessions.delete(session.id);
+      retainedCount -= 1;
+      retainedChars -= session.totalChars;
     }
     for (const [id, batch] of this.batches) {
       if (!batch.endedAt) continue;

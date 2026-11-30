@@ -46,15 +46,69 @@ const report={kind:"actual-installed-tauri-gui-loopback",version:1,runId,started
     "Core excludes overlapping Full and legacy terminal effects, so their continuity is tested in separate workload phases.",
     "The observer and loopback Worker are outside the measured CLI tree."]};
 let worker,runner,reopenRequest,base,creds,config,stateDirectory,guiBinary,core,host,gui,taskSessionId,workspaceRoot,jobId,legacyId,ownerEpoch;
-let step="prepare",rpcId=0,stopping=false;
-const secrets=[],known=new Map();
+let step="prepare",rpcId=0,stopping=false,legacyRequested=false;
+const secrets=[],known=new Map(),runnerLogs=[];
 for(const signal of ["SIGINT","SIGTERM"])process.on(signal,()=>{stopping=true;});
 function remember(tree){for(const row of tree.processes)known.set(row.pid+":"+row.birth,{pid:row.pid,birth:row.birth});}
 async function save(){await fs.mkdir(path.dirname(output),{recursive:true});await fs.writeFile(output,JSON.stringify(report,null,2)+"\n");}
-function safeError(error){
-  let message=String(error?.message??error).slice(0,6000);
-  for(const secret of secrets)if(secret)message=message.split(secret).join("[redacted]");
-  return {step,message:message.replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi,"Bearer [redacted]")};
+function redacted(value,limit=6000){
+  let text=String(value??"");
+  for(const secret of secrets)if(secret)text=text.split(secret).join("[redacted]");
+  return text.replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi,"Bearer [redacted]").slice(-limit).toWellFormed();
+}
+function safeError(error){return {step,message:redacted(error?.message??error)};}
+function runnerLogSnapshot(){
+  return runnerLogs.map(row=>({step:row.step,pid:row.pid,closedAt:row.closedAt,exitCode:row.exitCode,signal:row.signal,
+    streams:Object.fromEntries(["stdout","stderr"].map(stream=>{
+      const end=row[stream].lastIndexOf("\n")+1,complete=row[stream].slice(0,end);
+      return [stream,{text:redacted(complete,8192),capturedChars:complete.length,
+        captureDroppedChars:row.dropped[stream],trailingPartialChars:row[stream].length-end}];
+    }))}));
+}
+const statSummary=value=>({bytes:value.size,createdAt:value.birthtime.toISOString(),modifiedAt:value.mtime.toISOString()});
+async function crashpadDiagnostics(){
+  if(!stateDirectory)return {unavailable:"No fixture state directory"};
+  const directory=path.join(stateDirectory,"webview","EBWebView","Crashpad"),result={directory,reports:[]};
+  try{
+    const file=path.join(directory,"watson_metadata"),stat=await fs.stat(file),handle=await fs.open(file,"r");
+    const buffer=Buffer.alloc(8192);let bytesRead;
+    try{({bytesRead}=await handle.read(buffer,0,buffer.length,0));}finally{await handle.close();}
+    const raw=buffer.subarray(0,bytesRead).toString("latin1"),fields={};
+    // Read only bounded, allowlisted ASCII fields, never crash-dump memory.
+    for(const name of ["ApplicationName","ApplicationVersion","ModuleName","ModuleVersion","ModuleOffset","ProcessType","SubCode","process_id"]){
+      const match=raw.match(new RegExp("\\b"+name+"=([^;\\x00]{1,256})"));
+      if(match)fields[name]=redacted(match[1],256);
+    }
+    result.metadata={...statSummary(stat),readTruncated:stat.size>bytesRead,fields};
+  }catch(error){result.metadataError=safeError(error);}
+  try{
+    const directoryEntries=await fs.opendir(path.join(directory,"reports"));
+    for await(const entry of directoryEntries){
+      if(!entry.isFile()||!entry.name.toLowerCase().endsWith(".dmp"))continue;
+      if(result.reports.length===8){result.reportsTruncated=true;break;}
+      result.reports.push({name:entry.name,...statSummary(await fs.stat(path.join(directory,"reports",entry.name)))});
+    }
+  }catch(error){result.reportsError=safeError(error);}
+  return result;
+}
+async function failureDiagnostics(){
+  const result={startedAt:new Date().toISOString(),step,limits:{
+    cliRecords:8,streamViewUtf16Chars:8192,streamCaptureUtf16Chars:16384,
+    processRows:64,crashMetadataBytes:8192,crashReportStats:8,dumpContentsRead:false,
+    observation:"Failure-only diagnostics before teardown; not a performance acceptance sample",
+  }};
+  const work=[
+    ["nativeWindow",async()=>gui&&guiBinary?windows():{unavailable:"No observed GUI identity"}],
+    ["ownedProcessTree",async()=>{
+      if(!alive(runner))return {unavailable:"Fixture runner already exited"};
+      const tree=await processTreeSnapshot(runner.pid);remember(tree);
+      return {...tree,processes:tree.processes.slice(0,64),rowsTruncated:tree.processes.length>64};
+    }],
+    ["browserCrash",crashpadDiagnostics],
+  ];
+  const outcomes=await Promise.allSettled(work.map(([,read])=>read()));
+  outcomes.forEach((outcome,index)=>{result[work[index][0]]=outcome.status==="fulfilled"?outcome.value:{error:safeError(outcome.reason)};});
+  result.runnerOutput=runnerLogSnapshot();result.finishedAt=new Date().toISOString();return result;
 }
 async function waitFor(label,work,ms=30000){
   const until=performance.now()+ms;let last;
@@ -104,9 +158,34 @@ async function ready(){
   return ["full.sessions","full.workspace.isolated","full.jobs","full.verification"].every(cap=>current.protocol?.capabilities?.includes(cap))?current:null;
 }
 function cli(){
-  return spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
+  const child=spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
     cwd:repo,env:{...childEnvironment,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},
-    stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
+    stdio:["ignore","pipe","pipe","ipc"],windowsHide:true});
+  const row={step,pid:child.pid,stdout:"",stderr:"",dropped:{stdout:0,stderr:0},droppingLine:{stdout:false,stderr:false}};
+  runnerLogs.push(row);if(runnerLogs.length>8)runnerLogs.shift();
+  const append=(stream,chunk)=>{
+    let data=String(chunk);
+    if(row.droppingLine[stream]){
+      const end=data.indexOf("\n");
+      if(end<0){row.dropped[stream]+=data.length;return;}
+      row.dropped[stream]+=end+1;data=data.slice(end+1);row.droppingLine[stream]=false;
+    }
+    const combined=row[stream]+data;
+    if(combined.length<=16384){row[stream]=combined;return;}
+    // Drop a whole leading line so a clipped credential fragment cannot be
+    // persisted. Incomplete trailing lines are omitted by runnerLogSnapshot.
+    const end=combined.indexOf("\n",combined.length-16384);
+    row[stream]=end<0?"":combined.slice(end+1);row.droppingLine[stream]=end<0;
+    row.dropped[stream]+=combined.length-row[stream].length;
+  };
+  const stdout=chunk=>append("stdout",chunk),stderr=chunk=>append("stderr",chunk);
+  child.stdout.setEncoding("utf8");child.stderr.setEncoding("utf8");
+  child.stdout.on("data",stdout);child.stderr.on("data",stderr);
+  child.once("close",(code,signal)=>{
+    row.closedAt=new Date().toISOString();row.exitCode=code;row.signal=signal;
+    child.stdout.off("data",stdout);child.stderr.off("data",stderr);
+  });
+  return child;
 }
 async function identities(){
   const current=await ready(),tree=await processTreeSnapshot(runner.pid);remember(tree);
@@ -309,7 +388,7 @@ try{
   report.checks.realJobEvidenceRecorded=true;
   // Core deliberately excludes overlapping owned and legacy effects. Exercise
   // the independent terminal only after the Full job has released its lease.
-  step="start-legacy-work";
+  step="start-legacy-work";legacyRequested=true;
   const legacy=await direct({action:"terminal.start",cwd:allowed,command:"& "+ps(process.execPath)+" fixture-job.mjs legacy; exit $LASTEXITCODE"});
   legacyId=legacy.sessionId;report.jobs.legacySessionId=legacyId;
   await waitFor("real legacy terminal running",runningLegacy,15000);
@@ -354,9 +433,29 @@ try{
   report.status="passed";
 }catch(error){
   report.status=stopping?"aborted":"failed";report.error=safeError(error);process.exitCode=1;
+  try{report.failureDiagnostics=await failureDiagnostics();}catch(diagnosticError){report.failureDiagnosticsError=safeError(diagnosticError);}
+  await save();
 }finally{
   step="cleanup";
   let clean=true;
+  if(legacyRequested&&!report.checks.bothJobsCompletedExactlyOnce){
+    const release=report.fixtureLegacyCleanup={requested:false,completionObserved:false,launchAcknowledged:Boolean(legacyId),timeoutMs:5000};
+    try{
+      // Stop only the private fixture we authored; never signal an old PID.
+      // The request can execute even if its RPC response never arrives.
+      // Do this while its shell/root is still owned, before disconnecting CLI.
+      await fs.writeFile(path.join(allowed,"qa-release-legacy.txt"),"release");release.requested=true;
+      const until=performance.now()+release.timeoutMs;
+      while(performance.now()<until){
+        try{release.completionObserved=await fs.readFile(path.join(allowed,"qa-complete-legacy.txt"),"utf8")==="completed";}
+        catch(error){if(error.code!=="ENOENT")throw error;}
+        if(release.completionObserved)break;
+        await pause(100);
+      }
+      if(!release.completionObserved)clean=false;
+    }catch(error){clean=false;release.error=safeError(error);}
+    release.finishedAt=new Date().toISOString();
+  }
   if(alive(runner)){
     if(runner.connected)runner.disconnect();else runner.kill("SIGTERM");
     const until=performance.now()+25000;while(alive(runner)&&performance.now()<until)await pause(100);
@@ -381,8 +480,12 @@ try{
   await fs.rm(path.join(home,"secrets.json"),{force:true}).catch(()=>{clean=false;});
   report.finishedAt=new Date().toISOString();report.checks.managedProcessesStopped=clean;
   await save();
-  if(clean){try{await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:250});report.checks.ephemeralFixtureRemoved=true;}catch(error){clean=false;report.cleanupError=safeError(error);}}
-  if(!clean){report.status="failed";report.retainedFixtureDirectory=root;process.exitCode=1;}
+  report.checks.ephemeralFixtureRemoved=false;
+  // Preserve original crash/profile evidence on failure even when processes
+  // stopped cleanly. Artifact retention is separate from process cleanup.
+  if(clean&&report.status==="passed"){try{await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:250});report.checks.ephemeralFixtureRemoved=true;}catch(error){clean=false;report.cleanupError=safeError(error);}}
+  if(!clean){report.status="failed";process.exitCode=1;}
+  if(!report.checks.ephemeralFixtureRemoved)report.retainedFixtureDirectory=root;
   report.checks.cleanFixtureTeardown=clean;await save();
   console.log(JSON.stringify({status:report.status,reportFile:output,checks:report.checks}));
 }

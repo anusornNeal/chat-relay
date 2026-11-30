@@ -62,27 +62,57 @@ function requirementHints(requirements){
   }
   return {count:unique.length,preserve,byName};
 }
-function nearbyControlFlow(file,offset,excerptLine){
-  if(!Number.isSafeInteger(offset)||offset<0||offset>=file.text.length)return [];
-  const start=offset===0?0:file.text.lastIndexOf("\n",offset-1)+1;
-  const base=excerptLine??preview(file,offset)?.line??1;
-  const result=[];
-  for(const [i,line] of file.text.slice(start,start+1800).split("\n").slice(0,14).entries()){
-    if(base+i===excerptLine||!/\b(?:if|when|else|catch|finally|throw|require|check)\b/.test(line))continue;
-    result.push({line:base+i,preview:line.trim().slice(0,160).toWellFormed()});
-    if(result.length===2)break;
+// Summaries describe exact navigation anchors, never implementation coverage.
+// Context composition reuses this after byte trimming, so omitted source rows
+// cannot remain represented as delivered criterion evidence.
+export function criterionAnchorSummary(count,contents){
+  const anchored=new Set();
+  for(const content of contents)for(const ids of [content.pathCriteria,content.declaration?.criteria,...(content.declarationAnchors??[]).map(anchor=>anchor.criteria)]){
+    for(const value of ids??[])if(Number.isSafeInteger(value)&&value>=1&&value<=count)anchored.add(value);
   }
-  return result;
+  return {anchored:[...anchored].sort((a,b)=>a-b),unanchored:Array.from({length:count},(_,i)=>i+1).filter(value=>!anchored.has(value))};
+}
+function nearbyControlFlow(file,anchors,expanded){
+  const maxWindows=expanded?5:3,maxRows=expanded?4:2,windows=[],seenLines=new Set();
+  for(const anchor of anchors){
+    const excerpt=preview(file,anchor.offset);
+    if(!excerpt||seenLines.has(excerpt.line))continue;
+    seenLines.add(excerpt.line);windows.push({...anchor,line:excerpt.line});
+  }
+  const result=new Map();
+  for(const [priority,anchor] of windows.slice(0,maxWindows).entries()){
+    const start=anchor.offset===0?0:file.text.lastIndexOf("\n",anchor.offset-1)+1;
+    for(const [i,line] of file.text.slice(start,start+1800).split("\n").slice(0,14).entries()){
+      if(/^\s*(?:\/\/|\*|#)/.test(line))continue;
+      const control=/\b(?:if|when|else|catch|finally|throw|require|check)\b/.exec(line);
+      const fallback=/\?\?|\?:|\|\|/.exec(line),conditional=/\?(?![?.:]).+?:/.exec(line);
+      const operator=fallback??conditional;
+      if(!control&&!(operator&&/\breturn\b|=>|=/.test(line)))continue;
+      const syntax=[...(control?["control-keyword"]:[]),...(/&&|\|\|/.test(line)?["compound-operator"]:[]),...(fallback?["fallback-operator"]:[]),...(conditional?["conditional-operator"]:[])];
+      const trimmed=line.trim(),matchAt=Math.max(0,(control??operator).index-line.indexOf(trimmed)),from=Math.max(0,matchAt-48);
+      const row={line:anchor.line+i,preview:trimmed.slice(from,from+160).toWellFormed(),anchor:{name:anchor.name,kind:anchor.kind,line:anchor.line},syntax,...(from||trimmed.length>160?{previewTruncated:true}:{})};
+      const old=result.get(row.line);
+      // Overlapping windows identify the closest observed declaration. This is
+      // lexical proximity, not a claim about the enclosing function or branch.
+      if(!old||i<old.distance)result.set(row.line,{row,priority,distance:i,criterion:Boolean(anchor.criteria?.length)});
+    }
+  }
+  const ordinal=new Map(),ordered=[...result.values()].sort((a,b)=>a.priority-b.priority||a.row.line-b.row.line);
+  for(const value of ordered){value.ordinal=ordinal.get(value.priority)??0;ordinal.set(value.priority,value.ordinal+1);}
+  // Criterion-linked windows precede title-only windows. Within each group,
+  // show one observation per declaration before additional lines from it.
+  ordered.sort((a,b)=>Number(!a.criterion)-Number(!b.criterion)||a.ordinal-b.ordinal||a.priority-b.priority||a.row.line-b.row.line);
+  return {rows:ordered.slice(0,maxRows).map(value=>value.row),omitted:Math.max(0,ordered.length-maxRows),anchorsOmitted:Math.max(0,windows.length-maxWindows)};
 }
 export function taskFocus({files,graph,query="",requirements=[],recorded=[],changedFiles=[],phase,detail="compact"}){
   const expanded=detail==="expanded",candidateLimit=expanded?12:6,criterionHints=requirementHints(requirements);
   const terms=queryTerms(query,requirements,recorded),queryTokens=new Set(query.toLowerCase().match(/[a-z0-9_$]+/g)??[]);
   const graphMatches=sameRevision(files?.revision,graph?.revision)&&["syntax-only","partial"].includes(graph.state);
-  const state=files?.state??"missing",meta={state,coverage:files?.revision?.coverage??"unknown",graphCoverage:graphMatches?graph.coverage:"unknown",matchedFiles:0,selectedFiles:0,algorithm:"bounded-identifier/path/lexical-usage-candidates",candidateLimit,...(expanded?{detail:"expanded"}:{}),...(criterionHints.count?{reviewCriteria:{count:criterionHints.count,preserve:criterionHints.preserve,meaning:"1-based deduplicated input order; anchors/guards are navigation hints, all criteria remain unverified."}}:{})};
+  const state=files?.state??"missing",meta={state,coverage:files?.revision?.coverage??"unknown",graphCoverage:graphMatches?graph.coverage:"unknown",matchedFiles:0,selectedFiles:0,algorithm:"bounded-identifier/path/lexical-usage-candidates",candidateLimit,...(expanded?{detail:"expanded"}:{}),...(criterionHints.count?{reviewCriteria:{count:criterionHints.count,preserve:criterionHints.preserve,anchored:[],unanchored:Array.from({length:criterionHints.count},(_,i)=>i+1),basis:"selected-candidates",meaning:"1-based deduplicated input order; exact anchors and nearby syntax are navigation hints. Unanchored does not mean unmet; all criteria remain unverified."}}:{})};
   if(!files?.revision||!["current","partial"].includes(state))return {meta,rows:[]};
   const changed=new Set(changedFiles),review=["verify","test","review","resume","complete"].includes(phase);
   if(!terms.size&&!(review&&changed.size))return {meta,rows:[]};
-  const byPath=new Map(files.files.map(f=>[f.path,f])),symbols=new Map(),anchors=new Map(),referenceKinds=new Map(files.files.map(f=>[f.path,referenceKind(f.path)]));
+  const byPath=new Map(files.files.map(f=>[f.path,f])),symbols=new Map(),anchors=new Map(),anchorKeys=new Map(),referenceKinds=new Map(files.files.map(f=>[f.path,referenceKind(f.path)]));
   if(graphMatches)for(const s of graph.symbols){
     if(byPath.get(s.source.path)?.fingerprint!==s.source.fingerprint)continue;
     const name=s.name.toLowerCase(),exact=queryTokens.has(name),criteria=s.kind!=="parameter"||exact?criterionHints.byName.get(name):undefined,base=score(s.name,terms);
@@ -91,8 +121,9 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
       // Keep bounded distinct declarations; prioritise explicit criterion
       // matches over title-only matches, then stable source position.
       const anchor={name:s.name,kind:s.kind,line:s.source.line,offset:s.source.offset,...(criteria?{criteria}:{})};
-      const duplicate=rows.findIndex(r=>r.name===anchor.name&&r.line===anchor.line);
-      if(duplicate<0){
+      const keys=anchorKeys.get(s.source.path)??new Set(),key=anchor.name+"\0"+anchor.line;
+      if(!keys.has(key)){
+        keys.add(key);anchorKeys.set(s.source.path,keys);
         rows.push(anchor);rows.sort((a,b)=>Number(!a.criteria)-Number(!b.criteria)||(a.criteria?.[0]??0)-(b.criteria?.[0]??0)||a.offset-b.offset||order(a.name,b.name));
         if(rows.length>(expanded?8:4))rows.pop();
         anchors.set(s.source.path,rows);
@@ -153,7 +184,7 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
   const pool=defer?primary:candidates;
   const selected=pool.slice(0,candidateLimit),paths=new Set(selected.map(c=>c.file.path)),links=new Map(selected.map(c=>[c.file.path,[]]));
   const compareLink=(a,b)=>Number(Boolean(referenceKinds.get(a.path)))-Number(Boolean(referenceKinds.get(b.path)))||
-    Number(!a.observedImport)-Number(!b.observedImport)||Number(a.direction!=="consumer")-Number(b.direction!=="consumer")||order(a.path,b.path)||a.line-b.line;
+    Number(!a.observedImport)-Number(!b.observedImport)||Number(a.direction!=="consumer")-Number(b.direction!=="consumer")||order(a.path,b.path)||a.line-b.line||order(a.resolution,b.resolution)||order(a.specifier??"",b.specifier??"")||Number(Boolean(a.specifierTruncated))-Number(Boolean(b.specifierTruncated))||Number(typeof a.specifier==="string")-Number(typeof b.specifier==="string");
   if(graphMatches)for(const edge of graph.edges){
     if(!byPath.has(edge.from)||byPath.get(edge.from).fingerprint!==edge.source?.fingerprint)continue;
     const targets=edge.to?[edge.to]:edge.candidates??[],direct=observedImport(edge,targets);
@@ -161,7 +192,7 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
       if(!byPath.has(target)||target===edge.from)continue;
       for(const [p,other,direction] of [[edge.from,target,"dependency"],[target,edge.from,"consumer"]]){
         if(!paths.has(p))continue;
-        const list=links.get(p),link={path:other,direction,resolution:edge.resolution,sourcePath:edge.from,line:edge.source.line,observedImport:direct};
+        const list=links.get(p),link={path:other,direction,resolution:edge.resolution,sourcePath:edge.from,line:edge.source.line,observedImport:direct,...(typeof edge.specifier==="string"?{specifier:edge.specifier.slice(0,160).toWellFormed(),...(edge.specifier.length>160?{specifierTruncated:true}:{})}:{})};
         const existing=list.findIndex(l=>l.path===other&&l.direction===direction);
         if(existing>=0){if(compareLink(link,list[existing])>=0)continue;list.splice(existing,1);}
         list.push(link);list.sort(compareLink);if(list.length>(expanded?6:3))list.pop();
@@ -181,14 +212,28 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
   }
   meta.matchedFiles=candidates.length;meta.selectedFiles=selected.length;
   meta.lexicalScanBounded=true;meta.omittedBySelection=Math.max(0,candidates.length-selected.length);
-  return {meta,rows:selected.map(({file,symbol,offset,reasons,role,hint,consumers})=>{
+  const rows=selected.map(({file,symbol,offset,reasons,role,hint,consumers})=>{
     const anchorOffset=symbol?.source.offset??offset,excerpt=preview(file,anchorOffset);
-    const declarations=(anchors.get(file.path)??[]).filter(a=>a.name!==symbol?.name||a.line!==symbol?.source.line).map(({offset,...a})=>a);
+    const observedAnchors=anchors.get(file.path)??[];
+    const declarations=observedAnchors.filter(a=>a.name!==symbol?.name||a.line!==symbol?.source.line).map(({offset,...a})=>a);
+    const pathCriteria=criterionHints.byName.get(file.path.split("/").at(-1).replace(/\.[^.]+$/,"").toLowerCase());
+    const mainKey=symbol?symbol.name+"\0"+symbol.source.line:null;
+    const mainOutsideInventory=mainKey&&anchorKeys.get(file.path)?.has(mainKey)&&!observedAnchors.some(a=>a.name===symbol.name&&a.line===symbol.source.line);
+    const declarationAnchorsOmitted=Math.max(0,(anchorKeys.get(file.path)?.size??0)-observedAnchors.length-Number(Boolean(mainOutsideInventory)));
     const mainCriteria=symbol&&(symbol.kind!=="parameter"||queryTokens.has(symbol.name.toLowerCase()))?criterionHints.byName.get(symbol.name.toLowerCase()):null;
-    // Existing control-flow candidates help preserve negative/edge cases.
-    // Do not infer enclosing function, business meaning, or actual behavior.
-    const guards=criterionHints.preserve.length&&["implementation-candidate","imported-implementation-candidate","inspect-named-source"].includes(role)?nearbyControlFlow(file,anchorOffset,excerpt?.line):[];
+    // Prefer criterion-linked declaration windows over title/class matches.
+    // These are bounded lexical observations, not enclosing-function analysis,
+    // semantic branch coverage, required edits or proof of preserved behavior.
+    const mainAnchor={name:symbol?.name??file.path.split("/").at(-1),kind:symbol?.kind??"lexical",line:excerpt?.line,offset:anchorOffset,...(mainCriteria?{criteria:mainCriteria}:{})};
+    const guardAnchors=[...observedAnchors,mainAnchor].sort((a,b)=>Number(!a.criteria)-Number(!b.criteria)||(a.criteria?.[0]??0)-(b.criteria?.[0]??0)||a.offset-b.offset||order(a.name,b.name));
+    const guards=criterionHints.count&&["implementation-candidate","imported-implementation-candidate","inspect-named-source"].includes(role)?nearbyControlFlow(file,guardAnchors,expanded):{rows:[],omitted:0,anchorsOmitted:0};
     const namedTests=testPath(file.path)?[]:tests.get(testAssociation(file.path,false))??[];
-    return {content:{path:file.path,role,...(hint?{pathHint:hint}:{}),...(consumers.size?{observedImporters:consumers.size}:{}),reasons,...(symbol?{declaration:{name:symbol.name,kind:symbol.kind,line:symbol.source.line,confidence:symbol.confidence,...(mainCriteria?{criteria:mainCriteria}:{})}}:{}),...(excerpt?{excerpt}:{}),...(declarations.length?{declarationAnchors:declarations}:{}),...(guards.length?{nearbyControlFlow:guards}:{}),...(links.get(file.path).length?{related:links.get(file.path)}:{}),...(namedTests.length?{testCandidates:namedTests.map(path=>({path,reason:"same module/package or colocated naming only"}))}:{})},source:{kind:"indexed-source-candidate",revision:files.revision,fingerprint:file.fingerprint,freshness:"observed-revision",coverage:meta.coverage,authority:false}};
-  })};
+    return {content:{path:file.path,role,...(pathCriteria?{pathCriteria}:{}),...(hint?{pathHint:hint}:{}),...(consumers.size?{observedImporters:consumers.size}:{}),reasons,...(symbol?{declaration:{name:symbol.name,kind:symbol.kind,line:symbol.source.line,confidence:symbol.confidence,...(mainCriteria?{criteria:mainCriteria}:{})}}:{}),...(excerpt?{excerpt}:{}),...(declarations.length?{declarationAnchors:declarations}:{}),...(declarationAnchorsOmitted?{declarationAnchorsOmitted}:{}),...(guards.rows.length?{nearbyControlFlow:guards.rows}:{}),...(guards.omitted?{nearbyControlFlowOmitted:guards.omitted}:{}),...(guards.anchorsOmitted?{controlFlowAnchorsOmitted:guards.anchorsOmitted}:{}),...(links.get(file.path).length?{related:links.get(file.path)}:{}),...(namedTests.length?{testCandidates:namedTests.map(path=>({path,reason:"same module/package or colocated naming only"}))}:{})},source:{kind:"indexed-source-candidate",revision:files.revision,fingerprint:file.fingerprint,freshness:"observed-revision",coverage:meta.coverage,authority:false}};
+  });
+  if(meta.reviewCriteria){
+    Object.assign(meta.reviewCriteria,criterionAnchorSummary(criterionHints.count,rows.map(row=>row.content)));
+    if(rows.length&&criterionHints.preserve.length)meta.guidance+=" Review changed and preserved branches separately; inspect cancellation, error and fallback cases.";
+    if(rows.some(row=>row.content.related?.some(link=>link.observedImport)))meta.guidance+=" Check each requested shared output and the intended consumer import target separately.";
+  }
+  return {meta,rows};
 }

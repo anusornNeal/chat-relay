@@ -193,6 +193,8 @@ test("SQLite page quota failure does not acknowledge or mutate prior checkpoint"
   try{
     rejects(()=>store.checkpoint({principal:A,taskSessionId:s.taskSessionId,expectedRevision:1,facts:{requirements:Array.from({length:32},(_,i)=>String(i).padEnd(500,"x")),summary:"large checkpoint"}}),"full_storage_full");
     const view=snapshot(store,s);assert.equal(view.session.revision,1);assert.equal(view.session.facts.summary,"");
+    const recovered=store.checkpoint({principal:A,taskSessionId:s.taskSessionId,expectedRevision:1,facts:{summary:"Recovered"}});
+    assert.equal(recovered.session.revision,2);assert.equal(snapshot(store,s).session.facts.summary,"Recovered");
   }finally{store.close();}
 });
 test("durable resource conflicts fail closed without becoming a second scheduler",t=>{
@@ -343,4 +345,52 @@ test("delete rejects uncertain jobs and quarantined claims even with legacy term
     rejects(()=>store[method]({principal:A,taskSessionId:claimSession.taskSessionId,confirmed:true,expectedRevision:1}),"full_resources_unresolved");
   }
   assert.equal(store.listSessions({principal:A}).items.length,2);
+});
+
+test("repeated store reads keep parameters, mutations and owner fencing current",t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),"relay-session-reuse-"));
+  let store=openSessionStore({directory,ownerEpoch:"reuse-owner"});
+  t.after(()=>{try{store.close();}finally{fs.rmSync(directory,{recursive:true,force:true});}});
+  const first=create(store,{title:"First",idempotencyKey:"first"});
+  const second=create(store,{principal:B,title:"Second",idempotencyKey:"second"});
+  const firstArgs={principal:A,taskSessionId:first.taskSessionId};
+  const secondArgs={principal:B,taskSessionId:second.taskSessionId};
+  const binding=(session,key)=>({workspaceId:key,taskSessionId:session.taskSessionId,workspaceKind:"git",mode:"main",state:"ready",rootRef:"root-"+key});
+  store.setWorkspace({...firstArgs,expectedRevision:1,binding:binding(first,"ws-first")});
+  store.setWorkspace({...secondArgs,expectedRevision:1,binding:binding(second,"ws-second")});
+  for(let i=0;i<3;i++){
+    assert.equal(store.workspaceSnapshot(firstArgs).workspace.workspaceId,"ws-first");
+    assert.equal(store.workspaceSnapshot(secondArgs).workspace.workspaceId,"ws-second");
+    rejects(()=>store.workspaceSnapshot({...firstArgs,principal:B}),"full_unauthorized");
+    rejects(()=>store.workspaceSnapshot({...secondArgs,principal:A}),"full_unauthorized");
+  }
+  // A failed write rolls back; later executions of the same reads/writes must
+  // observe new values and must not retain parameters from the other account.
+  rejects(()=>store.setWorkspace({...firstArgs,expectedRevision:2,binding:{...binding(first,"ws-first"),rootRef:"different"}}),"full_workspace_conflict");
+  store.checkpoint({...firstArgs,expectedRevision:2,facts:{summary:"Updated first"}});
+  store.checkpoint({...secondArgs,expectedRevision:2,facts:{summary:"Updated second"}});
+  assert.equal(snapshot(store,first).session.facts.summary,"Updated first");
+  assert.equal(snapshot(store,second,{principal:B}).session.facts.summary,"Updated second");
+  assert.equal(store.workspaceSnapshot(firstArgs).session.revision,3);
+  rejects(()=>store.checkpoint({...firstArgs,expectedRevision:2,facts:{summary:"Stale"}}),"full_revision_conflict");
+
+  // Alter only the test database's epoch to prove every already-warmed read
+  // still executes its live fence query. Restore ownership before normal close.
+  const db=new DatabaseSync(path.join(directory,"sessions.sqlite"));
+  try{
+    db.prepare("UPDATE store_owner SET epoch=? WHERE id=1").run("other-owner");
+    rejects(()=>store.workspaceSnapshot(firstArgs),"full_store_fenced");
+    rejects(()=>snapshot(store,first),"full_store_fenced");
+  }finally{
+    db.prepare("UPDATE store_owner SET epoch=? WHERE id=1").run("reuse-owner");
+    db.close();
+  }
+  assert.equal(snapshot(store,first).session.facts.summary,"Updated first");
+  const closedStore=store;
+  store.close();
+  rejects(()=>closedStore.workspaceSnapshot(firstArgs),"full_store_closed");
+  store=openSessionStore({directory,ownerEpoch:"reuse-reopened"});
+  assert.equal(snapshot(store,first).session.facts.summary,"Updated first");
+  assert.equal(snapshot(store,second,{principal:B}).session.facts.summary,"Updated second");
+  assert.equal(snapshot(store,first).provenance.ownerEpoch,"reuse-reopened");
 });

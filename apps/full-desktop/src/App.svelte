@@ -2,16 +2,17 @@
   import {onMount,tick} from "svelte";
   import {createPresentationModel,jobLabel} from "./model.mjs";
   import {createTransport} from "./transport.ts";
-  import {activityView,connectionView,diffLines,durationLabel,fileStatusCode,fileStatusLabel,sessionLabel,statusTone,timeLabel,verificationLabel} from "./format.mjs";
+  import {activityRows,activityView,connectionView,diffLines,durationLabel,fileStatusCode,fileStatusLabel,filterActivityRows,resetTimeFormatter,sessionLabel,statusTone,timeLabel,verificationLabel} from "./format.mjs";
   import {createViewStateStore,TABS} from "./view-state.mjs";
   import Icon from "./Icon.svelte";
   import "./theme.css";
   type EventRow={requestId?:string;at?:string;time?:string;action?:string;type?:string;operation?:string;path?:string;project?:string;ok?:boolean|null;status?:string;durationMs?:number|null};
   let model=$state.raw<ReturnType<typeof createPresentationModel>|null>(null);
-  let view=$state<ReturnType<typeof createPresentationModel>["state"]>({connection:"connecting",snapshot:null,selectedId:null,tab:"Activity",error:null,loading:false,gap:false,after:"",pages:[],busy:false,actionError:null,actionNotice:null,output:null,outputLoading:false,changes:null,diff:null,changesLoading:false,diffLoading:false});
+  // The model replaces immutable projections; deep proxies add no mutation tracking value.
+  let view=$state.raw<ReturnType<typeof createPresentationModel>["state"]>({connection:"connecting",snapshot:null,selectedId:null,tab:"Activity",error:null,loading:false,gap:false,after:"",pages:[],busy:false,actionError:null,actionNotice:null,output:null,outputLoading:false,changes:null,diff:null,changesLoading:false,diffLoading:false});
   let fixture=$state(false),showSessions=$state(false),showSearch=$state(false),showSessionSearch=$state(false),showMenu=$state(false);
   let query=$state(""),sessionQuery=$state(""),issuesOnly=$state(false),chosenJob=$state("");
-  let inspector=$state<"session"|"event"|"agent"|"evidence"|null>(null),selectedEvent=$state<EventRow|null>(null),selectedEvidence=$state<{evidenceId:string;checkId:string;kind:string;outcome:string;observedAt:string}|null>(null);
+  let inspector=$state<"session"|"event"|"agent"|"evidence"|null>(null),selectedEvent=$state.raw<EventRow|null>(null),selectedEvidence=$state.raw<{evidenceId:string;checkId:string;kind:string;outcome:string;observedAt:string}|null>(null);
   let expandedPath=$state(""),changesOpened=false,outputRequested="";
   let copied=$state(""),quitOpen=$state(false),quitDialog=$state<HTMLDialogElement|undefined>(),quitCancel=$state<HTMLButtonElement|undefined>();
   let scrollRegion=$state<HTMLElement|undefined>(),searchInput=$state<HTMLInputElement|undefined>(),sessionInput=$state<HTMLInputElement|undefined>();
@@ -22,13 +23,12 @@
   const selected=$derived(view.snapshot?.detail?.taskSessionId===view.selectedId?view.snapshot.detail:view.snapshot?.sessions.find(s=>s.taskSessionId===view.selectedId));
   const detailReady=$derived(!view.snapshot?.scopeId||view.snapshot?.detail?.taskSessionId===view.selectedId);
   const job=$derived(selected?.jobs?.find(j=>j.jobId===chosenJob)??selected?.job);
-  const visibleSessions=$derived((view.snapshot?.sessions??[]).filter(s=>(s.title+" "+s.project).toLocaleLowerCase().includes(sessionQuery.trim().toLocaleLowerCase())));
-  const events=$derived((selected?selected.activity:[...(view.snapshot?.monitor?.activity??[])]).slice().reverse() as EventRow[]);
-  const visibleEvents=$derived(events.filter(event=>{
-    const formatted=activityView(event);
-    return (!issuesOnly||event.ok===false)&&(!query||[formatted.title,formatted.detail,event.project].join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
-  }));
-  const issueCount=$derived(events.filter(event=>event.ok===false).length);
+  const sessionNeedle=$derived(sessionQuery.trim().toLocaleLowerCase());
+  const visibleSessions=$derived(sessionNeedle?(view.snapshot?.sessions??[]).filter(s=>(s.title+" "+s.project).toLocaleLowerCase().includes(sessionNeedle)):view.snapshot?.sessions??[]);
+  const events=$derived((selected?selected.activity:view.snapshot?.monitor?.activity??[]).slice().reverse() as EventRow[]);
+  const formattedEvents=$derived(activityRows(events));
+  const visibleEvents=$derived(filterActivityRows(formattedEvents,query,issuesOnly));
+  const issueCount=$derived(events.reduce((count,event)=>count+Number(event.ok===false),0));
   const connection=$derived(connectionView(view.connection,view.snapshot?.monitor));
   const accessUnavailable=$derived(view.connection==="denied"||view.snapshot?.sessionAccess==="unavailable");
   const currentDiff=$derived(view.diff?.relativePath===expandedPath?view.diff:null);
@@ -191,7 +191,7 @@
   });
 </script>
 
-<svelte:window onkeydown={keyboard} onpagehide={persistView}/>
+<svelte:window onkeydown={keyboard} onpagehide={persistView} onlanguagechange={resetTimeFormatter}/>
 <div class="monitor" data-fixture={fixture}>
   <div id="shell" class="shell" class:details-open={!!inspector} class:sidebar-open={showSessions}>
     <header class="app-header">
@@ -250,8 +250,8 @@
             {#if !view.snapshot&&view.connection==="connecting"}<div class="loading-lines" aria-label="Loading activity"><div class="loading-line"></div><div class="loading-line"></div><div class="loading-line"></div></div>
             {:else if !view.snapshot}<div class="empty-view"><h2>Activity unavailable</h2></div>
             {:else}
-              {#each visibleEvents as event,index}
-                {@const formatted=activityView(event)}
+              {#each visibleEvents as row}
+                {@const {event,formatted}=row}
                 <button class="event-row" class:selected={inspector==="event"&&selectedEvent===event} data-status={formatted.failed?"issue":"ok"} aria-label={formatted.title} onclick={()=>showDetails("event",event)}>
                   <span class="event-icon"><Icon name={formatted.icon}/></span><span class="event-text"><span class="event-title">{formatted.title}{#if formatted.running}<span class="running-label"> · Running</span>{/if}</span>{#if formatted.detail}<span class="event-detail">{formatted.detail}</span>{/if}</span><time class="event-time" datetime={event.at||undefined}>{event.time||timeLabel(event.at)}</time>
                 </button>

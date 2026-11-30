@@ -67,6 +67,7 @@ export function summarizeAgentWork({ terminal = {}, scheduler = {}, desktop = {}
     activeSessions: Array.isArray(terminal.sessions)
       ? terminal.sessions.filter((item) => item?.status === "running").length
       : 0,
+    ...("drainingSessions" in terminal ? { drainingSessions: Math.max(0, Number(terminal.drainingSessions) || 0) } : {}),
     activeBatchJobs: Math.max(0, Number(terminal.activeExecJobs) || 0),
     queuedBatchJobs: Math.max(0, Number(terminal.queuedJobs) || 0),
     activeTerminalExecs: Math.max(0, Number(terminalExec.active) || 0),
@@ -83,6 +84,7 @@ function normalizeWork(value = {}) {
   const count = (key) => Math.max(0, Number(value[key]) || 0);
   const work = {
     activeSessions: count("activeSessions"),
+    ...("drainingSessions" in value ? { drainingSessions: count("drainingSessions") } : {}),
     activeBatchJobs: count("activeBatchJobs"),
     queuedBatchJobs: count("queuedBatchJobs"),
     activeTerminalExecs: count("activeTerminalExecs"),

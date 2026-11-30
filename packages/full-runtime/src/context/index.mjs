@@ -1,5 +1,5 @@
 import {createHash,randomUUID} from "node:crypto";
-import {taskFocus} from "./task-focus.mjs";
+import {taskFocus,criterionAnchorSummary} from "./task-focus.mjs";
 const id=v=>typeof v==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v);
 const assert=(ok,code)=>{if(!ok)throw Error(code);};
 const digest=v=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -99,12 +99,22 @@ export function createContextService({scope,store,taskRuntime,graph,fileIndex,cl
     }
     const deliveryId=focused?null:randomUUID();
     const result={apiVersion:1,taskSessionId,consumerId,phase,deliveryId,mode:isDelta?"delta":"full",state:!stable?"stale":omissions.essential||omissions.optional||g.state!=="syntax-only"?"partial":"observed",items:rows,omissions,requiredContextUnavailable:omissions.essential>0||!stable,sourceRevisions:focused?{taskRevision:task.session.revision,fileRevision:files?.revision??null,...(files?.revision&&sourceStamp({revision:files.revision})===sourceStamp({revision:g.revision})?{graphRevisionMatchesFile:true}:{graphRevision:g.revision??null})}:{taskRevision:task.session.revision,workspaceRevision:g.revision??null},...(focus?{taskFocus:{...focus.meta,...(!stable?{deferredReferences:undefined,deferredReferenceCount:undefined}:{}),state:stable?focus.meta.state:"stale",deliveredFiles:rows.filter(r=>r.kind==="code-candidate").length,acknowledgmentSupported:false,delivery:"one-shot advisory candidates; verify live source before editing"}}:{}),budget:{unit:"utf8-json-bytes",limit:budgetBytes},retainedByModel:false,limitations:focused?["Lexical/syntactic candidates, not proven reuse, root cause or test evidence.","Verify live source; tracker and Learn context are caller-supplied, not fetched or revalidated."]:["Delivered does not mean retained by the model.","Checkpoint narratives and explicit Learn retrieval are not authority or observed execution.","Graph/source coverage may be partial; stale spans are labeled.","No transcript or implicit cloud retrieval."],deliveryCursor:focused?null:projection.cursor};
-    // Exact serialized bound; remove optional items first, never silently hide
-    // required omissions. Reserve metadata overhead before choosing rows.
-    while(size(result)>budgetBytes&&result.items.length){
-      const removed=result.items.pop();omissions[removed.essential?"essential":"optional"]++;if(!focused)delivered.delete(removed.fingerprint);result.requiredContextUnavailable||=removed.essential;result.state=stable?"partial":"stale";
+    function updateFocusedDelivery(){
+      if(!focus)return;
+      const contents=result.items.filter(row=>row.kind==="code-candidate").map(row=>row.content);
+      result.taskFocus.deliveredFiles=contents.length;
+      if(focus.meta.reviewCriteria){
+        const selected=focus.meta.reviewCriteria,summary=criterionAnchorSummary(selected.count,contents),deliveredIds=new Set(summary.anchored);
+        result.taskFocus.reviewCriteria={...selected,...summary,basis:"delivered-candidates",anchoredCriteriaOmitted:selected.anchored.filter(id=>!deliveredIds.has(id)).length};
+      }
     }
-    if(focus)result.taskFocus.deliveredFiles=result.items.filter(r=>r.kind==="code-candidate").length;
+    // Exact serialized bound includes the delivered criterion inventory. Its
+    // size can change after a row is removed, so refresh it inside this loop.
+    updateFocusedDelivery();
+    while(size(result)>budgetBytes&&result.items.length){
+      const removed=result.items.pop();omissions[removed.essential?"essential":"optional"]++;if(!focused)delivered.delete(removed.fingerprint);result.requiredContextUnavailable||=removed.essential===true;result.state=stable?"partial":"stale";
+      if(removed.kind==="code-candidate")updateFocusedDelivery();
+    }
     assert(size(result)<=budgetBytes,"full_context_metadata_over_budget");
     if(stable&&!focused){prune();issued.set(deliveryId,{key,at:clock(),signature,storeCursor:projection.cursor,delivered:new Set([...(isDelta?prior.delivered:[]),...delivered]),acknowledged:false});}
     return result;
