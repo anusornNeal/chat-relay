@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import {createReadStream} from "node:fs";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {pathToFileURL} from "node:url";
@@ -142,44 +143,110 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const raw=(result.chunks??[]).map(c=>c.text??"").join("");
     return {job:jobView(result.job),text:redactPresentationText(raw),nextSeq:result.nextSeq??0,hasMore:result.hasMore===true,truncated:result.truncated===true||raw.length>12000,outputAvailable:result.outputAvailable===true,redaction:"best-effort"};
   }
-  return Object.freeze({snapshot,command,completed,scopeId,get commands(){return commandAvailability();}});
+  return Object.freeze({snapshot,command,completed,scopeId,authorize:({signal}={})=>refreshAuthority(true,signal),get commands(){return commandAvailability();}});
 }
 
 export async function createFullDesktopBroker({host,artifact,sessionDirectory,principal,dispatch,allowTerminal=false,authorizePrincipal}){
   require(host?.available&&artifact&&typeof artifact.executablePath==="string"&&path.isAbsolute(sessionDirectory),"full_invalid_presentation_configuration");
   const root=path.resolve(path.dirname(artifact.executablePath),"../../../..");
   const binary=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
-  const stat=await fs.lstat(binary);
-  require(stat.isFile()&&!stat.isSymbolicLink()&&path.relative(root,await fs.realpath(binary))===path.relative(root,binary),"full_invalid_gui_artifact");
+  const initialStat=await fs.lstat(binary);
+  require(initialStat.isFile()&&!initialStat.isSymbolicLink(),"full_invalid_gui_artifact");
+  async function binaryDigest(signal){
+    const stat=await fs.lstat(binary);
+    require(stat.isFile()&&!stat.isSymbolicLink()&&stat.size===initialStat.size&&
+      path.relative(root,await fs.realpath(binary))===path.relative(root,binary),"full_invalid_gui_artifact");
+    const digest=createHash("sha256");let bytes=0;
+    for await(const chunk of createReadStream(binary,{highWaterMark:65536,signal})){
+      bytes+=chunk.length;require(bytes<=initialStat.size,"full_invalid_gui_artifact");digest.update(chunk);
+    }
+    require(bytes===initialStat.size,"full_invalid_gui_artifact");
+    return digest.digest("hex");
+  }
+  // This initial binary came from the verified cache. A later explicit reopen
+  // must not execute replacement bytes without going through that loader.
+  const initialDigest=await binaryDigest();
   const {createPresentationEndpoint}=await import(pathToFileURL(path.join(root,"packages/full-runtime/src/host/presentation.mjs")).href);
   require(typeof authorizePrincipal==="function","full_presentation_permission_denied");
   const service=createDesktopService({principal,dispatch,allowTerminal,authorizePrincipal});
+  const boundAccountId=principal.accountId;
   const presentation=await createPresentationEndpoint({ownerEpoch:host.ownerEpoch,directory:path.join(sessionDirectory,"presentation"),snapshot:service.snapshot,command:service.command});
-  let child,closed=false,exitResult=null,state="starting";
+  let child,closed=false,exitResult=null,state="closed",opening=null,openController=null,closing=null;
+  const alive=value=>value&&value.exitCode===null&&value.signalCode===null;
+  const stop=value=>{if(alive(value)&&!value.killed)value.kill();};
   const environmentKeys=new Set(["path","systemroot","windir","home","userprofile","temp","tmp","tmpdir","appdata","localappdata","lang","lc_all","display","wayland_display","xdg_runtime_dir","dbus_session_bus_address"]);
   const environment=Object.fromEntries(Object.entries(process.env).filter(([key])=>environmentKeys.has(key.toLowerCase())));
   const {endpoint,token}=presentation.bootstrap;
-  try{
-    child=spawn(binary,[],{windowsHide:false,stdio:"ignore",env:{...environment,RELAY_FULL_PRESENTATION_ENDPOINT:endpoint,RELAY_FULL_PRESENTATION_TOKEN:token,RELAY_FULL_PRESENTATION_EPOCH:host.ownerEpoch,RELAY_FULL_PRESENTATION_STATE:path.join(sessionDirectory,"gui-selection.json"),WEBVIEW2_USER_DATA_FOLDER:path.join(sessionDirectory,"webview")}});
-    child.once("exit",(code,signal)=>{state="closed";exitResult={code,signal};});
-    await new Promise((resolve,reject)=>{child.once("spawn",resolve);child.once("error",reject);});
-    child.on("error",()=>{state="unavailable";});
-    state="running";
-  }catch(error){await presentation.close();throw new FullContractError("full_gui_launch_failed");}
+  async function open({accountId}={}){
+    require(accountId===boundAccountId,"full_presentation_permission_denied");
+    require(!closed&&host.available,"full_unavailable");
+    if(opening)return opening;
+    const controller=new AbortController(),signal=controller.signal;
+    openController=controller;
+    let launched=null,timer,onAbort;
+    const check=()=>{if(signal.aborted)throw signal.reason;require(!closed&&host.available,"full_unavailable");};
+    const execute=async()=>{
+      await service.authorize({signal});check();
+      if(alive(child))return {alreadyOpen:true};
+      require(await binaryDigest(signal)===initialDigest,"full_invalid_gui_artifact");check();
+      state="starting";exitResult=null;
+      try{launched=spawn(binary,[],{windowsHide:false,stdio:"ignore",env:{...environment,RELAY_FULL_PRESENTATION_ENDPOINT:endpoint,RELAY_FULL_PRESENTATION_TOKEN:token,RELAY_FULL_PRESENTATION_EPOCH:host.ownerEpoch,RELAY_FULL_PRESENTATION_STATE:path.join(sessionDirectory,"gui-selection.json"),WEBVIEW2_USER_DATA_FOLDER:path.join(sessionDirectory,"webview")}});}
+      catch{state="unavailable";throw new FullContractError("full_gui_launch_failed");}
+      const current=launched;child=current;
+      current.once("exit",(code,signal)=>{if(child===current){state="closed";exitResult={code,signal};}});
+      current.on("error",()=>{if(!closed&&child===current)state="unavailable";});
+      await new Promise((resolve,reject)=>{
+        const done=()=>{current.removeListener("spawn",spawned);current.removeListener("error",failed);};
+        const spawned=()=>{done();resolve();};
+        const failed=()=>{done();reject(new FullContractError("full_gui_launch_failed"));};
+        current.once("spawn",spawned);current.once("error",failed);
+      });
+      check();require(alive(current),"full_gui_launch_failed");state="running";
+      return {alreadyOpen:false};
+    };
+    const cancelled=new Promise((_,reject)=>{
+      onAbort=()=>{stop(launched);reject(signal.reason);};
+      signal.addEventListener("abort",onAbort,{once:true});
+      timer=setTimeout(()=>controller.abort(new FullContractError("full_gui_open_timeout")),9000);
+    });
+    const pending=Promise.race([execute(),cancelled]);opening=pending;
+    try{return await pending;}
+    catch(error){stop(launched);throw error;}
+    finally{
+      clearTimeout(timer);signal.removeEventListener("abort",onAbort);
+      if(opening===pending){opening=null;openController=null;}
+    }
+  }
   function invalidate(event={}){
-    if(closed||event.accountId&&event.accountId!==principal.accountId)return;
+    if(closed||event.accountId&&event.accountId!==boundAccountId)return;
     presentation.publish({type:event.jobId?"job.changed":"activity.progress",requestId:randomUUID(),at:new Date().toISOString(),...(id(event.taskSessionId)?{taskSessionId:event.taskSessionId}:{}),...(id(event.jobId)?{jobId:event.jobId}:{})});
   }
+  function close(){
+    if(closing)return closing;
+    closed=true;openController?.abort(new FullContractError("full_unavailable"));
+    closing=(async()=>{
+      await presentation.close();
+      // Only this exact GUI child is stopped. Core, the host and jobs retain
+      // their owners; closing a window never invokes this teardown path.
+      const current=child;
+      if(alive(current)){
+        stop(current);
+        await new Promise(resolve=>{
+          let timer;
+          const done=()=>{clearTimeout(timer);current.removeListener("exit",done);resolve();};
+          current.once("exit",done);timer=setTimeout(done,2000);timer.unref();
+          if(!alive(current))done();
+        });
+      }
+      state="closed";
+    })();
+    return closing;
+  }
+  try{await open({accountId:boundAccountId});}
+  catch(error){await close();throw error;}
   return Object.freeze({
     get status(){return {state,pid:child?.pid??null,exit:exitResult,scopeId:service.scopeId};},
     completed(parsed,result){if(service.completed(parsed,result))invalidate({taskSessionId:parsed.input?.taskSessionId});},
-    invalidate,
-    async close(){
-      if(closed)return;closed=true;
-      await presentation.close();
-      // The GUI owns no job. Stopping this exact child during Core teardown
-      // cannot signal, cancel or release any task/job/resource.
-      if(child&&state==="running"){child.kill();await Promise.race([new Promise(resolve=>child.once("exit",resolve)),new Promise(resolve=>{const timer=setTimeout(resolve,2000);timer.unref();})]);}
-    }
+    invalidate,open,close
   });
 }

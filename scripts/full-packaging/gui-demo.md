@@ -1,0 +1,63 @@
+# Local GUI demo and acceptance checks
+
+Run from the repository with a supported Full Node runtime (verification uses Node 24.22.1), installed repository dependencies, Git and PowerShell available, and a packaged Windows GUI candidate.
+
+```powershell
+node scripts/full-packaging/gui-demo.mjs "<gui-candidate-directory>" --runtime-root "<short-writable-directory>"
+```
+
+The harness creates a new loopback Worker, account, private home and fixture repository. It signs the supplied candidate with temporary test trust. It does not use a production Worker or existing user credentials. The printed ready record contains the repository path, artifact directory, command directory and report path. Keep that terminal open.
+
+The default lifetime is 20 minutes; --minutes accepts 2–30. Full fixture jobs have a five-minute release deadline; the independent Core terminal phase has a three-minute deadline. The harness closes only its own processes and removes its own temporary directory at completion or explicit abort. Reports remain under .workspace/p0-verification unless --output selects another file.
+
+## Start with real GUI actions
+
+1. Use **New** to create task title **GUI live P0**, project **gui-live-p0**.
+2. Use **Workspace**, choose **Code / Git → Isolated worktree**, paste the emitted repositoryPath and save.
+3. Observe loading, success or error state in the window. Optional checks include an invalid path followed by Ctrl+A to replace it, Tab/Space navigation, compact/maximized layout and output line breaks.
+
+The helper below writes UTF-8 control files safely and prints their bounded responses. Use the commandDirectory from the ready record:
+
+```powershell
+$guiDemoControl = "<emitted-command-directory>"
+node scripts/full-packaging/gui-demo.mjs --control "$guiDemoControl" inspect
+```
+
+## Job and independent window lifecycle
+
+Run each action with the same helper: node scripts/full-packaging/gui-demo.mjs --control "$guiDemoControl" ACTION.
+
+| Action | Required observation or next step |
+| --- | --- |
+| start-cancel-job | Select the running job in the GUI, open Output, inspect the redacted synthetic access_token marker, then request cancellation in the GUI. |
+| verify-cancelled | Requires the owned job to be durably cancelled with no live owner. |
+| start-continuity-job | Starts an owned job behind a release gate. Select it in the GUI and confirm Running. |
+| verify-window-closed | First close the GUI with Alt+F4. This check requires the same Core/host and a still-running job. It does not release the job. |
+| reopen-gui | Runs a second, short-lived remote --full --plain command with the same private home. Requires a replacement GUI under the original Core, unchanged host epoch/connection and the job still running. Confirm the restored selection and Running/Output in the new window. |
+| await-complete | Releases the owned job only after successful independent reopening, requires exit 0 without replay, and records evidence. Inspect the historical evidence in the GUI. |
+| start-legacy-job | After the Full job finishes, starts an independent Core terminal while the GUI is connected. This phase does not overlap Full-owned terminal execution. |
+| verify-legacy-window-closed | First close the GUI again. Requires the Core terminal still running and its control/read API still usable. |
+| reopen-legacy-gui | Explicitly reopens a new GUI under the same Core/host while the independent terminal remains running. Confirm the GUI connects. |
+| complete-legacy-job | Releases the independent terminal and requires exit 0 under the unchanged Core. |
+
+A request made while the GUI is already alive acknowledges the existing window and creates no additional GUI. It does not claim to bring the window to the foreground.
+
+## Additional GUI cases
+
+After the lifecycle checks, create **GUI artifact P0**, project **gui-artifact-p0** in the GUI. Choose **Artifact task**, enter the emitted artifactDirectoryPath and save. Run verify-artifact-gui to check the actual acknowledged binding.
+
+Run seed-navigation to create 36 additional test sessions, then inspect both pages, search on the current page and navigate the long list with the keyboard. The selected session remains explicit when changing pages.
+
+The optional restart-runtime action restarts the entire CLI only after both jobs finish and verifies persisted evidence/selection. It is a separate durability check and does not satisfy independent GUI reopening.
+
+## Finish and teardown
+
+Only report observations you actually made. The required observation names are shown below. Optional names are empty, save-failure, keyboard, paging, search, redaction, maximized-layout and artifact.
+
+```powershell
+node scripts/full-packaging/gui-demo.mjs --control "$guiDemoControl" finish "create,bind,running,output,cancel,normal-close,reopened-active,restored-selection,evidence,legacy-reopened"
+```
+
+To stop an incomplete demo, use abort through the same helper or Ctrl+C in the main harness terminal. An aborted report is not a passing QA result. If cleanup fails, the report identifies the retained temporary directory and the failed ownership/process check.
+
+The report distinguishes automated Core/store/process assertions from explicit desktop observations. This harness does not establish production signing, screen-reader compatibility, other operating-system support or the total Full process-tree memory budget.

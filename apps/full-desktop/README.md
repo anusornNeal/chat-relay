@@ -12,6 +12,10 @@ Session pages contain at most 32 rows plus the selected detail. UTF-8 JSON is bo
 
 Selection is explicit and scoped to the authenticated account/agent; the selected ID survives reconnect/reopen. Native Windows stores only scoped selection/tab metadata in the private Full state directory. Webview targets use scoped local storage. Refresh preserves list position and detail scroll; stale responses and output from previous selections are discarded. Closing/crashing the window leaves Core, the Full host and jobs running.
 
+## Reusable local demo
+
+Run `node scripts/full-packaging/gui-demo.mjs <gui-candidate> --runtime-root <short-writable-directory>` from the repository with the supported Full Node runtime. The harness creates a separate loopback Worker and private fixture home, prints GUI setup/control paths, and tears down its own processes. [The control sequence and evidence boundaries](../../scripts/full-packaging/gui-demo.md) cover explicit same-Core reopening during both a Full-owned job and an independent Core terminal.
+
 ## Development and verification
 
 - Frontend: `npm ci` then `npm run build` in this directory.

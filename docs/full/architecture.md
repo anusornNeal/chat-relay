@@ -49,7 +49,14 @@ manifest and actual provider capabilities, not manifest alone. No arbitrary
 dynamic import from caller-supplied path. Lifecycle initialize/start/stop/dispose
 are idempotent per runtime instance; failed Full startup never stops Lite,
 but explicit Full operations must not fall back to Lite. Runtime/GUI restart
-does not spawn a second cloud runner. REL-46 owns actual IPC, REL-47 admission.
+does not spawn a second cloud runner. Explicit companion reopen uses the existing
+local runner ownership endpoint with a separate private control secret; the public
+liveness reply never exposes that secret. Account, active artifact version and
+current grants remain bound to the existing Core. The bounded command joins one
+in-flight open and cannot reconfigure or take over the runner. Core forwards it
+through inherited parent IPC, and the companion reuses its host epoch, private
+presentation endpoint and selection state. Replacement GUI binary bytes are
+rejected before relaunch. REL-46 owns actual IPC, REL-47 admission.
 
 ## State, events, recovery and durability
 

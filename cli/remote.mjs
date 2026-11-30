@@ -1,9 +1,10 @@
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { loadConfig, saveConfig } from "./config.mjs";
 import { login, needsRelayLogin, requestJson } from "./device-login.mjs";
-import { acquireRunnerOwnership, RunnerAlreadyActiveError } from "./runner-ownership.mjs";
+import { acquireRunnerOwnership, requestFullDesktopOpen, RunnerAlreadyActiveError } from "./runner-ownership.mjs";
 import { getAgentVersion } from "../agent/protocol.mjs";
 import { AGENT_UPGRADE_EXIT_CODE } from "../agent/lifecycle.mjs";
 import { FULL_STARTUP_EXIT_CODE } from "../agent/full-session-dispatch.mjs";
@@ -102,6 +103,39 @@ function spawnAgent(config, { tui = null, onConnectionState = null, fullBootstra
   return child;
 }
 
+function openDesktopOnChild(child, accountId) {
+  const failure = code => Object.assign(new Error(code), { code });
+  if (!child?.connected) return Promise.reject(failure("full_unavailable"));
+  return new Promise((resolve, reject) => {
+    const requestId = randomUUID();
+    let settled = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      child.removeListener("message", onMessage);
+      child.removeListener("exit", onExit);
+      child.removeListener("disconnect", onExit);
+      child.removeListener("error", onExit);
+      if (error) reject(error); else resolve(result);
+    };
+    const onExit = () => finish(failure("full_unavailable"));
+    const onMessage = message => {
+      if (message?.type !== "chat-relay-full-desktop" || message.kind !== "result" || message.requestId !== requestId) return;
+      if (message.ok === true && typeof message.alreadyOpen === "boolean")
+        finish(null, { alreadyOpen: message.alreadyOpen });
+      else finish(failure(typeof message.error === "string" && /^full_[a-z0-9_]+$/.test(message.error)
+        ? message.error : "full_desktop_reopen_unavailable"));
+    };
+    const timer = setTimeout(() => finish(failure("full_desktop_reopen_timeout")), 10000);
+    child.on("message", onMessage);
+    child.once("exit", onExit); child.once("disconnect", onExit); child.once("error", onExit);
+    try {
+      child.send({ type: "chat-relay-full-desktop", kind: "open", requestId, accountId },
+        error => { if (error) onExit(); });
+    } catch { onExit(); }
+  });
+}
+
 export async function remote(options = {}) {
   let fullSettings=null, prepareFullLaunch=null, localFullPrincipal=null;
   if (options.full === true) {
@@ -135,11 +169,40 @@ export async function remote(options = {}) {
       fullPrincipal=localFullPrincipal(config,authentication);
     }catch{console.error("Full desktop unavailable: signed-in account and read grant for this agent are required.");return 1;}
   }
-  let ownership;
+  let ownership, activeDesktopChild = null;
+  const desktopMode = fullSettings?.headless === false;
   try {
-    ownership = await acquireRunnerOwnership({ relayUrl: config.relayUrl, agentId: config.agentId });
+    ownership = await acquireRunnerOwnership({
+      relayUrl: config.relayUrl, agentId: config.agentId,
+      ...(desktopMode ? {
+        desktopIdentity: { accountId: fullPrincipal.accountId, version: fullSettings.requestedVersion },
+        onOpenFullDesktop: () => {
+          if (stopping || !activeDesktopChild?.connected)
+            throw Object.assign(new Error("Full desktop is starting or stopping"), { code: "full_unavailable" });
+          return openDesktopOnChild(activeDesktopChild, fullPrincipal.accountId);
+        },
+      } : {}),
+    });
   } catch (error) {
     if (!(error instanceof RunnerAlreadyActiveError)) throw error;
+    if (desktopMode) {
+      if ((options.allowedRoot && options.allowedRoot !== config.allowedRoots) ||
+          (options.desktopEnabled !== undefined && Boolean(options.desktopEnabled) !== Boolean(config.desktopEnabled))) {
+        console.error("Full desktop reopen cannot reconfigure an active runner. Drain and stop it before changing roots or desktop settings.");
+        return 1;
+      }
+      const opened = await requestFullDesktopOpen({
+        relayUrl: config.relayUrl, agentId: config.agentId,
+        accountId: fullPrincipal.accountId, version: fullSettings.requestedVersion,
+      });
+      if (opened.ok) {
+        console.log(opened.alreadyOpen
+          ? "Full desktop is already open. The existing Core runner remains connected."
+          : "Full desktop reopened on the existing Core runner.");
+        return 0;
+      }
+      console.error("Full desktop reopen unavailable: " + opened.error + ". The existing runner was not changed.");
+    }
     console.error(error.message);
     return 1;
   }
@@ -186,6 +249,7 @@ export async function remote(options = {}) {
         },
       });
 
+      activeDesktopChild = desktopMode ? child : null;
       let forceStopTimer;
       const stop = () => {
         if(stopping)return;
@@ -212,6 +276,7 @@ export async function remote(options = {}) {
         child.once("error", () => resolve({code:fullBootstrap?FULL_STARTUP_EXIT_CODE:1,signal:null}));
       });
       clearTimeout(forceStopTimer);
+      if (activeDesktopChild === child) activeDesktopChild = null;
 
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
@@ -257,6 +322,7 @@ export async function remote(options = {}) {
       }
     }
   } finally {
+    activeDesktopChild = null;
     try { stopRelayHealthMonitor?.(); } catch {}
     try { tui?.stop?.(); } catch {}
     await ownership.release();

@@ -117,6 +117,7 @@ extern "system" {
     fn GetWindowTextLengthW(hwnd: H) -> i32;
     fn EnableWindow(hwnd: H, enabled: i32) -> i32;
     fn SetFocus(hwnd: H) -> H;
+    fn GetKeyState(key: i32) -> i16;
     fn LoadCursorW(instance: H, name: *const u16) -> H;
     fn InvalidateRect(hwnd: H, rect: *const Rect, erase: i32) -> i32;
     fn SetTimer(hwnd: H, id: usize, ms: u32, callback: *const c_void) -> usize;
@@ -499,7 +500,13 @@ impl App {
     }
     fn show(&self, id: u32, show: bool) {
         unsafe {
-            ShowWindow(self.control(id), if show { 5 } else { 0 });
+            let hwnd = self.control(id);
+            // Inspect the child style rather than ancestor visibility: initial
+            // layout also runs before the main window becomes visible.
+            let visible = GetWindowLongPtrW(hwnd, -16) as u32 & WS_VISIBLE != 0;
+            if visible != show {
+                ShowWindow(hwnd, if show { 8 } else { 0 }); // SW_SHOWNA / SW_HIDE
+            }
         }
     }
     fn enable(&self, id: u32, enabled: bool) {
@@ -956,7 +963,33 @@ impl App {
         if s["detailPartial"] == true {
             lines.push("\r\nSome detail is omitted by the bounded projection.".into());
         }
-        lines.join("\r\n")
+        // Standard Win32 Edit controls require CRLF. Keep LF-only process
+        // output readable and bound the rendered UTF-16 text independently of
+        // the transport budget, without cutting a surrogate pair.
+        let text = lines
+            .join("\r\n")
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
+        if text.encode_utf16().count() <= 23000 {
+            text
+        } else {
+            let mut remaining = 23000;
+            let mut bounded: String = text
+                .chars()
+                .take_while(|ch| {
+                    let units = ch.len_utf16();
+                    if units > remaining {
+                        false
+                    } else {
+                        remaining -= units;
+                        true
+                    }
+                })
+                .collect();
+            bounded.push_str("\r\n\r\nSome detail is omitted by the desktop display limit.");
+            bounded
+        }
     }
     fn layout(&self) {
         let mut r = Rect {
@@ -988,10 +1021,26 @@ impl App {
         for id in [
             101, 102, 103, 104, 105, 110, 111, 112, 113, 114, 120, 121, 122, 123, 130, 131, 132, 20,
         ] {
-            self.show(id, self.form == 0);
+            self.show(id, self.form == 0 && (id != 132 || self.tab == 2));
         }
+        let kind = self.combo(146);
+        let mode = self.combo(148);
         for id in 140..=157 {
-            self.show(id, false);
+            let visible = match self.form {
+                1 => [140, 141, 142, 143, 144, 154, 155].contains(&id),
+                2 => {
+                    [140, 141, 145, 146, 154, 155].contains(&id)
+                        || kind == 0
+                            && ([147, 148, 149, 150].contains(&id)
+                                || mode == 0 && [144, 153].contains(&id)
+                                || mode == 2 && [151, 152].contains(&id))
+                        || kind == 4 && [156, 157].contains(&id)
+                }
+                _ => false,
+            };
+            // Hide only fields that leave the form. Hiding and re-showing the
+            // active combobox/edit would lose keyboard focus during refresh.
+            self.show(id, visible);
         }
         if self.form != 0 {
             self.show(140, true);
@@ -1017,7 +1066,7 @@ impl App {
                 self.position(154, pad, 216, 130, 30);
                 self.position(155, pad + 138, 216, 100, 30);
             } else {
-                for id in [145, 146, 147, 148, 154, 155] {
+                for id in [145, 146, 154, 155] {
                     self.show(id, true);
                 }
                 self.set_text(145, "Task kind");
@@ -1659,6 +1708,17 @@ pub fn run() {
         subscriber(hwnd, b, alive, dirty);
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            if msg.message == 0x100
+                && msg.wparam == 0x41
+                && GetKeyState(0x11) < 0
+                && GetKeyState(0x12) >= 0 // Preserve AltGr / Ctrl+Alt shortcuts.
+                && [101, 142, 144, 150, 152, 157, 20]
+                    .iter()
+                    .any(|id| (*ptr).control(*id) == msg.hwnd)
+            {
+                SendMessageW(msg.hwnd, 0xb1, 0, -1); // Ctrl+A / EM_SETSEL
+                continue;
+            }
             if IsDialogMessageW(hwnd, &mut msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);

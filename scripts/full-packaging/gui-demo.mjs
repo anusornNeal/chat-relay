@@ -1,0 +1,498 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import {watch} from "node:fs";
+import path from "node:path";
+import net from "node:net";
+import {spawn,execFileSync} from "node:child_process";
+import {once} from "node:events";
+import {randomUUID,generateKeyPairSync,sign,createHash} from "node:crypto";
+import {fileURLToPath} from "node:url";
+import {performance} from "node:perf_hooks";
+import {DatabaseSync} from "node:sqlite";
+import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
+import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
+import {processTreeSnapshot} from "../../scripts/full-packaging/performance-processes.mjs";
+
+// Reusable local GUI demo and QA harness. It never targets an existing Worker,
+// account, runner or desktop. All GUI actions remain real presentation calls.
+// Usage: node scripts/full-packaging/gui-demo.mjs <gui-candidate> [--runtime-root <short-directory>]
+// Control: node scripts/full-packaging/gui-demo.mjs --control <emitted-command-directory> <action> [comma-separated-observations]
+// The optional control mode submits one bounded command and waits for its result.
+if(process.argv[2]==="--control"){
+  const directory=path.resolve(process.argv[3]??""),action=process.argv[4];
+  const actions=["inspect","start-cancel-job","verify-cancelled","start-continuity-job","verify-window-closed","reopen-gui","await-complete",
+    "start-legacy-job","verify-legacy-window-closed","reopen-legacy-gui","complete-legacy-job","restart-runtime","verify-artifact-gui","seed-navigation","finish","abort"];
+  assert.ok(path.basename(directory)==="commands"&&actions.includes(action),"Use the emitted commands directory and a declared action");
+  const stat=await fs.lstat(directory);assert.ok(stat.isDirectory()&&!stat.isSymbolicLink());
+  const input={action,...(action==="finish"?{uiObserved:(process.argv[5]??"").split(",").filter(Boolean)}:{})};
+  const name=Date.now()+"-"+randomUUID().slice(0,8)+".json",file=path.join(directory,name),response=path.join(path.dirname(directory),"responses",name);
+  await fs.writeFile(file,JSON.stringify(input)+"\n",{flag:"wx",mode:0o600});
+  console.log(JSON.stringify({submitted:true,action,requestFile:file,responseFile:response}));
+  const deadline=performance.now()+45000;let result;
+  while(performance.now()<deadline){
+    try{result=JSON.parse(await fs.readFile(response,"utf8"));break;}
+    catch(error){if(error.code!=="ENOENT"&&!(error instanceof SyntaxError))throw error;}
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  assert.ok(result,"Control response timed out; inspect the printed response path before retrying");
+  console.log(JSON.stringify(result));process.exit(result.ok?0:1);
+}
+assert.ok(supportedFullNode(),"supported Node baseline required");
+assert.equal(process.platform,"win32","this fixture verifies the native Windows companion");
+assert.ok(process.argv[2],"GUI candidate directory required");
+const repo=fileURLToPath(new URL("../../",import.meta.url));
+const candidate=path.resolve(process.argv[2]),args=process.argv.slice(3);
+const option=name=>{const index=args.indexOf(name);return index<0?null:args[index+1];};
+const maximumMs=Number(option("--minutes")??20)*60000;
+assert.ok(Number.isSafeInteger(maximumMs)&&maximumMs>=120000&&maximumMs<=1800000);
+const baseDirectory=path.join(repo,".workspace","p0-verification");
+const output=path.resolve(option("--output")??path.join(baseDirectory,"gui-demo-report.json"));
+// A caller may select the project build directory to keep native Windows guard paths short.
+const runtimeBase=path.resolve(option("--runtime-root")??baseDirectory);
+await fs.mkdir(runtimeBase,{recursive:true});
+const runId=randomUUID(),root=await fs.mkdtemp(path.join(runtimeBase,"g-"));
+const home=path.join(root,"home"),allowed=path.join(root,"repository"),source=path.join(root,"source");
+const commands=path.join(root,"commands"),responses=path.join(root,"responses"),artifactDirectory=path.join(allowed,"artifacts");
+const title="GUI live P0",projectKey="gui-live-p0";
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const alive=child=>child&&child.exitCode===null&&child.signalCode===null;
+const id=value=>typeof value==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
+const report={kind:"actual-loopback-cli-gui-live",version:2,runId,startedAt:new Date().toISOString(),status:"starting",
+  candidate:{mode:"gui",ephemeralTestTrust:true},requests:{mcp:{},direct:{}},checks:{},jobs:{},commands:[],
+  limitations:["This fixture uses a newly spawned loopback Worker and ephemeral credentials, not production.",
+    "UI appearance, focus and restored visible selection require the separate desktop observer.",
+    "Window reopening is an explicit second CLI request to the existing owner; Core, host and both gated job types must remain unchanged.",
+    "A stored passing job result proves the declared fixture script completed with stable inputs; UI observations are separate evidence."]};
+let worker,runner,companionRequest,watcher,base,creds,config,stateDirectory,dbFile,currentCore,initialChildren=[],taskSessionId,workspaceId,workspaceRoot,initialEpoch;
+let quit=false,dirty=true,wake=null,finished=false,clean=true,step="prepare",commandCount=0,mcpId=0;
+const seen=new Set(),secrets=[];
+const notify=()=>{dirty=true;wake?.();};
+for(const signal of ["SIGINT","SIGTERM"])process.on(signal,()=>{quit=true;notify();});
+async function saveReport(){
+  await fs.mkdir(path.dirname(output),{recursive:true});
+  const temporary=output+".tmp";
+  await fs.writeFile(temporary,JSON.stringify(report,null,2)+"\n");
+  await fs.rename(temporary,output);
+}
+function safeError(error){
+  const code=typeof error?.code==="string"&&/^[A-Za-z0-9_:-]{1,100}$/.test(error.code)?error.code:"fixture_failed";
+  let message=String(error?.message??"Fixture failed").slice(0,1500);
+  for(const secret of secrets)if(secret)message=message.split(secret).join("[redacted]");
+  message=message.replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi,"Bearer [redacted]");
+  return {step,code,message};
+}
+async function waitFor(label,work,ms=30000){
+  const until=performance.now()+ms;
+  while(performance.now()<until){
+    if(quit)throw new Error("fixture_stopped");
+    try{const value=await work();if(value)return value;}catch(error){if(error.fatal)throw error;}
+    await pause(250);
+  }
+  throw new Error(label+" timed out");
+}
+async function allocatePort(){
+  const server=net.createServer();server.listen(0,"127.0.0.1");await once(server,"listening");
+  const value=server.address().port;await new Promise(resolve=>server.close(resolve));return value;
+}
+function stopTree(child){
+  if(!alive(child))return;
+  if(process.platform==="win32"){try{execFileSync("taskkill.exe",["/PID",String(child.pid),"/T","/F"],{stdio:"ignore",windowsHide:true});}catch{}}
+  else child.kill("SIGTERM");
+}
+const environmentNames=new Set(["path","pathext","comspec","systemroot","windir","home","userprofile","temp","tmp","tmpdir","appdata","localappdata","lang","lc_all","number_of_processors","processor_architecture"]);
+const childEnvironment=Object.fromEntries(Object.entries(process.env).filter(([name])=>environmentNames.has(name.toLowerCase())));
+const adminToken="fixture-admin-"+randomUUID();secrets.push(adminToken);
+childEnvironment.WRANGLER_SEND_METRICS="false";childEnvironment.CI="1";childEnvironment.TEST_ADMIN_TOKEN=adminToken;
+async function direct(payload){
+  const action=payload.action;report.requests.direct[action]=(report.requests.direct[action]??0)+1;
+  const response=await fetch(base+"/relay?agentId="+config.agentId,{method:"POST",
+    headers:{authorization:"Bearer "+creds.userToken,"content-type":"application/json"},
+    body:JSON.stringify({payload}),signal:AbortSignal.timeout(20000)});
+  const data=await response.json();
+  if(!response.ok||data.payload?.ok===false)throw new Error("direct "+action+" failed: "+(data.payload?.error??response.status));
+  return data.payload;
+}
+async function full(operation,input){
+  report.requests.mcp[operation]=(report.requests.mcp[operation]??0)+1;
+  const response=await fetch(base+"/mcp?key="+encodeURIComponent(creds.userToken),{method:"POST",
+    headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},
+    body:JSON.stringify({jsonrpc:"2.0",id:++mcpId,method:"tools/call",params:{name:"full_session",arguments:{agentId:config.agentId,operation,input}}}),
+    signal:AbortSignal.timeout(22000)});
+  const body=await response.text(),line=body.split(/\r?\n/).find(value=>value.startsWith("data: "));
+  const rpc=JSON.parse(line?line.slice(6):body);
+  assert.ok(response.ok&&rpc.result?.content?.[0]?.text,"MCP "+operation+" response");
+  const data=JSON.parse(rpc.result.content[0].text);
+  assert.ok(rpc.result.isError!==true&&data.payload?.ok===true,"MCP "+operation+" failed: "+String(data.payload?.error??"unavailable"));
+  return data.payload.result;
+}
+async function ready(){
+  if(!alive(runner))throw Object.assign(new Error("fixture CLI exited"),{fatal:true});
+  const value=await direct({action:"agent.config"}),caps=value.protocol?.capabilities??[];
+  if(!["full.sessions","full.workspace.isolated","full.jobs","full.verification","full.diagnostics"].every(cap=>caps.includes(cap)))return null;
+  return value;
+}
+async function launch(){
+  runner=spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
+    cwd:repo,env:{...childEnvironment,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},
+    stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
+  const status=await waitFor("verified GUI CLI",ready,60000),tree=await processTreeSnapshot(runner.pid);
+  const core=tree.processes.find(process=>process.pid===status.connection?.processId);
+  assert.ok(core&&core.birth,"Core process birth identity must be observable");
+  currentCore={pid:core.pid,birth:core.birth,connection:status.connection};
+  const children=tree.processes.filter(process=>process.ppid===core.pid);
+  const hosts=children.filter(process=>process.imageName?.toLowerCase()==="node.exe");
+  const guis=children.filter(process=>process.imageName?.toLowerCase()==="chat-relay-full-desktop.exe");
+  assert.equal(hosts.length,1,"identify the Full host by authenticated Core parent and image basename");
+  assert.equal(guis.length,1,"identify this fixture GUI by authenticated Core parent and image basename");
+  initialChildren=[hosts[0],guis[0]].map(process=>({pid:process.pid,birth:process.birth,imageName:process.imageName}));
+  return {runnerPid:runner.pid,corePid:core.pid,hostPid:hosts[0].pid,guiPid:guis[0].pid,coreChildCount:children.length};
+}
+async function stopRunner(){
+  if(alive(runner)){
+    if(runner.connected)runner.disconnect();else runner.kill("SIGTERM");
+    const until=performance.now()+25000;
+    while(alive(runner)&&performance.now()<until)await pause(100);
+    assert.equal(alive(runner),false,"managed CLI exit must be observed");
+    assert.equal(runner.exitCode,0,"managed CLI must drain cleanly");
+  }
+  if(dbFile){
+    const until=performance.now()+10000;let released=false;
+    while(performance.now()<until){
+      try{const db=new DatabaseSync(dbFile,{readOnly:true});try{released=db.prepare("SELECT epoch FROM store_owner WHERE id=1").get()?.epoch===null;}finally{db.close();}}catch(error){if(error.code==="ENOENT"){released=true;break;}}
+      if(released)break;await pause(100);
+    }
+    assert.equal(released,true,"sole store owner release must be observed");
+  }
+  runner=null;
+}
+async function selected(){
+  const listed=await full("full.session.list",{limit:32});
+  assert.equal(listed.next,null,"fixture session set must fit one page");
+  const matches=listed.items.filter(session=>session.title===title&&session.projectKey===projectKey);
+  assert.equal(matches.length,1,"create exactly one named session through the real GUI");
+  const selectedId=matches[0].taskSessionId;assert.ok(id(selectedId));
+  if(taskSessionId)assert.equal(selectedId,taskSessionId);else taskSessionId=selectedId;
+  const snapshot=await full("full.session.snapshot",{taskSessionId});
+  assert.equal(snapshot.workspace?.mode,"isolated","GUI must explicitly bind the default isolated worktree");
+  assert.equal(snapshot.workspace?.state,"ready");
+  workspaceId=snapshot.workspace.workspaceId;assert.ok(id(workspaceId));
+  workspaceRoot=path.join(allowed,".workspace","worktrees","full-"+workspaceId);
+  assert.equal(await fs.readFile(path.join(workspaceRoot,"fixture.txt"),"utf8"),"GUI fixture\n");
+  if(initialEpoch)assert.equal(snapshot.cursor.producerEpoch,initialEpoch);else initialEpoch=snapshot.cursor.producerEpoch;
+  report.checks.sessionCreatedInGui=true;report.checks.isolatedWorkspaceBoundInGui=true;
+  report.session={taskSessionId,workspaceId,mode:"isolated",revision:snapshot.session.revision};
+  return snapshot;
+}
+async function sameCore(){
+  const status=await ready(),tree=await processTreeSnapshot(runner.pid);
+  assert.equal(status.connection.processId,currentCore.pid,"Core PID changed");
+  assert.ok(tree.processes.some(process=>process.pid===currentCore.pid&&process.birth===currentCore.birth),"Core birth identity changed");
+  assert.equal(status.connection.reconnectCount,currentCore.connection.reconnectCount);
+  assert.equal(status.connection.serverConnectionGeneration,currentCore.connection.serverConnectionGeneration);
+  return tree;
+}
+async function legacyStatus(){
+  assert.ok(report.legacy?.sessionId,"start the legacy terminal phase first");
+  return direct({action:"terminal.read.compact",sessionId:report.legacy.sessionId,afterSeq:0,maxChars:1000,outputMode:"tail",outputChars:1000,waitMs:0});
+}
+async function reopenCompanion(which){
+  const before=await sameCore(),[host,previousGui]=initialChildren;
+  assert.ok(!before.processes.some(process=>process.pid===previousGui.pid&&process.birth===previousGui.birth),"close the current GUI before reopening");
+  const beforeJob=which==="legacy"?await legacyStatus():await statusOf("continuity");
+  assert.equal(which==="legacy"?beforeJob.status:beforeJob.state,"running");
+  if(which!=="legacy")assert.equal(beforeJob.liveOwner,true);
+  companionRequest=spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
+    cwd:repo,env:{...childEnvironment,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},
+    stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
+  await waitFor("explicit existing-owner GUI reopen",()=>!alive(companionRequest),15000);
+  assert.equal(companionRequest.exitCode,0,"second CLI must acknowledge reopening and exit");
+  const tree=await waitFor("replacement GUI under the original Core",async()=>{
+    const value=await sameCore(),guis=value.processes.filter(process=>process.ppid===currentCore.pid&&process.imageName?.toLowerCase()==="chat-relay-full-desktop.exe");
+    return guis.length===1&&!(guis[0].pid===previousGui.pid&&guis[0].birth===previousGui.birth)?value:null;
+  },15000);
+  assert.ok(tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth),"Full host birth identity changed during GUI reopen");
+  const gui=tree.processes.find(process=>process.ppid===currentCore.pid&&process.imageName?.toLowerCase()==="chat-relay-full-desktop.exe");
+  initialChildren=[host,{pid:gui.pid,birth:gui.birth,imageName:gui.imageName}];
+  const snapshot=await full("full.session.snapshot",{taskSessionId});assert.equal(snapshot.cursor.producerEpoch,initialEpoch);
+  const afterJob=which==="legacy"?await legacyStatus():await statusOf("continuity");
+  assert.equal(which==="legacy"?afterJob.status:afterJob.state,"running");
+  if(which!=="legacy")assert.equal(afterJob.liveOwner,true);
+  const result={corePid:currentCore.pid,coreBirth:currentCore.birth,hostPid:host.pid,hostBirth:host.birth,previousGuiPid:previousGui.pid,
+    guiPid:gui.pid,guiBirth:gui.birth,hostEpochUnchanged:true,connectionUnchanged:true,jobStillRunning:true,persistedSelection:await selectionState()};
+  report.checks.selectionFilePreserved=true;
+  if(which==="legacy"){report.checks.legacyReopenedWhileRunning=true;report.legacy.reopened=result;}
+  else{report.checks.windowReopenedWhileOwnedJobRunning=true;report.checks.sameCoreDuringWindowReopen=true;report.checks.sameHostDuringWindowReopen=true;report.reopened=result;}
+  return result;
+}
+async function statusOf(which){
+  const job=report.jobs[which];assert.ok(job,"start "+which+" job first");
+  const result=await full("full.job.status",{taskSessionId,jobId:job.jobId});
+  return {jobId:result.job.jobId,state:result.job.state,exitCode:result.job.exitCode??null,liveOwner:result.liveOwner===true};
+}
+async function launchJob(which){
+  await selected();
+  if(report.jobs[which])return {...await statusOf(which),retry:true};
+  const isContinuity=which==="continuity";
+  if(isContinuity)assert.equal(report.checks.cancelConfirmed,true,"observe GUI cancellation before starting continuity job");
+  const command="node demo-job.mjs "+(isContinuity?"continuity":"cancel")+"; exit $LASTEXITCODE";
+  if(isContinuity){
+    const refreshed=await full("full.intelligence.refresh",{taskSessionId});assert.equal(refreshed.published,true);
+    const snapshot=await full("full.session.snapshot",{taskSessionId});
+    const planned=await full("full.verification.plan",{taskSessionId,expectedRevision:snapshot.session.revision,
+      requirements:[{requirementId:"fixture-completion",title:"The fixed fixture script completes with stable input"}],
+      checks:[{checkId:"gui-continuity",title:"Owned fixture process",requirementIds:["fixture-completion"],mandatory:true,command,timeoutMs:330000,paths:["demo-job.mjs"]}],
+      risk:"normal",knownImplementationComplete:true,staticReviewComplete:true});
+    assert.equal(planned.eligibleForExecution,true);
+  }
+  const launched=await full("full.job.start",{taskSessionId,idempotencyKey:"gui-"+which,command,timeoutMs:330000,
+    ...(isContinuity?{verificationCheckId:"gui-continuity"}:{})});
+  report.jobs[which]={jobId:launched.job.jobId,startedAt:new Date().toISOString()};
+  const running=await waitFor(which+" running",async()=>{const status=await statusOf(which);return status.state==="running"&&status.liveOwner?status:null;},15000);
+  const output=await full("full.job.read",{taskSessionId,jobId:launched.job.jobId});
+  report.jobs[which].outputStarted=(output.chunks??[]).some(chunk=>chunk.text?.includes("gui job started"));
+  return running;
+}
+async function selectionState(){
+  const raw=await fs.readFile(path.join(stateDirectory,"gui-selection.json"),"utf8");assert.ok(Buffer.byteLength(raw)<2048);
+  const state=JSON.parse(raw);
+  const scope=createHash("sha256").update(JSON.stringify([creds.user.id,config.agentId])).digest("hex").slice(0,32);
+  assert.equal(state.scope,scope);assert.equal(state.selected,taskSessionId);
+  return {scopeMatches:true,selectedTaskMatches:true,tab:Number.isInteger(state.tab)?state.tab:null};
+}
+async function command(action,input){
+  if(action==="inspect"){
+    const snapshot=await selected(),diagnostics=await full("full.diagnostics.snapshot",{taskSessionId});
+    return {taskSessionId,revision:snapshot.session.revision,workspace:report.session,jobCount:snapshot.jobs?.length??0,gates:diagnostics.gates,
+      selection:await selectionState()};
+  }
+  if(action==="start-cancel-job")return launchJob("cancel");
+  if(action==="verify-cancelled"){
+    const stopped=await waitFor("GUI requested cancellation",async()=>{const state=await statusOf("cancel");return state.state==="cancelled"&&!state.liveOwner?state:null;},20000);
+    report.checks.cancelConfirmed=true;report.jobs.cancel.final=stopped;return stopped;
+  }
+  if(action==="start-continuity-job")return launchJob("continuity");
+  if(action==="verify-window-closed"){
+    assert.ok(report.jobs.continuity,"continuity job required");
+    if(report.checks.windowClosedWhileOwnedJobRunning)return {...report.continuity,retry:true};
+    const tree=await waitFor("GUI process normal exit",async()=>{
+      const observed=await sameCore();
+      const [host,gui]=initialChildren;
+      const remains=before=>observed.processes.some(after=>after.pid===before.pid&&after.birth===before.birth);
+      return remains(host)&&!remains(gui)?observed:null;
+    },15000);
+    const state=await statusOf("continuity");
+    assert.equal(state.state,"running");assert.equal(state.liveOwner,true);
+    const snapshot=await full("full.session.snapshot",{taskSessionId});assert.equal(snapshot.cursor.producerEpoch,initialEpoch);
+    report.checks.windowClosedWhileOwnedJobRunning=true;report.checks.sameCoreDuringWindowClose=true;report.checks.sameHostDuringWindowClose=true;
+    report.continuity={corePid:currentCore.pid,coreBirth:currentCore.birth,managedProcessCountAfterClose:tree.count,closedAt:new Date().toISOString(),jobAtClose:state,
+      persistedSelection:await selectionState()};
+    return {...state,releaseWritten:false,coreUnchanged:true,hostUnchanged:true};
+  }
+  if(action==="reopen-gui"){
+    assert.equal(report.checks.windowClosedWhileOwnedJobRunning,true,"observe GUI close before reopening");
+    return reopenCompanion("full");
+  }
+  if(action==="await-complete"){
+    assert.equal(report.checks.windowReopenedWhileOwnedJobRunning,true,"reopen the GUI on the same Core while the owned job is running");
+    await fs.writeFile(path.join(workspaceRoot,"gui-job-release.txt"),"release\n",{flag:"wx"}).catch(error=>{if(error.code!=="EEXIST")throw error;});
+    const stopped=await waitFor("owned completion after GUI close",async()=>{const state=await statusOf("continuity");return state.state==="exited"&&!state.liveOwner?state:null;},30000);
+    assert.equal(stopped.exitCode,0);await sameCore();
+    assert.equal(await fs.readFile(path.join(workspaceRoot,"gui-job-completed.txt"),"utf8"),"completed\n");
+    const launches=(await fs.readFile(path.join(workspaceRoot,"gui-job-launches.txt"),"utf8")).trim().split(/\r?\n/);
+    assert.deepEqual(launches,["cancel","continuity"],"the two jobs must execute once each");
+    const snapshot=await full("full.session.snapshot",{taskSessionId});assert.equal(snapshot.cursor.producerEpoch,initialEpoch);
+    const recorded=await full("full.verification.record",{taskSessionId,jobId:report.jobs.continuity.jobId,expectedRevision:snapshot.session.revision});
+    assert.equal(recorded.evidence.outcome,"pass");
+    report.evidence={evidenceId:recorded.evidence.evidenceId,outcome:recorded.evidence.outcome};
+    report.jobs.continuity.final=stopped;report.checks.ownedJobCompletedAfterClose=true;report.checks.noJobReplay=true;report.checks.durableEvidenceRecorded=true;
+    return {job:stopped,evidence:report.evidence,coreUnchanged:true,launchCount:launches.length};
+  }
+  if(action==="start-legacy-job"){
+    assert.equal(report.checks.ownedJobCompletedAfterClose,true,"finish the Full job before starting an independent Core terminal");
+    const tree=await sameCore(),gui=initialChildren[1];
+    assert.ok(tree.processes.some(process=>process.pid===gui.pid&&process.birth===gui.birth),"GUI must be connected for the legacy phase");
+    if(report.legacy)return {...await legacyStatus(),retry:true};
+    const began=path.join(allowed,"legacy-gui-started.txt"),release=path.join(allowed,"legacy-gui-release.txt"),marker=path.join(allowed,"legacy-gui-complete.txt");
+    const ps=value=>"'"+value.replaceAll("'","''")+"'";
+    const launched=await direct({action:"terminal.start",cwd:allowed,command:"[IO.File]::WriteAllText("+ps(began)+",'started'); $fixtureDeadline=[DateTime]::UtcNow.AddSeconds(180); while(-not [IO.File]::Exists("+ps(release)+")){if([DateTime]::UtcNow -gt $fixtureDeadline){exit 91}; Start-Sleep -Milliseconds 100}; [IO.File]::WriteAllText("+ps(marker)+",'survived')"});
+    assert.ok(launched.sessionId);report.legacy={sessionId:launched.sessionId,startedAt:new Date().toISOString()};
+    await waitFor("independent Core terminal running",async()=>await fs.readFile(began,"utf8")==="started");
+    const state=await legacyStatus();assert.equal(state.status,"running");
+    report.checks.legacyStartedWithGui=true;
+    return {sessionId:state.sessionId,status:state.status};
+  }
+  if(action==="verify-legacy-window-closed"){
+    assert.equal(report.checks.legacyStartedWithGui,true);
+    const [host,gui]=initialChildren;
+    await waitFor("GUI closed while independent Core terminal remains",async()=>{
+      const tree=await sameCore();
+      return tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth)&&!tree.processes.some(process=>process.pid===gui.pid&&process.birth===gui.birth);
+    },15000);
+    const state=await legacyStatus();assert.equal(state.status,"running");
+    const snapshot=await full("full.session.snapshot",{taskSessionId});assert.equal(snapshot.cursor.producerEpoch,initialEpoch);
+    report.checks.legacySurvivedWindowClose=true;report.checks.legacyControlRemainedUsable=true;
+    return {sessionId:state.sessionId,status:state.status,coreUnchanged:true,hostUnchanged:true};
+  }
+  if(action==="reopen-legacy-gui"){
+    assert.equal(report.checks.legacySurvivedWindowClose,true);
+    return reopenCompanion("legacy");
+  }
+  if(action==="complete-legacy-job"){
+    assert.equal(report.checks.legacyReopenedWhileRunning,true);
+    await fs.writeFile(path.join(allowed,"legacy-gui-release.txt"),"release\n",{flag:"wx"}).catch(error=>{if(error.code!=="EEXIST")throw error;});
+    const stopped=await waitFor("independent Core terminal completion after GUI reopen",async()=>{const state=await legacyStatus();return state.status==="exited"?state:null;},30000);
+    assert.equal(stopped.exitCode,0);assert.equal(await fs.readFile(path.join(allowed,"legacy-gui-complete.txt"),"utf8"),"survived");
+    await sameCore();report.checks.legacyCompletedAfterReopen=true;report.legacy.final={status:stopped.status,exitCode:stopped.exitCode};
+    return report.legacy.final;
+  }
+  if(action==="restart-runtime"){
+    assert.equal(report.checks.ownedJobCompletedAfterClose,true,"complete owned work before intentional CLI restart");
+    if(report.legacy)assert.equal(report.checks.legacyCompletedAfterReopen,true,"finish the independent terminal before restarting Core");
+    const persisted=await selectionState(),oldCore=currentCore.pid,oldEpoch=initialEpoch;
+    await stopRunner();const processes=await launch();
+    const snapshot=await full("full.session.snapshot",{taskSessionId});
+    assert.notEqual(snapshot.cursor.producerEpoch,oldEpoch);assert.notEqual(currentCore.pid,oldCore);
+    assert.ok(snapshot.session.facts.evidence.some(item=>item.evidenceId===report.evidence.evidenceId));
+    const job=snapshot.jobs.find(item=>item.jobId===report.jobs.continuity.jobId);
+    assert.equal(job.state,"exited");assert.equal(job.exitCode,0);
+    initialEpoch=snapshot.cursor.producerEpoch;
+    report.checks.durableEvidenceSurvivedRestart=true;report.checks.selectionFilePreserved=true;
+    report.runtimeRestart={processes,persistedSelection:persisted,selectionAfterLaunch:await selectionState(),visualSelectionConfirmation:"pending separate desktop observation"};
+    return report.runtimeRestart;
+  }
+  if(action==="verify-artifact-gui"){
+    const listed=await full("full.session.list",{limit:32});
+    const matches=listed.items.filter(session=>session.title==="GUI artifact P0"&&session.projectKey==="gui-artifact-p0");
+    assert.equal(matches.length,1,"create the artifact task through the real GUI");
+    const snapshot=await full("full.session.snapshot",{taskSessionId:matches[0].taskSessionId});
+    assert.equal(snapshot.workspace?.workspaceKind,"artifact");assert.equal(snapshot.workspace.mode,"isolated");assert.equal(snapshot.workspace.state,"ready");
+    assert.ok((await fs.readdir(artifactDirectory)).length>0,"artifact folder must be provisioned under the selected local directory");
+    report.checks.artifactBoundInGui=true;
+    return {taskSessionId:matches[0].taskSessionId,workspaceId:snapshot.workspace.workspaceId,kind:"artifact",mode:"isolated",state:"ready"};
+  }
+  if(action==="seed-navigation"){
+    assert.equal(report.checks.ownedJobCompletedAfterClose,true,"complete lifecycle observations before navigation data");
+    assert.equal(report.checks.windowReopenedWhileOwnedJobRunning,true);
+    for(let index=1;index<=36;index++){
+      const label=String(index).padStart(2,"0");
+      await full("full.session.ensure",{intent:"create",idempotencyKey:"navigation-"+label,title:"Navigation "+label+" · "+"งานยาว ".repeat(16),projectKey:"gui-navigation"});
+    }
+    const page=await full("full.session.list",{limit:32});
+    assert.equal(page.items.length,32);assert.ok(page.next);
+    report.checks.longListSeeded=true;
+    return {seeded:36,visiblePage:page.items.length,hasNext:true};
+  }
+  if(action==="finish"){
+    assert.ok(["sessionCreatedInGui","isolatedWorkspaceBoundInGui","cancelConfirmed","windowClosedWhileOwnedJobRunning","sameCoreDuringWindowClose",
+      "sameHostDuringWindowClose","windowReopenedWhileOwnedJobRunning","sameCoreDuringWindowReopen","sameHostDuringWindowReopen",
+      "ownedJobCompletedAfterClose","noJobReplay","durableEvidenceRecorded","selectionFilePreserved","legacyStartedWithGui",
+      "legacySurvivedWindowClose","legacyControlRemainedUsable","legacyReopenedWhileRunning","legacyCompletedAfterReopen"].every(key=>report.checks[key]===true),"required observed checks remain incomplete");
+    const requiredObservations=["create","bind","running","output","cancel","normal-close","reopened-active","restored-selection","evidence","legacy-reopened"];
+    const allowedObservations=[...requiredObservations,"empty","save-failure","keyboard","paging","search","redaction","maximized-layout","artifact"];
+    assert.ok(Array.isArray(input.uiObserved)&&input.uiObserved.length<=allowedObservations.length&&input.uiObserved.every(value=>allowedObservations.includes(value)));
+    assert.ok(requiredObservations.every(value=>input.uiObserved.includes(value)),"desktop observer must confirm each required UI outcome");
+    report.uiObservation={source:"separate desktop observer, explicitly reported",checks:[...input.uiObserved]};
+    report.status="passed";finished=true;return {completed:true,reportFile:output};
+  }
+  if(action==="abort"){quit=true;return {stopping:true};}
+  throw new Error("unsupported fixture command");
+}
+try{
+  await Promise.all([home,allowed,source,commands,responses,artifactDirectory].map(directory=>fs.mkdir(directory,{recursive:true})));
+  const raw=JSON.parse(await fs.readFile(path.join(candidate,"manifest.unsigned.json"),"utf8"));
+  assert.equal(raw.metadata.mode,"gui");assert.equal(raw.platform,process.platform);assert.equal(raw.arch,process.arch);
+  assert.ok(raw.capabilities.includes("full.jobs")&&raw.capabilities.includes("full.verification"));
+  const archive=await fs.readFile(path.join(candidate,"artifact.tar"));
+  report.candidate.version=raw.version;report.candidate.sha256=createHash("sha256").update(archive).digest("hex");
+  const {privateKey,publicKey}=generateKeyPairSync("ed25519"),payload=Buffer.from(JSON.stringify(raw));
+  await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
+  await fs.writeFile(path.join(source,"artifact.tar"),archive);
+  await fs.writeFile(path.join(home,"full-release.json"),JSON.stringify({guiVersion:raw.version,guiSourceDirectory:source,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})}}));
+  await fs.writeFile(path.join(allowed,".gitignore"),".workspace/\n");
+  await fs.writeFile(path.join(allowed,"fixture.txt"),"GUI fixture\n");
+  await fs.writeFile(path.join(allowed,"demo-job.mjs"),[
+    "import fs from 'node:fs/promises';",
+    "const mode=process.argv[2]; if(!['cancel','continuity'].includes(mode))process.exit(90);",
+    "await fs.appendFile('gui-job-launches.txt',mode+'\\n'); console.log('gui job started: '+mode); console.log('access_token=fixture-display-marker');",
+    "const until=Date.now()+300000; let released=false;",
+    "while(Date.now()<until){ if(mode==='continuity'){try{await fs.access('gui-job-release.txt');released=true;break;}catch{}} await new Promise(r=>setTimeout(r,250)); }",
+    "if(!released)process.exit(91);",
+    "await fs.writeFile('gui-job-completed.txt','completed\\n'); console.log('gui job completed');"
+  ].join("\n")+"\n");
+  const git=(...values)=>execFileSync("git",["-C",allowed,...values],{stdio:"ignore",windowsHide:true});
+  git("init","-b","main");git("config","core.autocrlf","false");git("add",".");
+  git("-c","user.name=GUI fixture","-c","user.email=fixture@example.invalid","commit","-m","GUI fixture");
+  base="http://127.0.0.1:"+await allocatePort();
+  const tokens={agent:"fixture-agent-"+randomUUID(),caller:"fixture-caller-"+randomUUID()};secrets.push(tokens.agent,tokens.caller);
+  worker=spawn(process.execPath,[path.join(repo,"node_modules","wrangler","bin","wrangler.js"),"dev","--local","--ip","127.0.0.1","--port",new URL(base).port,
+    "--persist-to",path.join(root,"worker"),"--var","AGENT_TOKEN:"+tokens.agent,"--var","CALLER_TOKEN:"+tokens.caller,"--var","ADMIN_TOKEN:"+adminToken,
+    "--var","OPENAI_APPS_CHALLENGE:fixture-challenge"],{cwd:repo,env:childEnvironment,stdio:"ignore",windowsHide:true});
+  step="loopback-worker";
+  await waitFor("loopback Worker",async()=>(await fetch(base+"/admin/state",{headers:{authorization:"Bearer "+adminToken},signal:AbortSignal.timeout(2000)})).ok,45000);
+  const previousAdmin=process.env.TEST_ADMIN_TOKEN;process.env.TEST_ADMIN_TOKEN=adminToken;
+  try{creds=await provisionOperatorFixture(base,{userId:"gui-owner-"+runId.slice(0,8),name:"GUI fixture",agentId:"gui-live-"+runId.slice(0,8),agentName:"GUI live fixture"});}
+  finally{if(previousAdmin===undefined)delete process.env.TEST_ADMIN_TOKEN;else process.env.TEST_ADMIN_TOKEN=previousAdmin;}
+  secrets.push(creds.userToken,creds.agentToken);
+  config={relayUrl:base,user:creds.user,agentId:creds.agent.id,agentName:"GUI live fixture",allowedRoots:allowed,terminalEnabled:true,desktopEnabled:false,credentialStorage:"file"};
+  await fs.writeFile(path.join(home,"config.json"),JSON.stringify(config));
+  await fs.writeFile(path.join(home,"secrets.json"),JSON.stringify({userToken:creds.userToken,agentToken:creds.agentToken}),{mode:0o600});
+  stateDirectory=fullStateDirectory(home,config);dbFile=path.join(stateDirectory,"sessions.sqlite");
+  step="gui-launch";report.initialProcesses=await launch();
+  assert.equal((await full("full.session.list",{limit:32})).items.length,0,"new fixture starts without precreated sessions");
+  report.instructions={title,projectKey,repositoryPath:allowed,artifactDirectoryPath:artifactDirectory,workspaceMode:"isolated",commandDirectory:commands,responseDirectory:responses};
+  report.status="awaiting-ui";await saveReport();
+  console.log(JSON.stringify({ready:true,reportFile:output,...report.instructions,...report.initialProcesses}));
+  watcher=watch(commands,notify);watcher.on("error",()=>{quit=true;notify();});
+  const deadline=performance.now()+maximumMs;
+  while(!finished&&!quit&&performance.now()<deadline){
+    dirty=false;
+    const names=(await fs.readdir(commands)).filter(name=>/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\.json$/.test(name)).sort();
+    assert.ok(names.length<=64,"command directory cap");
+    for(const name of names){
+      if(seen.has(name))continue;
+      seen.add(name);assert.ok(++commandCount<=64,"command processing cap");
+      step=name;
+      const result={file:name,at:new Date().toISOString(),ok:false};
+      try{
+        const file=path.join(commands,name),stat=await fs.lstat(file);
+        assert.ok(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<=4096,"bounded plain command file required");
+        const input=JSON.parse(await fs.readFile(file,"utf8"));
+        assert.ok(input&&typeof input==="object"&&!Array.isArray(input)&&Object.keys(input).every(key=>["action","uiObserved"].includes(key)));
+        assert.ok(typeof input.action==="string");
+        result.action=input.action;result.value=await command(input.action,input);result.ok=true;
+      }catch(error){result.error=safeError(error);}
+      report.commands.push(result);await fs.writeFile(path.join(responses,name),JSON.stringify(result,null,2)+"\n");await saveReport();
+      console.log(JSON.stringify({command:name,action:result.action,ok:result.ok,responseFile:path.join(responses,name)}));
+      if(finished||quit)break;
+    }
+    if(!finished&&!quit&&!dirty)await new Promise(resolve=>{
+      let timer;wake=()=>{clearTimeout(timer);wake=null;resolve();};
+      timer=setTimeout(wake,Math.min(30000,Math.max(0,deadline-performance.now())));if(dirty)wake();
+    });
+  }
+  if(!finished)throw new Error(quit?"fixture_aborted":"fixture_control_deadline");
+}catch(error){
+  report.status=quit?"aborted":"failed";report.error=safeError(error);process.exitCode=quit?0:1;
+}finally{
+  watcher?.close();wake?.();
+  step="cleanup";
+  try{await stopRunner();report.checks.cleanCliShutdown=true;report.checks.storeOwnerReleased=true;}
+  catch(error){clean=false;report.cleanupError=safeError(error);stopTree(runner);}
+  stopTree(companionRequest);stopTree(worker);
+  const until=performance.now()+10000;
+  while((alive(worker)||alive(runner))&&performance.now()<until)await pause(100);
+  report.checks.fixtureProcessesStopped=!alive(worker)&&!alive(runner)&&!alive(companionRequest);
+  if(!report.checks.fixtureProcessesStopped)clean=false;
+  await fs.rm(path.join(home,"secrets.json"),{force:true}).catch(()=>{clean=false;});
+  report.finishedAt=new Date().toISOString();report.commandCount=commandCount;
+  report.totalMcpCalls=Object.values(report.requests.mcp).reduce((sum,count)=>sum+count,0);
+  report.totalDirectCalls=Object.values(report.requests.direct).reduce((sum,count)=>sum+count,0);
+  await saveReport();
+  if(clean){
+    try{await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:200});report.checks.ephemeralFixtureRemoved=true;}
+    catch(error){clean=false;report.cleanupError=safeError(error);}
+  }
+  if(!clean){report.status="failed";report.retainedFixtureDirectory=root;process.exitCode=1;}
+  report.checks.cleanFixtureTeardown=clean;await saveReport();
+  console.log(JSON.stringify({complete:finished&&clean,status:report.status,reportFile:output,commandCount,totalMcpCalls:report.totalMcpCalls}));
+}

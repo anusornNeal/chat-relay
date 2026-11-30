@@ -789,7 +789,26 @@ process.once("exit", () => { fullEvents?.close(); usage.close(); terminals.close
 
 if(fullBootstrap){
   // Runner IPC is private to the parent/child pair, not the relay socket.
-  process.on("message",message=>{if(message?.type==="chat-relay-runner"&&message.command==="shutdown")shutdown("runner_shutdown");});
+  let desktopOpening=false;
+  process.on("message",message=>{
+    if(message?.type==="chat-relay-runner"&&message.command==="shutdown"){shutdown("runner_shutdown");return;}
+    if(message?.type!=="chat-relay-full-desktop"||message.kind!=="open"||
+      typeof message.requestId!=="string"||!/^[a-f0-9-]{36}$/.test(message.requestId)||
+      typeof message.accountId!=="string"||!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(message.accountId)||
+      Object.keys(message).some(key=>!["type","kind","requestId","accountId"].includes(key)))return;
+    const reply=result=>{if(process.connected)try{
+      process.send({type:"chat-relay-full-desktop",kind:"result",requestId:message.requestId,...result},()=>{});
+    }catch{}};
+    if(stopping||reauthorizationRequired||desktopOpening){reply({ok:false,error:"full_unavailable"});return;}
+    desktopOpening=true;
+    void (async()=>{
+      const runtime=fullRuntime??await fullStarting;
+      if(stopping||reauthorizationRequired||!runtime?.available)throw Object.assign(new Error("full_unavailable"),{code:"full_unavailable"});
+      const result=await runtime.openDesktop({accountId:message.accountId});
+      reply({ok:true,alreadyOpen:result.alreadyOpen});
+    })().catch(error=>reply({ok:false,error:typeof error?.code==="string"&&/^full_[a-z0-9_]+$/.test(error.code)?error.code:"full_desktop_reopen_unavailable"}))
+      .finally(()=>{desktopOpening=false;});
+  });
   process.once("disconnect",()=>shutdown("runner_disconnected"));
   const desktopAuthorization=fullBootstrap.headless?null:createParentAuthorizationClient();
   if(desktopAuthorization)process.once("exit",()=>desktopAuthorization.close());

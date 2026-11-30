@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createDesktopService,redactPresentationText} from "../../agent/full-desktop-broker.mjs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {once} from "node:events";
+import {fileURLToPath} from "node:url";
+import {syncBuiltinESMExports} from "node:module";
+import {setImmediate as nextTurn} from "node:timers/promises";
+import childProcess from "node:child_process";
+import {createDesktopService,createFullDesktopBroker,redactPresentationText} from "../../agent/full-desktop-broker.mjs";
 
 const principal={accountId:"owner-a",agentId:"agent-a",scopes:["read","write","terminal"]};
 const cursor={consumerId:"gui-a",producerEpoch:"host-a",sequence:1};
@@ -78,4 +86,96 @@ test("snapshot and output reads cannot create an invalidation feedback loop",()=
   for(const operation of ["full.session.list","full.session.snapshot","full.job.read"])assert.equal(service.completed({principal,operation,input:{taskSessionId:"s-a"}},{ok:true}),false);
   assert.equal(service.completed({principal:{...principal,accountId:"other"},operation:"full.task.status",input:{taskSessionId:"s-a"}},{ok:true}),false);
   assert.equal(service.completed({principal,operation:"full.task.status",input:{taskSessionId:"s-a"}},{ok:true}),true);
+});
+
+const childAlive=child=>child&&child.exitCode===null&&child.signalCode===null;
+async function bounded(promise,ms=5000){
+  let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("fixture_deadline")),ms);})]);}
+  finally{clearTimeout(timer);}
+}
+async function brokerFixture(t){
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"rel-gui-")),children=[],bootstraps=[];
+  const runtimeRoot=fileURLToPath(new URL("../../packages/",import.meta.url));
+  const hostModule=path.join(root,"packages/full-runtime/src/host");
+  const binary=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
+  let broker,authority=async()=>principal,authorityCalls=0,mocked;
+  t.after(async()=>{
+    try{await broker?.close();}
+    finally{
+      try{
+        await Promise.all(children.filter(childAlive).map(async child=>{const exited=once(child,"exit");child.kill();await bounded(exited,3000);}));
+      }finally{
+        mocked?.mock.restore();syncBuiltinESMExports();
+        await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+      }
+    }
+  });
+  await fs.mkdir(path.dirname(binary),{recursive:true});await fs.writeFile(binary,"fixture-native-binary-A\n");
+  await fs.mkdir(hostModule,{recursive:true});
+  await fs.copyFile(path.join(runtimeRoot,"full-runtime/src/host/presentation.mjs"),path.join(hostModule,"presentation.mjs"));
+  await fs.cp(path.join(runtimeRoot,"full-contracts"),path.join(root,"packages/full-contracts"),{recursive:true});
+  // Only the native launch boundary is replaced. Each launch still creates a
+  // real OS child; the actual private endpoint, auth and broker lifecycle run.
+  // These cases are not evidence that a native GUI rendered correctly.
+  const originalSpawn=childProcess.spawn;
+  mocked=t.mock.method(childProcess,"spawn",(file,args,options)=>{
+    assert.equal(file,binary);assert.deepEqual(args,[]);
+    const child=originalSpawn(process.execPath,["-e","setTimeout(()=>{},30000)"],{...options,windowsHide:true});
+    children.push(child);
+    bootstraps.push({endpoint:options.env.RELAY_FULL_PRESENTATION_ENDPOINT,token:options.env.RELAY_FULL_PRESENTATION_TOKEN,
+      epoch:options.env.RELAY_FULL_PRESENTATION_EPOCH,selection:options.env.RELAY_FULL_PRESENTATION_STATE});
+    return child;
+  });
+  syncBuiltinESMExports();
+  const host={available:true,ownerEpoch:"same-host-epoch"};
+  broker=await createFullDesktopBroker({host,artifact:{executablePath:path.join(hostModule,"bootstrap.mjs")},
+    sessionDirectory:path.join(root,"state"),principal,dispatch:async()=>({ok:true,result:{items:[],next:null}}),
+    authorizePrincipal:async input=>{authorityCalls++;return authority(input);}});
+  return {broker,host,binary,children,bootstraps,get authorityCalls(){return authorityCalls;},
+    authorize(fn){authority=fn;},
+    async closeWindow(){const child=children.at(-1);if(childAlive(child)){const done=once(child,"exit");child.kill();await bounded(done);}}
+  };
+}
+
+test("companion reopen keeps the private host identity, checks fresh authority and never creates duplicate children",{timeout:20000},async t=>{
+  const f=await brokerFixture(t);
+  assert.equal(f.children.length,1);assert.equal(f.broker.status.state,"running");
+  const calls=f.authorityCalls;
+  assert.deepEqual(await f.broker.open({accountId:principal.accountId}),{alreadyOpen:true});
+  assert.equal(f.authorityCalls,calls+1,"already-open requests still require fresh grants");
+  await assert.rejects(f.broker.open({accountId:"other-owner"}),{code:"full_presentation_permission_denied"});
+  assert.equal(f.authorityCalls,calls+1);assert.equal(f.children.length,1);
+  f.authorize(async()=>({...principal,scopes:[]}));
+  await assert.rejects(f.broker.open({accountId:principal.accountId}),{code:"full_presentation_permission_denied"});
+  assert.equal(f.children.length,1);assert.equal(childAlive(f.children[0]),true);
+
+  await f.closeWindow();assert.equal(f.broker.status.state,"closed");
+  let allow;
+  f.authorize(()=>new Promise(resolve=>{allow=resolve;}));
+  const before=f.authorityCalls;
+  const first=f.broker.open({accountId:principal.accountId}),second=f.broker.open({accountId:principal.accountId});
+  assert.equal(f.authorityCalls,before+1,"concurrent same-owner requests share one launch");
+  allow(principal);
+  assert.deepEqual(await Promise.all([first,second]),[{alreadyOpen:false},{alreadyOpen:false}]);
+  assert.equal(f.children.length,2);assert.equal(f.broker.status.pid,f.children[1].pid);
+  for(const key of ["endpoint","token","epoch","selection"])assert.ok(f.bootstraps[0][key]===f.bootstraps[1][key],"same private "+key);
+  assert.equal(f.host.ownerEpoch,"same-host-epoch");
+
+  await f.closeWindow();f.authorize(async()=>principal);
+  await fs.writeFile(f.binary,"fixture-native-binary-B\n");
+  await assert.rejects(f.broker.open({accountId:principal.accountId}),{code:"full_invalid_gui_artifact"});
+  assert.equal(f.children.length,2,"replacement bytes must not be launched");
+});
+
+test("companion close aborts a pending reopen and late authorization cannot start another child",{timeout:20000},async t=>{
+  const f=await brokerFixture(t);await f.closeWindow();
+  let allow;
+  f.authorize(()=>new Promise(resolve=>{allow=resolve;}));
+  const pending=assert.rejects(f.broker.open({accountId:principal.accountId}),{code:"full_unavailable"});
+  await bounded(f.broker.close(),1000);await bounded(pending,1000);
+  allow(principal);await nextTurn();
+  assert.equal(f.children.length,1);assert.equal(f.broker.status.state,"closed");
+  assert.equal(childAlive(f.children[0]),false);
+  await assert.rejects(f.broker.open({accountId:principal.accountId}),{code:"full_unavailable"});
+  assert.equal(f.children.length,1);
 });

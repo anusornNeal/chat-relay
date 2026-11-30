@@ -93,6 +93,11 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
     get desktopStatus(){return desktop?.status??null;},
     get capabilities(){return !closed&&host.available?["full.sessions",...(workspace?.capabilities??[]),...(diagnostics?["full.diagnostics"]:[]),...(desktopActions?.capabilities??[])]:[];},
     dispatch,
+    async openDesktop(input){
+      require(!closed&&host.available&&desktop,"full_unavailable");
+      pending++;
+      try{return await desktop.open(input);}finally{pending--;}
+    },
     blocksLegacyEffects:()=>!!workspace?.blocksLegacyEffects()||!!desktopActions?.blocksLegacyEffects(),
     dispose(){
       if(disposal)return disposal;

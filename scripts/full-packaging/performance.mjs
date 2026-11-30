@@ -11,7 +11,7 @@ import {performance} from "node:perf_hooks";
 import {DatabaseSync} from "node:sqlite";
 import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
 import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
-import {measureProcessTreeIdle,distribution} from "./performance-processes.mjs";
+import {processTreeSnapshot,compareProcessSnapshots,distribution} from "./performance-processes.mjs";
 
 const repo=fileURLToPath(new URL("../../",import.meta.url));
 const args=process.argv.slice(2);
@@ -21,10 +21,21 @@ const guiArgument=option("--gui"),guiCandidate=guiArgument?path.resolve(guiArgum
 const outputArgument=option("--output"),output=outputArgument?path.resolve(outputArgument):null;
 const idleMs=Number(option("--idle-ms")??5000),samples=Number(option("--samples")??40);
 assert.ok(supportedFullNode(),"supported Node baseline required");
+if(guiCandidate)assert.equal(process.platform,"win32","GUI process identity observation is currently available only on Windows");
 assert.ok(Number.isSafeInteger(idleMs)&&idleMs>=2000&&idleMs<=60000,"idle window must be 2–60 seconds");
 assert.ok(Number.isSafeInteger(samples)&&samples>=20&&samples<=200,"sample count must be 20–200");
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const alive=child=>child&&child.exitCode===null&&child.signalCode===null;
+function observedGui(snapshot,{wait=false,expected=null}={}){
+  const matches=snapshot.processes.filter(row=>row.imageName?.toLowerCase()==="chat-relay-full-desktop.exe");
+  if(wait&&matches.length===0)return null;
+  assert.equal(matches.length,1,"exactly one native GUI descendant must remain alive");
+  const row=matches[0];
+  assert.ok(typeof row.birth==="string"&&row.birth.length>0,"GUI process birth identity required");
+  const identity={pid:row.pid,birth:row.birth,imageName:row.imageName.toLowerCase()};
+  if(expected)assert.deepEqual(identity,expected,"the same GUI process must survive the complete measurement");
+  return identity;
+}
 async function waitFor(label,work,ms=45000){
   const end=performance.now()+ms;
   let last;
@@ -131,6 +142,10 @@ try{
         const capabilities=result?.protocol?.capabilities??[];
         return spec.kind==="lite"?!capabilities.includes("full.sessions"):capabilities.includes("full.diagnostics");
       });
+      const guiIdentity=spec.kind==="gui"?await waitFor("native GUI process readiness",async()=>{
+        if(!alive(runner))throw Object.assign(new Error("fixture runner exited before GUI readiness"),{fatal:true});
+        return observedGui(await processTreeSnapshot(runner.pid),{wait:true});
+      },15000):null;
       const startupMs=performance.now()-started;
       let taskSessionId;
       if(spec.kind!=="lite"){
@@ -151,11 +166,16 @@ try{
         }
       }
       const state=taskSessionId?await full("full.diagnostics.snapshot",{taskSessionId}):null;
-      const idle=await measureProcessTreeIdle(runner.pid,idleMs);
+      const beforeIdle=await processTreeSnapshot(runner.pid);
+      if(guiIdentity)observedGui(beforeIdle,{expected:guiIdentity});
+      await delay(idleMs);
+      const afterIdle=await processTreeSnapshot(runner.pid);
+      if(guiIdentity)observedGui(afterIdle,{expected:guiIdentity});
+      const idle={source:afterIdle.source,...compareProcessSnapshots(beforeIdle,afterIdle)};
       const row={variant:spec.label,kind:spec.kind,mode:spec.mode,launch,startupMs,idle,
         sameLegacyTool:{action:"fs.stat",milliseconds:distribution(toolMs)},scopedFullRead:{milliseconds:distribution(scopedMs)},
         eventProcessing:state?.activity?.instrumentation??null,fixture:{sourceFiles:64,indexed:spec.kind!=="lite"},
-        guiVerification:spec.kind==="gui"?"requested-real-GUI; visual correctness requires separate QA":"not-requested"};
+        guiVerification:guiIdentity?{status:"same-live-GUI-at-readiness-and-both-idle-boundaries",...guiIdentity,visualCorrectness:"separate-QA"}:"not-requested"};
       rows.push(row);console.log(JSON.stringify({progress:spec.label,launch,startupMs,idleRssBytes:idle.maxObservedRssBytes,idleCpuPercent:idle.cpuPercent,toolP95Ms:row.sameLegacyTool.milliseconds.p95}));
       await stopRunner();
     }
@@ -180,7 +200,7 @@ try{
     environment:{node:process.version,platform:process.platform,arch:process.arch,osRelease:os.release(),logicalCpus:os.cpus().length,totalMemoryBytes:os.totalmem()},
     artifacts:{headless:{version:headless.raw.version,sha256:headless.archiveSha256},gui:gui?{version:gui.raw.version,sha256:gui.archiveSha256}:null,ephemeralTestTrust:true},
     procedure:{idleMs,samples,fixtureSourceFiles:64,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
-      startup:"initial-install vs verified-cache; OS page cache is not flushed; identical fixture-only CLI IPC lifecycle entry adapter",legacyToolComparison:"difference of P95s, bounded by Lite observations before and after variants"},
+      startup:"Core capabilities ready; GUI variants additionally require observed named GUI process; initial-install vs verified-cache; OS page cache is not flushed; identical fixture-only CLI IPC lifecycle entry adapter",legacyToolComparison:"difference of P95s, bounded by Lite observations before and after variants"},
     rows,budgets,limitations:[
       "This is an authenticated local Worker -> real CLI/Core -> installed Full host measurement, not production network evidence.",
       "Loopback Worker and OS collector are excluded from the managed CLI tree. External load is not controlled and can affect results.",

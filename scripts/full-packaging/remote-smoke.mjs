@@ -22,6 +22,7 @@ const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-remote-smoke-"));
 const home=path.join(root,"home"),allowed=path.join(root,"allowed"),source=path.join(root,"source");
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let worker,runner,dbFile,runnerLogs="",workerLogs="";
+const duplicateRunners=[];
 const running=child=>child&&child.exitCode===null&&child.signalCode===null;
 const stopTree=child=>{
   if(!running(child))return;
@@ -76,7 +77,9 @@ try{
   await fs.writeFile(path.join(home,"config.json"),JSON.stringify(config));
   await fs.writeFile(path.join(home,"secrets.json"),JSON.stringify({userToken:owner,agentToken:creds.agentToken}),{mode:0o600});
   dbFile=path.join(fullStateDirectory(home,config),"sessions.sqlite");
-  runner=spawn(process.execPath,[path.join(repo,"bin/chat-relay.js"),"remote","--full","--headless","--plain"],{cwd:repo,env:{...childEnv,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},stdio:["ignore","pipe","pipe","ipc"],windowsHide:true});
+  const runnerArgs=[path.join(repo,"bin/chat-relay.js"),"remote","--full","--headless","--plain"];
+  const runnerEnv={...childEnv,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"};
+  runner=spawn(process.execPath,runnerArgs,{cwd:repo,env:runnerEnv,stdio:["ignore","pipe","pipe","ipc"],windowsHide:true});
   for(const stream of [runner.stdout,runner.stderr])stream.on("data",chunk=>{runnerLogs=(runnerLogs+chunk).slice(-6000);});
   const post=async(route,token,body)=>{
     const res=await fetch(base+route,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
@@ -317,9 +320,57 @@ try{
     const marker=path.join(allowed,"legacy-survived.txt"),began=path.join(allowed,"legacy-started.txt"),release=path.join(allowed,"legacy-release.txt");
     const ps=value=>"'"+value.replaceAll("'","''")+"'";
     const connectionBefore=(await configReady()).connection;
-    const survivor=await direct(owner,{action:"terminal.start",cwd:allowed,command:"[IO.File]::WriteAllText("+ps(began)+",'started'); $fixtureDeadline=[DateTime]::UtcNow.AddSeconds(40); while(-not [IO.File]::Exists("+ps(release)+")){if([DateTime]::UtcNow -gt $fixtureDeadline){exit 91}; Start-Sleep -Milliseconds 50}; [IO.File]::WriteAllText("+ps(marker)+",'survived')"});
+    const survivor=await direct(owner,{action:"terminal.start",cwd:allowed,command:"[IO.File]::WriteAllText("+ps(began)+",'started'); $fixtureDeadline=[DateTime]::UtcNow.AddSeconds(90); while(-not [IO.File]::Exists("+ps(release)+")){if([DateTime]::UtcNow -gt $fixtureDeadline){exit 91}; Start-Sleep -Milliseconds 50}; [IO.File]::WriteAllText("+ps(marker)+",'survived')"});
     assert.ok(survivor.data.payload?.sessionId,JSON.stringify(survivor));
     await waitFor("independent terminal running at crash",async()=>await fs.readFile(began,"utf8")==="started");
+    // REL-46's active-Core precondition: both new CLI processes contend for
+    // the same existing Full-enabled Core. Runner ownership is checked before
+    // artifact activation/Core spawn; a defined conflict is the expected result.
+    // Both spawns happen before waiting for either, and the legacy terminal
+    // remains behind its own release barrier throughout this admission race.
+    const contenders=Array.from({length:2},()=>{
+      const child=spawn(process.execPath,runnerArgs,{cwd:repo,env:runnerEnv,stdio:["ignore","pipe","pipe","ipc"],windowsHide:true});
+      const record={child,output:"",closed:false,code:null,signal:null,error:null};
+      duplicateRunners.push(record);
+      for(const stream of [child.stdout,child.stderr])stream.on("data",chunk=>{record.output=(record.output+chunk).slice(-6000);});
+      child.once("error",error=>{record.error=error;});
+      child.once("close",(code,signal)=>{record.closed=true;record.code=code;record.signal=signal;});
+      return record;
+    });
+    await waitFor("concurrent duplicate CLI conflicts",()=>contenders.every(record=>record.closed),15000);
+    for(const record of contenders){
+      assert.equal(record.error,null,"duplicate runner must actually start");
+      assert.equal(record.code,1,record.output);
+      assert.equal(record.signal,null,"duplicate CLI must report a clean conflict, not be killed");
+      assert.ok(record.output.includes('Chat Relay agent "'+agentId+'" is already running for '),record.output);
+      assert.ok(record.output.includes("(PID "+runner.pid+")"),"conflict must identify the existing runner");
+    }
+    const duplicateSnapshot=await call(owner,"full.session.snapshot",{taskSessionId:id});
+    assert.equal(duplicateSnapshot.cursor.producerEpoch,beforeCrash.cursor.producerEpoch);
+    assert.deepEqual(duplicateSnapshot.session.facts,beforeCrash.session.facts);
+    const duplicateConnection=(await configReady()).connection;
+    for(const key of ["processId","reconnectCount","serverConnectionGeneration"])
+      assert.equal(duplicateConnection[key],connectionBefore[key],"duplicate CLI changed "+key);
+    const duplicateTree=await processTreeSnapshot(runner.pid);
+    assert.ok(duplicateTree.processes.some(p=>p.pid===core[0].pid&&p.birth===core[0].birth));
+    const duplicateHosts=duplicateTree.processes.filter(p=>p.ppid===core[0].pid&&p.imageName?.toLowerCase()===path.basename(process.execPath).toLowerCase());
+    assert.equal(duplicateHosts.length,1);
+    assert.equal(duplicateHosts[0].pid,hosts[0].pid);
+    assert.equal(duplicateHosts[0].birth,hosts[0].birth);
+    if(process.platform==="win32"){
+      // An exited contender must not leave a live direct child. Query only
+      // numeric ancestry and image names; no unrelated command lines or env.
+      const pids=contenders.map(record=>record.child.pid);
+      assert.ok(pids.every(pid=>Number.isSafeInteger(pid)&&pid>0));
+      const probe="$parents=@("+pids.join(",")+");$rows=@(Get-CimInstance Win32_Process | Where-Object { $parents -contains [int]$_.ParentProcessId } | Select-Object ProcessId,ParentProcessId,Name);ConvertTo-Json -InputObject $rows -Compress";
+      const shell=path.join(process.env.SystemRoot||"C:\\Windows","System32","WindowsPowerShell","v1.0","powershell.exe");
+      const orphaned=JSON.parse(execFileSync(shell,["-NoProfile","-NonInteractive","-EncodedCommand",Buffer.from(probe,"utf16le").toString("base64")],{encoding:"utf8",timeout:15000,maxBuffer:65536,windowsHide:true}).trim().replace(/^\uFEFF/,""));
+      assert.deepEqual(orphaned,[],"rejected runners must not leave live child processes");
+    }
+    const legacyDuringRace=await direct(owner,{action:"terminal.list"});
+    assert.ok(legacyDuringRace.data.payload?.some(session=>session.sessionId===survivor.data.payload.sessionId&&session.status==="running"),"independent legacy terminal must still be active");
+    assert.equal(await fs.readFile(began,"utf8"),"started");
+    console.log("PASS simultaneous real --full CLI contenders fail cleanly against active Full Core: unchanged owner/epoch/connection, no duplicate host or orphan child, legacy terminal stays active");
     process.kill(hosts[0].pid,"SIGKILL");
     const restored=await waitFor("automatic Full host recovery",async()=>{
       const r=await rawCall(owner,"full.session.snapshot",{taskSessionId:id});
@@ -555,6 +606,13 @@ try{
   // Request a normal managed-runner disconnect, not Windows TerminateProcess.
   // Forced termination is not proof that SQLite ownership was released.
   let clean=true;
+  for(const record of duplicateRunners){
+    if(!running(record.child))continue;
+    try{
+      if(record.child.connected)record.child.disconnect();else record.child.kill("SIGTERM");
+      await waitFor("duplicate fixture runner exit",()=>!running(record.child),10000);
+    }catch{clean=false;stopTree(record.child);console.error("Duplicate fixture cleanup unconfirmed:",record.child.pid);}
+  }
   try{
     if(running(runner)){
       if(runner.connected)runner.disconnect();else runner.kill("SIGTERM");
