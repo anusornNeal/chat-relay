@@ -25,6 +25,7 @@ import { LearnGateCache, preflightIdentity, preflightScope, preflightPreparation
 import type { AuthUser, Env } from "./env";
 import packageMetadata from "../package.json";
 import { fullUnavailable, hasFullSessionRequest } from "../packages/full-contracts/index.mjs";
+import { REMOTE_FULL_OPERATIONS, parseRemoteFullRequest, createAuthorizedFullInvocation } from "../packages/full-contracts/remote-session.mjs";
 
 const SERVICE_VERSION = String(packageMetadata.version || "0.0.0");
 
@@ -1068,6 +1069,9 @@ async function callAgent(
     };
   }
 
+  if ((payload as any)?.action === "full.invoke" && (!requestedAgentId || resolved.agentId !== requestedAgentId)) {
+    return { ok: false, body: JSON.stringify({ error: "permission_denied" }), agentId: requestedAgentId, statusCode: 403, errorSource: "relay", errorCode: "permission_denied" };
+  }
   const stub = env.RELAY.get(env.RELAY.idFromName(resolved.agentId));
   const workerStartedAt = Date.now();
   const response = await stub.fetch(new Request("https://relay.internal/relay", {
@@ -1347,6 +1351,27 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }
     return server.registerTool(name, config, callback);
   }) as McpServer["registerTool"];
+
+  registerTool(
+    "full_session",
+    {
+      description: "Explicit Full session/task metadata only. Select agentId and operation; input contains an explicit session ID where required. No filesystem, terminal, evidence producer or implicit chat binding. Requires an opted-in Full agent. Checkpoint and status are narrative, not QA approval.",
+      inputSchema: { agentId: z.string().regex(/^[a-z0-9_-]{1,64}$/), operation: z.enum([...REMOTE_FULL_OPERATIONS] as [string, ...string[]]), input: z.record(z.string(), z.unknown()) },
+      annotations: annotationsForTool("full_session", { readOnlyHint: false, destructiveHint: false }),
+      ...oauthToolSecurity(),
+    } as any,
+    async (args: any) => instrumentTool(env, user, "full_session", args, async () => {
+      let parsed, invocation;
+      try {
+        parsed = parseRemoteFullRequest({ operation: args.operation, input: args.input });
+        invocation = createAuthorizedFullInvocation({ operation: parsed.operation, input: parsed.input }, { accountId: user.id, agentId: args.agentId });
+      } catch (cause: any) {
+        return { value: toolResult({ ok: false, body: JSON.stringify({ error: safeErrorCode(cause?.code) || "full_invalid_remote_input" }) }), ok: false };
+      }
+      const call = await callAgent(env, user, parsed.requiredScopes as Scope[], args.agentId, invocation);
+      return { value: toolResult(call), ok: call.ok, agentId: call.agentId, errorCode: call.errorCode, errorSource: call.errorSource, timing: call.timing };
+    }),
+  );
 
   registerTool(
     "whoami",
@@ -2337,6 +2362,24 @@ async function handleDirectRelay(request: Request, env: Env, user: AuthUser): Pr
   const action = typeof body.payload === "object" && body.payload !== null
     ? String((body.payload as any).action ?? "")
     : "";
+  if (REMOTE_FULL_OPERATIONS.includes(action)) {
+    const publicPayload = body.payload as any;
+    if (!agentId || hasFullSessionRequest(body) || Object.keys(publicPayload).some(key => !["action", "input"].includes(key))) {
+      return error(400, "full_invalid_remote_input");
+    }
+    let parsed, invocation;
+    try {
+      parsed = parseRemoteFullRequest({ operation: action, input: publicPayload.input });
+      invocation = createAuthorizedFullInvocation({ operation: parsed.operation, input: parsed.input }, { accountId: user.id, agentId });
+    } catch (cause: any) { return error(400, safeErrorCode(cause?.code) || "full_invalid_remote_input"); }
+    const resolved = await resolveAgentForScopes(env, user.id, parsed.requiredScopes as Scope[], agentId);
+    if (!resolved.ok) return resolved.response;
+    if (resolved.agentId !== agentId) return error(403, "permission_denied");
+    return env.RELAY.get(env.RELAY.idFromName(agentId)).fetch(new Request("https://relay.internal/relay", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ payload: invocation }),
+    }));
+  }
+  // No generic Full invocation or session-bound legacy effect is public.
   if (hasFullSessionRequest(body) || hasFullSessionRequest(body.payload) || action.startsWith("full.")) {
     return Response.json(fullUnavailable(), { status: 409 });
   }

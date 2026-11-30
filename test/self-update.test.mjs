@@ -32,6 +32,11 @@ test("builds a cmd handoff on Windows", () => {
   assert.match(spec.args[3], /npx -y @anusornneal\/chat-relay@latest remote --plain/);
 });
 
+test("preserves explicit Full headless intent on relaunch", () => {
+  const spec = createUpgradeRelaunchSpec({ full: true, headless: true, tuiEnabled: false }, { platform: "linux", env: {}, now: 1000 });
+  assert.deepEqual(spec.args, ["-y", CHAT_RELAY_PACKAGE, "remote", "--full", "--headless", "--plain"]);
+});
+
 test("upgrade handoff loop guard rejects an immediate second relaunch", () => {
   const spec = createUpgradeRelaunchSpec({}, {
     platform: "linux",

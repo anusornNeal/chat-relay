@@ -5,6 +5,8 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
@@ -20,11 +22,14 @@ async function fixtureDirectory(prefix) {
 }
 
 test("explicit CLI Full is unavailable rather than silently opening Core", () => {
-  const result = spawnSync(process.execPath, ["bin/chat-relay.js", "remote", "--full", "--headless"], { cwd: repo, encoding: "utf8", timeout: 5000, windowsHide: true });
-  assert.equal(result.error, undefined);
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /Full runtime unavailable/);
-  assert.doesNotMatch(result.stdout, /Starting sign in/);
+  const home=fsSync.mkdtempSync(path.join(os.tmpdir(),"relay-missing-release-"));
+  try{
+    const result = spawnSync(process.execPath, ["bin/chat-relay.js", "remote", "--full", "--headless"], { cwd: repo, env:{...process.env,CHAT_RELAY_HOME:home}, encoding: "utf8", timeout: 5000, windowsHide: true });
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Full runtime unavailable.*full_release_unconfigured/);
+    assert.doesNotMatch(result.stdout, /Starting sign in/);
+  }finally{fsSync.rmSync(home,{recursive:true,force:true});}
 });
 
 test("real MCP registration rejects session-bound write before any relay/registry call", async t => {

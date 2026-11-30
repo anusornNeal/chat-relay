@@ -1,13 +1,14 @@
-import { runFullRuntime } from "./runtime.mjs";
+import {runFullRuntime} from "./runtime.mjs";
+import {createSessionProvider} from "./session-provider.mjs";
 
-// Foundation composition root: only host health is available. REL-60 wires
-// actual session/resource/context/verification adapters; no unsupported
-// capabilities are advertised by this scaffold.
+const sessions=createSessionProvider();
 let epoch=null;
 runFullRuntime({
-  initialize:async({ownerEpoch})=>{epoch=ownerEpoch;},
+  initialize:async context=>{epoch=context.ownerEpoch;sessions.initialize(context);},
+  drain:async()=>sessions.close(),
   operations:{
-    "full.host.health":{capability:"full.host",handler:async()=>({available:true,ownerEpoch:epoch,providers:[]})},
+    "full.host.health":{capability:"full.host",handler:async()=>({available:true,ownerEpoch:epoch,providers:sessions.available()?["sessions"]:[]})},
+    ...sessions.operations
   },
-  snapshot:async()=>({available:true,ownerEpoch:epoch,providers:[],jobs:[],gap:true})
+  snapshot:async context=>({...await sessions.snapshot(context),ownerEpoch:epoch,cursor:{consumerId:context.consumerId,producerEpoch:epoch,sequence:0}})
 });

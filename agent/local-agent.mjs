@@ -9,6 +9,7 @@ import { CapabilityScheduler } from "./capability-scheduler.mjs";
 import { AgentConnectionState, safeConnectionReason } from "./connection-state.mjs";
 import { buildAgentHello } from "./protocol.mjs";
 import { createCoreEventBridge, fullUnavailable, hasFullSessionRequest } from "./full-bridge.mjs";
+import { takeFullBootstrap, startRemoteFull, FULL_STARTUP_EXIT_CODE } from "./full-session-dispatch.mjs";
 import {
   AgentLifecycle,
   AGENT_RESTART_EXIT_CODE,
@@ -31,6 +32,11 @@ const reconnectMs = Number(process.env.RECONNECT_MS ?? 2000);
 const terminalEnabled = process.env.TERMINAL_ENABLED === "1";
 const desktopEnabled = process.env.DESKTOP_ENABLED === "1";
 const ipcUiEnabled = process.env.CHAT_RELAY_UI === "ipc";
+let fullBootstrap,fullRuntime=null,fullStarting=null;
+try{fullBootstrap=takeFullBootstrap();}catch{
+  console.error("Full runtime unavailable: invalid local bootstrap. No Core fallback was started.");
+  process.exit(FULL_STARTUP_EXIT_CODE);
+}
 const fullEvents = process.env.CHAT_RELAY_FULL_EVENTS === "1" && typeof process.send === "function"
   ? createCoreEventBridge({ enabled: true, send: (message, done) => process.send(message, done) })
   : null;
@@ -166,6 +172,10 @@ function serializeResponse(requestId, payload, meta) {
 async function handlePayload(payload) {
   if (!payload || typeof payload !== "object") return payload;
   const action = String(payload.action ?? "");
+  if (action === "full.invoke") {
+    if (stopping || reauthorizationRequired || !fullRuntime?.available) return fullUnavailable();
+    return fullRuntime.dispatch(payload);
+  }
   if (hasFullSessionRequest(payload) || action.startsWith("full.")) return fullUnavailable();
   const lifecycleGate = lifecycle.guard(action);
   if (lifecycleGate) return lifecycleGate;
@@ -197,7 +207,7 @@ async function handlePayload(payload) {
           agentVersion: agentHello.agentVersion,
           platform: agentHello.platform,
           arch: agentHello.arch,
-          capabilities: agentHello.capabilities,
+          capabilities: fullRuntime ? [...agentHello.capabilities, ...fullRuntime.capabilities] : agentHello.capabilities,
         },
       });
     case "agent.recentCalls":
@@ -218,6 +228,9 @@ async function handlePayload(payload) {
       return result;
     }
     case "agent.lifecycle.upgrade": {
+      // The next Core release must be checked against the pinned Full artifact.
+      // Do not hand an opted-in runner to an older CLI that may ignore --full.
+      if(fullRuntime)return {ok:false,error:"full_manual_upgrade_required"};
       const result = lifecycle.requestUpgrade();
       if (result.ok) setTimeout(upgradeAgentProcess, 150);
       return result;
@@ -461,7 +474,7 @@ function requireProtocolUpdate(details = {}) {
   const expected = details.expectedProtocolVersion ?? "current";
   const received = details.receivedProtocolVersion ?? agentHello.protocolVersion;
   plainError(`Agent protocol is incompatible (local=${received}, relay=${expected}). Update Chat Relay, then reconnect.`);
-  setImmediate(() => process.exit(3));
+  exitWithFullDrain(3);
 }
 
 function requireReauthorization(reason = "credential_revoked") {
@@ -477,7 +490,7 @@ function requireReauthorization(reason = "credential_revoked") {
   desktop.close();
   plainError("Agent credential was revoked or rejected.");
   plainError('Recovery: run "chat-relay login --force", then "chat-relay remote".');
-  setImmediate(() => process.exit(2));
+  exitWithFullDrain(2);
 }
 
 function connect() {
@@ -500,7 +513,7 @@ function connect() {
 
   socket.on("open", () => {
     if (socket !== activeSocket) return;
-    socket.send(JSON.stringify(agentHello));
+    socket.send(JSON.stringify(fullRuntime ? { ...agentHello, capabilities: [...agentHello.capabilities, ...fullRuntime.capabilities] } : agentHello));
     connectionState.markConnected();
     emitUi("connection", { state: "connected", reconnects: connectionState.snapshot().reconnectCount });
     startHeartbeat(socket);
@@ -700,7 +713,7 @@ function restartAgentProcess() {
   try { socket?.close(1012, "restart_requested"); } catch {}
   terminals.close();
   desktop.close();
-  setTimeout(() => process.exit(AGENT_RESTART_EXIT_CODE), 50);
+  exitWithFullDrain(AGENT_RESTART_EXIT_CODE, 50);
 }
 
 function upgradeAgentProcess() {
@@ -714,7 +727,7 @@ function upgradeAgentProcess() {
   try { socket?.close(1012, "upgrade_requested"); } catch {}
   terminals.close();
   desktop.close();
-  setTimeout(() => process.exit(AGENT_UPGRADE_EXIT_CODE), 50);
+  exitWithFullDrain(AGENT_UPGRADE_EXIT_CODE, 50);
 }
 
 function shutdown(reason) {
@@ -728,11 +741,42 @@ function shutdown(reason) {
   try { socket?.close(1000, "client_shutdown"); } catch {}
   terminals.close();
   desktop.close();
-  setTimeout(() => process.exit(0), 50);
+  exitWithFullDrain(reason==="full_host_unavailable"?FULL_STARTUP_EXIT_CODE:0, 50);
+}
+
+function exitWithFullDrain(code,delay=0) {
+  if(!fullRuntime&&!fullStarting){if(delay)setTimeout(()=>process.exit(code),delay);else setImmediate(()=>process.exit(code));return;}
+  void (async()=>{
+    try {
+      const runtime=fullRuntime??await fullStarting;
+      const result=await runtime.dispose();
+      if(!result?.confirmed||result.code!==0||result.forced){plainError("Clean Full host shutdown was not confirmed; recovery remains blocked.");process.exit(FULL_STARTUP_EXIT_CODE);}
+    }catch{process.exit(FULL_STARTUP_EXIT_CODE);}
+    process.exit(code);
+  })();
 }
 
 process.once("SIGINT", () => shutdown("SIGINT"));
 process.once("SIGTERM", () => shutdown("SIGTERM"));
 process.once("exit", () => { fullEvents?.close(); usage.close(); terminals.close(); desktop.close(); });
 
-connect();
+if(fullBootstrap){
+  // Runner IPC is private to the parent/child pair, not the relay socket.
+  process.on("message",message=>{if(message?.type==="chat-relay-runner"&&message.command==="shutdown")shutdown("runner_shutdown");});
+  process.once("disconnect",()=>shutdown("runner_disconnected"));
+  try {
+    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,onUnavailable:()=>{
+      if(!fullRuntime||stopping||reauthorizationRequired)return;
+      plainError("Full host became unavailable; scoped calls fail closed. No implicit Lite fallback.");
+      shutdown("full_host_unavailable");
+    }});
+    fullRuntime=await fullStarting;
+    fullStarting=null;
+    fullBootstrap=null;
+    if(!fullRuntime.available&&!stopping)shutdown("full_host_unavailable");
+  } catch(error) {
+    plainError("Full runtime unavailable: "+(typeof error?.code==="string"?error.code:"full_startup_failed")+". No Core fallback was started.");
+    process.exit(FULL_STARTUP_EXIT_CODE);
+  }
+}
+if(!stopping&&!reauthorizationRequired)connect();

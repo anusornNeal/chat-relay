@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import net from "node:net";
+import {spawn,execFileSync} from "node:child_process";
+import {once} from "node:events";
+import {generateKeyPairSync,sign,randomUUID} from "node:crypto";
+import {fileURLToPath} from "node:url";
+import {DatabaseSync} from "node:sqlite";
+import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
+import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
+
+// Only a freshly spawned local Worker, disposable credentials and test trust.
+assert.ok(supportedFullNode());
+const repo=fileURLToPath(new URL("../../",import.meta.url));
+const candidate=path.resolve(process.argv[2]||"");
+const raw=JSON.parse(await fs.readFile(path.join(candidate,"manifest.unsigned.json"),"utf8"));
+assert.equal(raw.metadata.mode,"headless");assert.equal(raw.schema.writeVersion,3);
+const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-remote-smoke-"));
+const home=path.join(root,"home"),allowed=path.join(root,"allowed"),source=path.join(root,"source");
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+let worker,runner,dbFile,runnerLogs="",workerLogs="";
+const running=child=>child&&child.exitCode===null&&child.signalCode===null;
+const stopTree=child=>{
+  if(!running(child))return;
+  if(process.platform==="win32"){
+    try{execFileSync("taskkill.exe",["/PID",String(child.pid),"/T","/F"],{stdio:"ignore",windowsHide:true});}catch{}
+  }else child.kill("SIGTERM");
+};
+const waitFor=async(label,fn,ms=30000)=>{
+  const end=Date.now()+ms;
+  let last;
+  while(Date.now()<end){
+    try{const value=await fn();if(value)return value;}catch(error){last=error;}
+    await pause(250);
+  }
+  throw new Error(label+" timed out"+(last?": "+last.message:""));
+};
+async function allocatePort(){
+  const server=net.createServer();server.listen(0,"127.0.0.1");await once(server,"listening");
+  const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;
+}
+const childEnv={...process.env,WRANGLER_SEND_METRICS:"false",CI:"1",TEST_ADMIN_TOKEN:"test-admin"};
+delete childEnv.CHAT_RELAY_FULL_BOOTSTRAP;
+process.env.TEST_ADMIN_TOKEN="test-admin";
+try{
+  await Promise.all([home,allowed,source].map(dir=>fs.mkdir(dir)));
+  await fs.writeFile(path.join(allowed,"fixture.txt"),"unchanged");
+  const {privateKey,publicKey}=generateKeyPairSync("ed25519");
+  const payload=Buffer.from(JSON.stringify(raw));
+  await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
+  await fs.copyFile(path.join(candidate,"artifact.tar"),path.join(source,"artifact.tar"));
+  await fs.writeFile(path.join(home,"full-release.json"),JSON.stringify({headlessVersion:raw.version,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})},sourceDirectory:source}));
+  const port=await allocatePort(),base="http://127.0.0.1:"+port;
+  worker=spawn(process.execPath,[path.join(repo,"node_modules/wrangler/bin/wrangler.js"),"dev","--local","--ip","127.0.0.1","--port",String(port),"--persist-to",path.join(root,"worker"),"--var","AGENT_TOKEN:test-agent","--var","CALLER_TOKEN:test-caller","--var","ADMIN_TOKEN:test-admin","--var","OPENAI_APPS_CHALLENGE:test-openai-apps-challenge"],{cwd:repo,env:childEnv,stdio:["ignore","pipe","pipe"],windowsHide:true});
+  for(const stream of [worker.stdout,worker.stderr])stream.on("data",chunk=>{workerLogs=(workerLogs+chunk).slice(-6000);});
+  await waitFor("local Worker",async()=>(await fetch(base+"/admin/state",{headers:{authorization:"Bearer test-admin"},signal:AbortSignal.timeout(2000)})).ok,45000);
+  const suffix=randomUUID().slice(0,8),agentId="full-"+suffix;
+  const creds=await provisionOperatorFixture(base,{userId:"owner-"+suffix,name:"Fixture owner",agentId,agentName:"Fixture agent"});
+  const owner=creds.userToken;
+  const config={relayUrl:base,user:creds.user,agentId,agentName:"Fixture agent",allowedRoots:allowed,terminalEnabled:true,desktopEnabled:false,credentialStorage:"file"};
+  await fs.writeFile(path.join(home,"config.json"),JSON.stringify(config));
+  await fs.writeFile(path.join(home,"secrets.json"),JSON.stringify({userToken:owner,agentToken:creds.agentToken}),{mode:0o600});
+  dbFile=path.join(fullStateDirectory(home,config),"sessions.sqlite");
+  runner=spawn(process.execPath,[path.join(repo,"bin/chat-relay.js"),"remote","--full","--headless","--plain"],{cwd:repo,env:{...childEnv,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},stdio:["ignore","pipe","pipe","ipc"],windowsHide:true});
+  for(const stream of [runner.stdout,runner.stderr])stream.on("data",chunk=>{runnerLogs=(runnerLogs+chunk).slice(-6000);});
+  const post=async(route,token,body)=>{
+    const res=await fetch(base+route,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
+    return {status:res.status,ok:res.ok,data:await res.json()};
+  };
+  const direct=(token,payload)=>post("/relay?agentId="+agentId,token,{payload});
+  const rawCall=(token,action,input)=>direct(token,{action,input});
+  const succeeded=r=>r.ok&&r.data.payload?.ok===true;
+  const call=async(token,action,input)=>{
+    const r=await rawCall(token,action,input);
+    assert.ok(succeeded(r),action+": "+JSON.stringify(r));return r.data.payload.result;
+  };
+  const denied=async(token,action,input)=>assert.equal(succeeded(await rawCall(token,action,input)),false);
+  const admin=async(route,body)=>{const r=await post(route,"test-admin",body);assert.ok(r.ok,JSON.stringify(r));return r.data;};
+  const configReady=async()=>{
+    const r=await direct(owner,{action:"agent.config"});
+    return r.ok&&r.data.payload?.protocol?.capabilities?.includes("full.sessions")?r.data.payload:null;
+  };
+  await waitFor("verified Full agent",configReady,45000);
+  console.log("PASS signed candidate -> actual CLI -> supervised host -> local Worker");
+  const input={intent:"create",idempotencyKey:"one",title:"Shared title"};
+  const first=await call(owner,"full.session.ensure",input),id=first.session.taskSessionId;
+  assert.equal((await call(owner,"full.session.ensure",input)).session.taskSessionId,id);
+  assert.notEqual((await call(owner,"full.session.ensure",{...input,idempotencyKey:"two"})).session.taskSessionId,id);
+  assert.equal((await call(owner,"full.session.ensure",{...input,intent:"ensure",idempotencyKey:"choose"})).disposition,"choose-session");
+  assert.equal((await call(owner,"full.session.list",{})).items.length,2);
+  const race=await Promise.all(["one","two"].map(summary=>rawCall(owner,"full.task.checkpoint",{taskSessionId:id,expectedRevision:1,facts:{summary}})));
+  assert.equal(race.filter(succeeded).length,1);
+  const snapshot=await call(owner,"full.session.snapshot",{taskSessionId:id,consumerId:"chat-one"});
+  assert.equal(snapshot.session.revision,2);
+  assert.equal((await call(owner,"full.session.acknowledge",{taskSessionId:id,consumerId:"chat-one",cursor:snapshot.cursor,revision:snapshot.session.revision})).retainedByModel,false);
+  const cross=await call(owner,"full.session.snapshot",{taskSessionId:id,consumerId:"chat-two",cursor:snapshot.cursor});
+  assert.equal(cross.gap,true);
+  console.log("PASS explicit session identity, idempotency, concurrent CAS, consumer gap");
+  const reader=await admin("/admin/users",{id:"reader-"+suffix,name:"Fixture reader"});
+  await denied(reader.token,"full.session.list",{});
+  await admin("/admin/grants",{userId:reader.user.id,agentId,scopes:["read"]});
+  await waitFor("read grant",async()=>succeeded(await rawCall(reader.token,"full.session.list",{})));
+  assert.equal((await call(reader.token,"full.session.list",{})).items.length,0);
+  await denied(reader.token,"full.session.snapshot",{taskSessionId:id});
+  await denied(reader.token,"full.session.ensure",{intent:"create",idempotencyKey:"reader"});
+  await admin("/admin/grants",{userId:reader.user.id,agentId,scopes:["read","write"]});
+  await waitFor("write grant",async()=>succeeded(await rawCall(reader.token,"full.session.ensure",{intent:"create",idempotencyKey:"reader"})));
+  assert.equal((await call(reader.token,"full.session.list",{})).items.length,1);
+  await denied(reader.token,"full.task.checkpoint",{taskSessionId:id,expectedRevision:2,facts:{summary:"forged"}});
+  await denied(owner,"full.session.list",{principal:{accountId:reader.user.id}});
+  await denied(owner,"full.task.checkpoint",{taskSessionId:id,expectedRevision:2,facts:{evidence:[]}});
+  assert.equal((await direct(owner,{action:"full.invoke",operation:"full.session.list",input:{},principal:{accountId:reader.user.id,agentId,scopes:["read"]}})).status,409);
+  const scoped=await direct(owner,{action:"fs.write",path:path.join(allowed,"fixture.txt"),content:"changed",taskSessionId:id});
+  assert.equal(scoped.status,409);
+  assert.equal(await fs.readFile(path.join(allowed,"fixture.txt"),"utf8"),"unchanged");
+  const legacy=await direct(owner,{action:"fs.read",path:path.join(allowed,"fixture.txt")});
+  assert.ok(legacy.ok&&legacy.data.payload?.content==="unchanged",JSON.stringify(legacy));
+  console.log("PASS real Worker ACL, cross-account isolation, authority injection, legacy fallback blocked");
+  const mcp=async(token,operation,input)=>{
+    const response=await fetch(base+"/mcp?key="+encodeURIComponent(token),{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"full_session",arguments:{agentId,operation,input}}}),signal:AbortSignal.timeout(20000)});
+    const body=await response.text();assert.ok(response.ok,body);
+    const line=body.split(/\r?\n/).find(x=>x.startsWith("data: "));
+    const rpc=JSON.parse(line?line.slice(6):body);assert.ok(rpc.result?.content?.[0]?.text,body);
+    return {error:rpc.result.isError===true,payload:JSON.parse(rpc.result.content[0].text)};
+  };
+  const ownMcp=await mcp(owner,"full.session.snapshot",{taskSessionId:id});
+  assert.equal(ownMcp.error,false,JSON.stringify(ownMcp));assert.equal(ownMcp.payload.payload.result.session.taskSessionId,id);
+  assert.equal((await mcp(reader.token,"full.session.snapshot",{taskSessionId:id})).error,true);
+  console.log("PASS MCP full_session uses authenticated Worker principal");
+  const drain=await direct(owner,{action:"agent.lifecycle.drain"});
+  assert.ok(drain.data.payload?.ok,JSON.stringify(drain));
+  const restart=await direct(owner,{action:"agent.lifecycle.restart"});
+  assert.ok(restart.data.payload?.ok,JSON.stringify(restart));
+  const restored=await waitFor("restarted Full session",async()=>{
+    const r=await rawCall(owner,"full.session.snapshot",{taskSessionId:id,consumerId:"chat-one",cursor:snapshot.cursor});
+    return succeeded(r)&&r.data.payload.result.cursor.producerEpoch!==snapshot.cursor.producerEpoch?r.data.payload.result:null;
+  },45000);
+  assert.deepEqual(restored.session.facts,snapshot.session.facts);assert.equal(restored.session.revision,2);assert.equal(restored.gap,true);
+  console.log("PASS real CLI restart, verified cache reactivation, durable SQLite continuity");
+  console.log(JSON.stringify({ok:true,node:process.version,schema:raw.schema.writeVersion,artifactVersion:raw.version,fixtureTrust:true}));
+}catch(error){
+  console.error("Runner log:",runnerLogs);console.error("Worker log:",workerLogs);throw error;
+}finally{
+  // Request a normal managed-runner disconnect, not Windows TerminateProcess.
+  // Forced termination is not proof that SQLite ownership was released.
+  let clean=true;
+  try{
+    if(running(runner)){
+      if(runner.connected)runner.disconnect();else runner.kill("SIGTERM");
+      await waitFor("fixture runner exit",()=>!running(runner),25000);
+      assert.equal(runner.exitCode,0,"fixture runner shutdown must be clean");
+    }
+    if(dbFile){
+      try{await fs.access(dbFile);
+        await waitFor("fixture store owner released",()=>{
+          const db=new DatabaseSync(dbFile,{readOnly:true});
+          try{return db.prepare("SELECT epoch FROM store_owner WHERE id=1").get()?.epoch===null;}
+          finally{db.close();}
+        },15000);
+      }catch(error){if(error.code!=="ENOENT")throw error;}
+    }
+  }catch(error){clean=false;console.error("Fixture drain not confirmed:",error.message);stopTree(runner);}
+  stopTree(worker);
+  if(running(worker))await waitFor("fixture Worker exit",()=>!running(worker),10000).catch(()=>{clean=false;});
+  if(clean)await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:200});
+  else{console.error("Fixture retained:",root);process.exitCode=1;}
+}

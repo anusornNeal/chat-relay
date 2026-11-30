@@ -5,8 +5,9 @@ Core remains independently usable. Full is an optional first-party package
 loaded only after explicit opt-in. Manifest validation is separate from trusted
 distribution, digest verification, archive extraction and schema migration.
 Do not advertise any capability until its live provider is ready. In this
-foundation, `remote --full` and session-bound requests explicitly fail
-`full_unavailable`; REL-45/46/60 connect the resolver, host and actual broker.
+integrated candidate, `remote --full --headless` supports explicitly configured
+verified artifacts and authenticated session/task metadata. Unimplemented scoped
+effects and GUI activation still fail closed; REL-60 owns trusted effect adapters.
 No change to the existing agent protocol version or cloud connection.
 
 ## Identity and authority

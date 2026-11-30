@@ -30,7 +30,7 @@ export function createUpgradeRelaunchSpec(options = {}, {
     };
   }
 
-  const args = uiArgs(options);
+  const args = [...(options.full === true ? ["--full", ...(options.headless === true ? ["--headless"] : [])] : []), ...uiArgs(options)];
   const childEnv = {
     ...env,
     [UPGRADE_LOOP_GUARD_ENV]: String(now + UPGRADE_LOOP_GUARD_MS),

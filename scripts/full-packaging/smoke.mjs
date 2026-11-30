@@ -14,7 +14,7 @@ const payload=Buffer.from(JSON.stringify(raw));
 const envelope={keyId:"candidate-test",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")};
 const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-full-closure-"));
 try {
-  const installed=await installArtifact(root,envelope,artifact,{trustedKeys:new Map([["candidate-test",publicKey.export({type:"spki",format:"pem"})]]),requestedVersion:raw.version,schemaVersion:0,coreVersion:raw.coreVersions[0],platform:process.platform,arch:process.arch,supportedCapabilities:[]});
+  const installed=await installArtifact(root,envelope,artifact,{trustedKeys:new Map([["candidate-test",publicKey.export({type:"spki",format:"pem"})]]),requestedVersion:raw.version,schemaVersion:0,coreVersion:raw.coreVersions[0],platform:process.platform,arch:process.arch,supportedCapabilities:["full.host","full.sessions"]});
   await checkInstalledClosure(installed.directory);
   console.log(JSON.stringify({ok:true,fixtureTrust:true,installedArtifactId:installed.artifactId,version:raw.version,mode:raw.metadata.mode,bytes:artifact.length}));
 }finally{await fs.rm(root,{recursive:true,force:true});}

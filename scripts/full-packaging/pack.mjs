@@ -5,6 +5,7 @@ import {execFileSync} from "node:child_process";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import {parseArgs} from "node:util";
 import {FULL_PACKAGE,FULL_API_VERSION,parseManifest} from "../../packages/full-contracts/index.mjs";
+import {REMOTE_FULL_CAPABILITIES} from "../../packages/full-contracts/remote-session.mjs";
 import {STORE_SCHEMA_VERSION} from "../../packages/full-runtime/src/session/schema.mjs";
 import {digest,portablePath,MAX_ARTIFACT_BYTES} from "../../cli/mod-manifest.mjs";
 import {readArchive} from "../../cli/mod-cache.mjs";
@@ -123,9 +124,9 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     await fs.writeFile(path.join(root,"release-metadata.json"),JSON.stringify(metadata,null,2)+"\n");
     await checkInstalledClosure(root);
     const archive=encodeArchive(await collect(root));
-    // Actual runtime capability registration is owned by REL-60. Candidate
-    // intentionally advertises no operation until provider readiness is proven.
-    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:[],entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
+    // Only the integrated session metadata provider is advertised. Other
+    // module implementations remain private until trusted adapters pass QA.
+    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:[...REMOTE_FULL_CAPABILITIES],entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
     parseManifest(raw);
     const destination=path.resolve(output,artifactVersion+"-"+process.platform+"-"+process.arch);
     await fs.mkdir(path.resolve(output),{recursive:true});

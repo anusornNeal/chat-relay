@@ -6,6 +6,7 @@ import { login, needsRelayLogin, requestJson } from "./device-login.mjs";
 import { acquireRunnerOwnership, RunnerAlreadyActiveError } from "./runner-ownership.mjs";
 import { getAgentVersion } from "../agent/protocol.mjs";
 import { AGENT_UPGRADE_EXIT_CODE } from "../agent/lifecycle.mjs";
+import { FULL_STARTUP_EXIT_CODE } from "../agent/full-session-dispatch.mjs";
 import { RemoteTui, shouldUseTui } from "./tui.mjs";
 import { startRelayHealthMonitor } from "./relay-health.mjs";
 
@@ -16,7 +17,8 @@ export function shouldRestartAgent(result, stoppingNow = false) {
   return !stoppingNow
     && result?.code !== 2
     && result?.code !== 3
-    && result?.code !== AGENT_UPGRADE_EXIT_CODE;
+    && result?.code !== AGENT_UPGRADE_EXIT_CODE
+    && result?.code !== FULL_STARTUP_EXIT_CODE;
 }
 
 export function protocolCompatibility(agentProtocolVersion, expectedProtocolVersion) {
@@ -62,14 +64,17 @@ function printSummary(config) {
   console.log("");
 }
 
-function spawnAgent(config, { tui = null, onConnectionState = null } = {}) {
+function spawnAgent(config, { tui = null, onConnectionState = null, fullBootstrap = null } = {}) {
   const agentPath = path.join(packageRoot, "agent", "local-agent.mjs");
   const cwd = String(config.allowedRoots || process.cwd()).split(";")[0] || process.cwd();
   const useTui = Boolean(tui);
+  const environment = { ...process.env };
+  delete environment.CHAT_RELAY_FULL_BOOTSTRAP;
+  if (fullBootstrap) environment.CHAT_RELAY_FULL_BOOTSTRAP = JSON.stringify(fullBootstrap);
   const child = spawn(process.execPath, [agentPath], {
     cwd,
     env: {
-      ...process.env,
+      ...environment,
       RELAY_URL: config.relayUrl,
       AGENT_ID: config.agentId,
       AGENT_NAME: config.agentName,
@@ -79,7 +84,7 @@ function spawnAgent(config, { tui = null, onConnectionState = null } = {}) {
       ALLOWED_ROOTS: config.allowedRoots,
       CHAT_RELAY_UI: useTui ? "ipc" : "plain",
     },
-    stdio: useTui ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
+    stdio: useTui || fullBootstrap ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
     windowsHide: false,
   });
   if (useTui) child.on("message", (message) => {
@@ -92,13 +97,23 @@ function spawnAgent(config, { tui = null, onConnectionState = null } = {}) {
 }
 
 export async function remote(options = {}) {
-  // Full resolver/host are wired by the subsequent Mod workstreams. An explicit
-  // request must never silently start an ordinary Core session or sign in.
+  let fullSettings=null, prepareFullLaunch=null;
   if (options.full === true) {
-    console.error("Full runtime unavailable. No Full session was started. Run remote without --full to use Core.");
-    return 1;
+    if (options.headless !== true) {
+      console.error("Full runtime unavailable: native GUI resource budget is not approved. Explicitly use --full --headless or Lite.");
+      return 1;
+    }
+    try {
+      const full=await import("./full-launch.mjs");
+      fullSettings=await full.readFullReleaseSettings();
+      if(!full.supportedFullNode())throw Object.assign(new Error("Unsupported Node.js"),{code:"full_node_unsupported"});
+      prepareFullLaunch=full.prepareFullLaunch;
+    } catch(error) {
+      console.error("Full runtime unavailable: "+(error?.code||"full_release_unconfigured")+". No Core fallback was started.");
+      return 1;
+    }
   }
-  if (options.headless === true) {
+  if (options.headless === true && options.full !== true) {
     console.error("--headless requires --full.");
     return 1;
   }
@@ -143,28 +158,59 @@ export async function remote(options = {}) {
     else printSummary(config);
 
     while (!stopping) {
+      let fullBootstrap=null;
+      if(fullSettings){
+        try{fullBootstrap=await prepareFullLaunch({settings:fullSettings,config});}
+        catch(error){console.error("Full runtime unavailable: "+(error?.code||"full_startup_failed")+". No Core fallback was started.");supervisorCode=1;break;}
+      }
       const child = spawnAgent(config, {
-        tui,
+        tui, fullBootstrap,
         onConnectionState: (state) => {
           if (state === "connected") stopRelayHealthMonitor?.checkNow?.();
         },
       });
 
+      let forceStopTimer;
       const stop = () => {
+        if(stopping)return;
         stopping = true;
-        terminateChildTree(child);
+        if(fullBootstrap&&child.connected){
+          // Give the supervised Full host a chance to commit and release its
+          // store before Windows tree termination. Timeout is not proof of recovery.
+          forceStopTimer=setTimeout(()=>terminateChildTree(child),20000);
+          try{child.send({type:"chat-relay-runner",command:"shutdown"},error=>{if(error){clearTimeout(forceStopTimer);terminateChildTree(child);}});}
+          catch{clearTimeout(forceStopTimer);terminateChildTree(child);}
+        }else terminateChildTree(child);
       };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
+      // A managed Full runner may have its own supervisor IPC. A normal
+      // parent disconnect requests the same bounded graceful shutdown.
+      if(fullBootstrap&&typeof process.send==="function"){
+        process.once("disconnect",stop);
+        if(!process.connected)stop();
+      }
 
       const result = await new Promise((resolve) => {
         child.once("exit", (code, signal) => resolve({ code, signal }));
+        child.once("error", () => resolve({code:fullBootstrap?FULL_STARTUP_EXIT_CODE:1,signal:null}));
       });
+      clearTimeout(forceStopTimer);
 
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
-      if (stopping) break;
+      process.removeListener("disconnect", stop);
+      if (stopping) {
+        if(fullBootstrap && result.code !== 0)supervisorCode=1;
+        break;
+      }
 
+      if (result.code === FULL_STARTUP_EXIT_CODE) {
+        stopping=true;
+        supervisorCode=1;
+        console.error("Full agent failed or its shutdown could not be confirmed. No automatic Lite fallback or datastore recovery.");
+        break;
+      }
       if (result.code === 2) {
         stopping = true;
         console.error("Agent authorization is no longer valid. Run chat-relay login --force, then chat-relay remote.");

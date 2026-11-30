@@ -40,13 +40,13 @@ export function runFullRuntime({operations={},initialize=async()=>{},drain=async
         try{
           if(message.apiVersion!==FULL_API_VERSION||typeof ownerEpoch!=="string"||typeof message.nonce!=="string"||!Array.isArray(message.allowedCapabilities))throw new Error("bad bootstrap");
           const allowed=new Set(message.allowedCapabilities);
+          await initialize({ownerEpoch,configuration:message.configuration,coreRunnerId:message.coreRunnerId,allowedCapabilities:[...allowed]});
+          if(stopping){await drain({ownerEpoch});return;}
           for(const [operation,descriptor] of Object.entries(operations)){
             if(!validCapability(operation)||!validCapability(descriptor?.capability)||typeof descriptor.handler!=="function")throw new Error("invalid handler");
-            if(allowed.has(descriptor.capability))selected.set(operation,descriptor);
+            if(allowed.has(descriptor.capability)&&(!descriptor.available||descriptor.available()))selected.set(operation,descriptor);
           }
           if(selected.size>FULL_LIMITS.capabilities)throw new Error("operation limit");
-          await initialize({ownerEpoch,configuration:message.configuration,coreRunnerId:message.coreRunnerId});
-          if(stopping)return;
           if(!message.headless){
             presentation=await createPresentationEndpoint({ownerEpoch,directory:message.configuration?.presentationDirectory,snapshot});
           }

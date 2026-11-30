@@ -367,6 +367,14 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return {acknowledged:true,retainedByModel:false};
     });
   }
+  function listSessions({principal,after="",limit=32}){
+    const p=scopePrincipal(principal,"read");
+    requireStore((after===""||identifier(after))&&Number.isSafeInteger(limit)&&limit>=1&&limit<=32,"full_invalid_page");
+    return read(()=>{
+      const rows=db.prepare("SELECT id,title,project_key,status,revision,updated_at FROM sessions WHERE account_id=? AND agent_id=? AND id>? ORDER BY id LIMIT ?").all(p.accountId,p.agentId,after,limit+1);
+      return {items:rows.slice(0,limit).map(row=>({taskSessionId:row.id,title:row.title,projectKey:row.project_key,status:row.status,revision:row.revision,updatedAt:row.updated_at})),next:rows.length>limit?rows[limit-1].id:null};
+    });
+  }
   function listJobs({principal,taskSessionId,after="",limit=32}){
     requireStore((after===""||identifier(after))&&Number.isSafeInteger(limit)&&limit>=1&&limit<=32,"full_invalid_page");
     return read(()=>{const row=owned(principal,taskSessionId);const entries=db.prepare("SELECT job_id,value FROM jobs WHERE session_id=? AND job_id>? ORDER BY job_id LIMIT ?").all(row.id,after,limit+1);
@@ -392,5 +400,5 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     try{transaction(db,()=>{guard();reconcileUncertain(db);db.prepare("UPDATE store_owner SET epoch=NULL WHERE id=1").run();});}
     finally{disposed=true;db.close();}
   }
-  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,deleteSession,close});
+  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
 }
