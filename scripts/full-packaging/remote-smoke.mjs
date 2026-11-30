@@ -38,7 +38,46 @@ const crashOwnedHost=host=>{
     execFileSync(linuxSignaler,[String(host.pid),host.birth],{timeout:5000,stdio:"pipe"});
   }else{
     assert.equal(process.platform,"win32","no native crash-provider claim for this platform");
-    process.kill(host.pid,"SIGKILL");
+    assert.ok(Number.isSafeInteger(host.pid)&&host.pid>0&&host.pid<=0xffffffff);
+    assert.match(host.birth,/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z$/);
+    // The PID is used only to acquire a non-inheritable OS process handle.
+    // Creation time, termination and exit observation all use that same handle;
+    // a replacement PID is never looked up or signaled after the identity check.
+    const script="$ErrorActionPreference='Stop'\nAdd-Type -TypeDefinition @'\n"+
+      "using System;\nusing System.ComponentModel;\nusing System.Globalization;\nusing System.Runtime.InteropServices;\n"+
+      "public static class RelayOwnedFullHostCrash {\n"+
+      "  [StructLayout(LayoutKind.Sequential)] public struct FileTime { public uint Low; public uint High; }\n"+
+      "  [DllImport(\"kernel32.dll\", SetLastError=true)] static extern IntPtr OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint pid);\n"+
+      "  [DllImport(\"kernel32.dll\", SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)] static extern bool GetProcessTimes(IntPtr handle, out FileTime created, out FileTime exited, out FileTime kernel, out FileTime user);\n"+
+      "  [DllImport(\"kernel32.dll\", SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)] static extern bool TerminateProcess(IntPtr handle, uint exitCode);\n"+
+      "  [DllImport(\"kernel32.dll\", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);\n"+
+      "  [DllImport(\"kernel32.dll\", SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)] static extern bool CloseHandle(IntPtr handle);\n"+
+      "  public static void StopExact(uint pid, string expectedBirth) {\n"+
+      "    const uint Terminate=0x0001, QueryLimited=0x1000, Synchronize=0x00100000, Timeout=0x00000102, Failed=0xffffffff;\n"+
+      "    IntPtr handle=OpenProcess(Terminate|QueryLimited|Synchronize, false, pid);\n"+
+      "    if(handle==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), \"owned_host_open_failed\");\n"+
+      "    try {\n"+
+      "      FileTime created, exited, kernel, user;\n"+
+      "      if(!GetProcessTimes(handle,out created,out exited,out kernel,out user)) throw new Win32Exception(Marshal.GetLastWin32Error(), \"owned_host_time_failed\");\n"+
+      "      long ticks=((long)created.High<<32)|created.Low;\n"+
+      "      string actual=DateTime.FromFileTimeUtc(ticks).ToString(\"o\",CultureInfo.InvariantCulture);\n"+
+      "      if(!String.Equals(actual,expectedBirth,StringComparison.Ordinal)) throw new InvalidOperationException(\"owned_host_identity_changed\");\n"+
+      "      uint before=WaitForSingleObject(handle,0);\n"+
+      "      if(before==Failed) throw new Win32Exception(Marshal.GetLastWin32Error(), \"owned_host_wait_failed\");\n"+
+      "      if(before!=Timeout) throw new InvalidOperationException(\"owned_host_not_running\");\n"+
+      "      if(!TerminateProcess(handle,137)) throw new Win32Exception(Marshal.GetLastWin32Error(), \"owned_host_terminate_failed\");\n"+
+      "      uint stopped=WaitForSingleObject(handle,5000);\n"+
+      "      if(stopped==Failed) throw new Win32Exception(Marshal.GetLastWin32Error(), \"owned_host_wait_failed\");\n"+
+      "      if(stopped!=0) throw new InvalidOperationException(\"owned_host_exit_unconfirmed\");\n"+
+      "    } finally { CloseHandle(handle); }\n"+
+      "  }\n}\n'@ -Language CSharp -ErrorAction Stop\n"+
+      "[RelayOwnedFullHostCrash]::StopExact("+host.pid+",'"+host.birth+"')\n"+
+      "[pscustomobject]@{ok=$true;pid="+host.pid+";birth='"+host.birth+"';method='held-process-handle';exitObserved=$true}|ConvertTo-Json -Compress";
+    const shell=path.join(process.env.SystemRoot||"C:\\Windows","System32/WindowsPowerShell/v1.0/powershell.exe");
+    const receipt=JSON.parse(execFileSync(shell,["-NoLogo","-NoProfile","-NonInteractive","-Command",script],
+      {timeout:15000,maxBuffer:1024*1024,encoding:"utf8",windowsHide:true}).trim().replace(/^\uFEFF/,""));
+    assert.deepEqual(receipt,{ok:true,pid:host.pid,birth:host.birth,method:"held-process-handle",exitObserved:true});
+    console.log("OBSERVED owned Windows host crash "+JSON.stringify(receipt));
   }
 };
 const running=child=>child&&child.exitCode===null&&child.signalCode===null;
