@@ -21,6 +21,8 @@ const flag=name=>args.includes(name);
 const option=(name,fallback)=>{const i=args.indexOf(name);return i<0?fallback:args[i+1];};
 const model=option("--model","qwen3.5:4b");
 const repetitions=Number(option("--repetitions","2"));
+const selectedArms=option("--arms","lite,full").split(",");
+assert.ok(selectedArms.length>=1&&selectedArms.length<=2&&new Set(selectedArms).size===selectedArms.length&&selectedArms.every(a=>["lite","full"].includes(a)),"invalid arms");
 const output=path.resolve(repo,option("--output",".workspace/p0-verification/task-success-local.json"));
 const checkOnly=flag("--check-only");
 const endpoint="http://127.0.0.1:11434";
@@ -106,7 +108,7 @@ function promptFor(task,discovery,menu){
  const sources=discovery.paths.map(p=>({path:p,source:task.files[p],options:menu.filter(c=>c.file===p).map(c=>({id:c.alias,replacement:c.content}))}));
  return [
   {role:"system",content:"You are a software engineer choosing a minimal patch set. Read the task, its acceptance criteria, the advisory discovery evidence, and current source. Select zero or more patch option IDs that together satisfy ALL criteria without unrelated changes. Select at most one option per file. Some alternatives are incorrect or introduce regressions. Do not select an option just because it mentions a keyword. Output only JSON with a choices array."},
-  {role:"user",content:JSON.stringify({task:task.title,acceptanceCriteria:task.requirements,discoveryEvidence:discovery.hints,coverageNote:"Discovery candidates are advisory, not proof of correctness. Only the files below are available within this bounded trial.",files:sources})}
+  {role:"user",content:JSON.stringify({task:task.title,acceptanceCriteria:task.requirements,discoveryEvidence:discovery.hints,...(discovery.meta?.guidance?{workflowGuidance:discovery.meta.guidance,deferredReferences:discovery.meta.deferredReferences??[]}:{}),coverageNote:"Discovery candidates are advisory, not proof of correctness. Only the files below are available within this bounded trial.",files:sources})}
  ];
 }
 const schema={type:"object",properties:{choices:{type:"array",items:{type:"string"},maxItems:maxRead}},required:["choices"],additionalProperties:false};
@@ -148,7 +150,7 @@ function summarize(rows){
 await fs.mkdir(path.join(repo,".workspace","benchmarks"),{recursive:true});
 await fs.mkdir(path.dirname(output),{recursive:true});
 const root=await fs.mkdtemp(path.join(repo,".workspace","benchmarks","task-success-"));
-const report={kind:"bounded-local-model-task-completion-proxy",version:1,createdAt:new Date().toISOString(),sourceHead:git(repo,"rev-parse","HEAD").trim(),sourceDirty:git(repo,"status","--porcelain").length>0,model,settings:{...settings,think:false},repetitions,readBudget:maxRead,fixtureControls:[],discovery:[],rows:[],limitations:["Synthetic JS modules model Android-inspired tasks; no real Android project or confidential Jira data.","Same local model with independent requests and identical settings; not GPT-6.2 Instant.","Bounded patch selection, not free-form code generation or unrestricted autonomous tool use. Only trusted authored patches are executed.","Lite lexical/path retrieval policy and Full actual taskFocus ranking under equal four-file read budget, not a universal comparison of every possible Lite tool strategy.","Full index and graph built locally, not via authenticated Worker/MCP in this quality proxy. Actual MCP E2E latency measured separately.","No self-correction loop or hidden-test feedback before scoring; first-attempt completion only. Small number of task/seed pairs, not a generalizable success probability."]};
+const report={kind:"bounded-local-model-task-completion-proxy",version:1,createdAt:new Date().toISOString(),sourceHead:git(repo,"rev-parse","HEAD").trim(),sourceDirty:git(repo,"status","--porcelain").length>0,model,settings:{...settings,think:false},repetitions,selectedArms,readBudget:maxRead,fixtureControls:[],discovery:[],rows:[],limitations:["Synthetic JS modules model Android-inspired tasks; no real Android project or confidential Jira data.","Same local model with independent requests and identical settings; not GPT-6.2 Instant.","Bounded patch selection, not free-form code generation or unrestricted autonomous tool use. Only trusted authored patches are executed.","Lite lexical/path retrieval policy and Full actual taskFocus ranking under equal four-file read budget, not a universal comparison of every possible Lite tool strategy.","Full index and graph built locally, not via authenticated Worker/MCP in this quality proxy. Actual MCP E2E latency measured separately.","No self-correction loop or hidden-test feedback before scoring; first-attempt completion only. Small number of task/seed pairs, not a generalizable success probability."]};
 let initialLoaded=false,modelTouched=false;
 async function save(){report.summary=summarize(report.rows);await fs.writeFile(output,JSON.stringify(report,null,2)+"\n");}
 try{
@@ -187,7 +189,7 @@ try{
      for(let repeat=0;repeat<repetitions;repeat++){
        const seed=101+repeat*101;
        const menu=shuffle(task.choices,seed).map((c,j)=>({...c,alias:"P"+String(j+1).padStart(2,"0")}));
-       const arms=(i+repeat)%2===0?["lite","full"]:["full","lite"];
+       const arms=((i+repeat)%2===0?["lite","full"]:["full","lite"]).filter(a=>selectedArms.includes(a));
        for(const arm of arms){
          const d=discovery[arm],visible=menu.filter(c=>d.paths.includes(c.file)),messages=promptFor(task,d,menu);
          let inferred,parsed;
@@ -201,7 +203,7 @@ try{
        }
      }
    }
-   assert.equal(report.rows.length,tasks.length*repetitions*2);
+   assert.equal(report.rows.length,tasks.length*repetitions*selectedArms.length);
  }
  report.completed=true;report.checkOnly=checkOnly;
 }catch(error){report.completed=false;report.error=String(error?.stack??error).slice(0,2000);process.exitCode=1;console.error(report.error);}

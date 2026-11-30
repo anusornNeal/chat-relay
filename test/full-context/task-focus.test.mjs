@@ -55,3 +55,65 @@ test("identifier with regex punctuation is literal; no text match means no inven
  assert.match(result.rows[0].content.excerpt.preview,/\$route/);
  assert.deepEqual(taskFocus({files,graph,query:"QCA-4321 แก้บัค",phase:"implement"}).rows,[]);
 });
+
+test("held-out receipt duplicate: prefer exact live import candidate; preview and legacy stay advisory",()=>{
+ const primary=file("payments/src/main/kotlin/pay/ReceiptMapper.kt","package pay\nclass ReceiptMapper");
+ const old=file("legacy/src/main/kotlin/old/ReceiptMapper.kt","package old\nclass ReceiptMapper");
+ const demo=file("preview/src/main/kotlin/sample/ReceiptMapperPreview.kt","package sample\nclass ReceiptMapperPreview");
+ const caller=file("checkout/src/main/kotlin/shop/CheckoutViewModel.kt","package shop\nimport pay.ReceiptMapper\nclass CheckoutViewModel");
+ const fixture=file("payments/src/test/kotlin/pay/ReceiptMapperTest.kt","package pay\nimport old.ReceiptMapper\nclass ReceiptMapperTest");
+ const all=[primary,old,demo,caller,fixture];
+ const edge=(from,to,specifier,resolution="candidate",extra={})=>({from:from.path,to:null,candidates:[to.path],specifier,resolution,source:{fingerprint:from.fingerprint,line:2},...extra});
+ const edges=[edge(caller,primary,"pay.ReceiptMapper"),edge(caller,primary,"pay.ReceiptMapper"),edge(demo,old,"old.ReceiptMapper"),edge(fixture,old,"old.ReceiptMapper")];
+ const view={...files,files:all},g={...graph,symbols:all.map(f=>sym(f,f.path.split("/").at(-1).replace(".kt",""))),edges};
+ const result=taskFocus({files:view,graph:g,query:"ReceiptMapper CheckoutViewModel",requirements:["Preserve old mapping"],phase:"implement"});
+ // Both named declarations are legitimate targets; the caller can rank
+ // first for a consumer-specific defect. The duplicate must not displace
+ // the uniquely imported mapper or be treated as an active implementation.
+ const selected=result.rows.find(r=>r.content.path===primary.path);
+ assert.ok(selected);
+ assert.equal(selected.content.role,"imported-implementation-candidate");
+ assert.equal(selected.content.observedImporters,1);
+ assert.ok(selected.content.related.some(x=>x.path===caller.path&&x.observedImport));
+ assert.ok(result.rows.some(r=>r.content.path===caller.path));
+ assert.ok(!result.rows.some(r=>[old.path,demo.path,fixture.path].includes(r.content.path)));
+ assert.ok(result.meta.deferredReferences.some(r=>r.path===old.path&&r.role==="comparison-reference"));
+ assert.match(result.meta.guidance,/preserve constraints/);
+ const reversed=taskFocus({files:{...view,files:[...all].reverse()},graph:{...g,edges:[...edges].reverse()},query:"ReceiptMapper CheckoutViewModel",requirements:["Preserve old mapping"],phase:"implement"});
+ assert.deepEqual(result,reversed);
+});
+test("held-out named legacy source is retained when explicitly requested or uniquely imported",()=>{
+ const main=file("payment/InvoiceService.ts","export class InvoiceService {}");
+ const legacy=file("legacy/InvoiceService.ts","export class InvoiceService {}");
+ const preview=file("preview/InvoiceServicePreview.ts","export class InvoiceServicePreview {}");
+ const caller=file("app/Checkout.ts","import {InvoiceService} from '../legacy/InvoiceService';");
+ const view={...files,files:[main,legacy,preview,caller]};
+ const symbols=[sym(main,"InvoiceService"),sym(legacy,"InvoiceService"),sym(preview,"InvoiceServicePreview")];
+ const edge={from:caller.path,to:legacy.path,candidates:[legacy.path],resolution:"relative-path",specifier:"../legacy/InvoiceService",source:{fingerprint:caller.fingerprint,line:1}};
+ const live=taskFocus({files:view,graph:{...graph,symbols,edges:[edge]},query:"InvoiceService",phase:"implement"});
+ assert.equal(live.rows[0].content.path,legacy.path);
+ assert.equal(live.rows[0].content.role,"imported-implementation-candidate");
+ assert.equal(live.rows[0].content.pathHint,"legacy");
+ const named=taskFocus({files:view,graph:{...graph,symbols,edges:[]},query:"InvoiceServicePreview",phase:"implement"});
+ assert.ok(named.rows.some(r=>r.content.path===preview.path&&r.content.role==="inspect-named-source"));
+ const review=taskFocus({files:view,graph:{...graph,symbols,edges:[]},query:"InvoiceService",changedFiles:[legacy.path],phase:"review"});
+ assert.ok(review.rows.some(r=>r.content.path===legacy.path));
+});
+test("stale, wildcard and ambiguous imports cannot elevate a comparison candidate",()=>{
+ const main=file("billing/Bill.kt","class Bill");
+ const legacy=file("legacy/Bill.kt","class Bill");
+ const caller=file("billing/Entry.kt","import legacy.*\nclass Entry");
+ const view={...files,files:[main,legacy,caller]};
+ const base={from:caller.path,to:null,candidates:[legacy.path],resolution:"candidate",specifier:"legacy.*",source:{fingerprint:caller.fingerprint,line:1}};
+ const symbols=[sym(main,"Bill"),sym(legacy,"Bill")];
+ const edges=[base,{...base,specifier:"legacy.Bill",resolution:"ambiguous",candidates:[main.path,legacy.path]},{...base,specifier:"legacy.Bill",source:{fingerprint:"stale",line:1}}];
+ const result=taskFocus({files:view,graph:{...graph,symbols,edges},query:"Bill",phase:"implement"});
+ assert.ok(!result.rows.some(r=>r.content.path===legacy.path));
+ assert.equal(result.rows.find(r=>r.content.path===main.path).content.observedImporters,undefined);
+ assert.ok(result.meta.deferredReferences.some(r=>r.path===legacy.path));
+ const noGraph=taskFocus({files:view,graph:{...graph,state:"stale",symbols,edges},query:"Bill",phase:"implement"});
+ assert.ok(noGraph.rows.some(r=>r.content.path===legacy.path),"no current graph must not conceal comparison candidate");
+ const only=taskFocus({files:{...view,files:[legacy]},graph:{...graph,symbols:[symbols[1]],edges:[]},query:"Bill",phase:"implement"});
+ assert.equal(only.rows[0].content.path,legacy.path);
+ assert.equal(only.rows[0].content.role,"comparison-reference");
+});

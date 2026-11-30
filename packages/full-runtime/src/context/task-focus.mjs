@@ -11,6 +11,30 @@ const words=value=>{
   return [...new Set(raw.flatMap(w=>[w,...w.replace(/([A-Z]+)([A-Z][a-z])/g,"$1 $2").replace(/([a-z0-9])([A-Z])/g,"$1 $2").split(/[\s_$]+/)]).map(w=>w.toLowerCase()).filter(w=>w.length>=3&&w.length<=96&&!STOP.has(w)))];
 };
 const score=(value,terms)=>words(value).reduce((n,w)=>n+(terms.get(w)??0),0);
+// A source-set/name hint is not runtime reachability, and must never be an
+// authorization or exclusion rule. Ordinary package names remain neutral.
+const REFERENCE_TOKENS=new Set("legacy preview demo sample samples fixture fixtures archive deprecated mock mocks".split(" "));
+const pathTokens=value=>value.replace(/([A-Z]+)([A-Z][a-z])/g,"$1 $2").replace(/([a-z0-9])([A-Z])/g,"$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+function referenceKind(path){
+  if(testPath(path))return "test";
+  const parts=path.split("/"),stem=parts.pop().replace(/\.[^.]+$/,"");
+  return [...parts.flatMap(pathTokens),...pathTokens(stem)].find(w=>REFERENCE_TOKENS.has(w))??null;
+}
+function explicitlyMentioned(path,hint,query,queryTokens){
+  if(!hint)return false;
+  const stem=path.split("/").at(-1).replace(/\.[^.]+$/,"");
+  // Match a distinct filename/path or a named reference source set. Do not
+  // interpret a shared basename alone as an explicit request for its legacy twin.
+  return query.toLowerCase().includes(path.toLowerCase())||
+    (pathTokens(stem).includes(hint)&&queryTokens.has(stem.toLowerCase()))||
+    (hint==="test"?["test","tests","androidtest"].some(t=>queryTokens.has(t)):queryTokens.has(hint));
+}
+function observedImport(edge,targets){
+  return edge.resolution==="relative-path"&&typeof edge.to==="string"||
+    edge.resolution==="candidate"&&targets.length===1&&typeof edge.specifier==="string"&&!edge.specifier.endsWith(".*");
+}
+const implementationGuidance="Inspect implementation candidates first. Related source and comparison/test references are context, not automatic edit targets. Trace live callers; make minimal changes, cover each criterion/card and preserve constraints. Missing imports do not prove disuse.";
+
 function queryTerms(query,requirements,recorded){
   const terms=new Map();
   for(const [values,weight] of [[[query],5],[requirements,3],[recorded,2]])for(const value of values)for(const word of words(value)){
@@ -27,18 +51,19 @@ function preview(file,offset){
   return {line,preview:file.text.slice(snippetStart,Math.min(end,snippetStart+240)).trim().toWellFormed()};
 }
 export function taskFocus({files,graph,query="",requirements=[],recorded=[],changedFiles=[],phase}){
-  const terms=queryTerms(query,requirements,recorded);
+  const terms=queryTerms(query,requirements,recorded),queryTokens=new Set(query.toLowerCase().match(/[a-z0-9_$]+/g)??[]);
   const graphMatches=sameRevision(files?.revision,graph?.revision)&&["syntax-only","partial"].includes(graph.state);
-  const state=files?.state??"missing",meta={state,coverage:files?.revision?.coverage??"unknown",graphCoverage:graphMatches?graph.coverage:"unknown",matchedFiles:0,selectedFiles:0,algorithm:"bounded-identifier/path/lexical-candidates",candidateLimit:6};
+  const state=files?.state??"missing",meta={state,coverage:files?.revision?.coverage??"unknown",graphCoverage:graphMatches?graph.coverage:"unknown",matchedFiles:0,selectedFiles:0,algorithm:"bounded-identifier/path/lexical-usage-candidates",candidateLimit:6};
   if(!files?.revision||!["current","partial"].includes(state))return {meta,rows:[]};
   const changed=new Set(changedFiles),review=["verify","test","review","resume","complete"].includes(phase);
   if(!terms.size&&!(review&&changed.size))return {meta,rows:[]};
-  const byPath=new Map(files.files.map(f=>[f.path,f])),symbols=new Map();
+  const byPath=new Map(files.files.map(f=>[f.path,f])),symbols=new Map(),referenceKinds=new Map(files.files.map(f=>[f.path,referenceKind(f.path)]));
   if(graphMatches)for(const s of graph.symbols){
     if(byPath.get(s.source.path)?.fingerprint!==s.source.fingerprint)continue;
-    const rank=score(s.name,terms);if(!rank)continue;
+    const base=score(s.name,terms);if(!base)continue;
+    const exact=queryTokens.has(s.name.toLowerCase()),rank=base+(exact?5:0);
     const previous=symbols.get(s.source.path);
-    if(!previous||rank>previous.rank||(rank===previous.rank&&s.source.offset<previous.symbol.source.offset))symbols.set(s.source.path,{rank,symbol:s});
+    if(!previous||rank>previous.rank||(rank===previous.rank&&s.source.offset<previous.symbol.source.offset))symbols.set(s.source.path,{rank,exact,symbol:s});
   }
   const pattern=terms.size?new RegExp("(?<![A-Za-z0-9_$])(?:"+[...terms.keys()].sort((a,b)=>b.length-a.length||order(a,b)).map(w=>w.replaceAll("$","\\$")).join("|")+")(?![A-Za-z0-9_$])","gi"):null;
   const candidates=[];let scannedChars=0;
@@ -55,32 +80,71 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
       }
     }
     const changedRank=changed.has(file.path)&&(review||pathRank||symbol||lexical)?12:0;
-    const rank=pathRank+(symbol?.rank??0)*5+Math.min(lexical,20)+changedRank;
+    const exact=Boolean(symbol?.exact||queryTokens.has(basename.replace(/\.[^.]+$/,"").toLowerCase()));
+    const rank=pathRank+(symbol?.rank??0)*5+Math.min(lexical,20)+changedRank+(exact?12:0);
     if(!rank)continue;
-    candidates.push({file,symbol:symbol?.symbol,offset,rank,reasons:[...(pathRank?["identifier/path match"]:[]),...(symbol?["observed declaration candidate"]:[]),...(lexical?["lexical source match"]:[]),...(changedRank?["recorded changed path"]:[])]});
+    const hint=referenceKinds.get(file.path),explicit=explicitlyMentioned(file.path,hint,query,queryTokens),changedReview=review&&changed.has(file.path);
+    candidates.push({file,symbol:symbol?.symbol,offset,rank,exact,hint,explicit,changedReview,consumers:new Set(),reasons:[...(exact?["exact task identifier"]:[]),...(pathRank?["identifier/path match"]:[]),...(symbol?["observed declaration candidate"]:[]),...(lexical?["lexical source match"]:[]),...(changedRank?["recorded changed path"]:[])]});
   }
-  candidates.sort((a,b)=>b.rank-a.rank||Number(testPath(a.file.path))-Number(testPath(b.file.path))||order(a.file.path,b.file.path));
-  const selected=candidates.slice(0,6),paths=new Set(selected.map(c=>c.file.path)),links=new Map(selected.map(c=>[c.file.path,[]]));
+  const candidateByPath=new Map(candidates.map(c=>[c.file.path,c]));
+  // Count distinct observed source importers, not mentions, test-only usage,
+  // wildcard imports, ambiguous targets, or preview-to-legacy links. The cap
+  // keeps ranking work and per-file memory bounded even on dense graphs.
   if(graphMatches)for(const edge of graph.edges){
-    if(byPath.get(edge.from)?.fingerprint!==edge.source?.fingerprint)continue;
-    for(const target of edge.to?[edge.to]:edge.candidates??[]){
+    if(!byPath.has(edge.from)||referenceKinds.get(edge.from)||byPath.get(edge.from).fingerprint!==edge.source?.fingerprint)continue;
+    const targets=edge.to?[edge.to]:edge.candidates??[];
+    if(!observedImport(edge,targets))continue;
+    const candidate=candidateByPath.get(targets[0]);
+    if(candidate&&candidate.file.path!==edge.from&&candidate.consumers.size<3)candidate.consumers.add(edge.from);
+  }
+  for(const c of candidates){
+    c.reference=Boolean(c.hint&&!c.explicit&&!c.changedReview&&(!c.consumers.size||c.hint==="test"));
+    c.role=c.reference?(c.hint==="test"?"test-reference":"comparison-reference"):
+      c.consumers.size?"imported-implementation-candidate":c.hint?"inspect-named-source":c.exact||c.changedReview?"implementation-candidate":"related-source";
+    c.rank+=c.consumers.size*12;
+    if(c.consumers.size)c.reasons.push("non-reference source import candidates");
+  }
+  const compare=(a,b)=>Number(a.reference)-Number(b.reference)||b.rank-a.rank||order(a.file.path,b.file.path);
+  candidates.sort(compare);
+  const primary=candidates.filter(c=>!c.reference);
+  // When a plausible primary match exists, leave comparison files out of the
+  // default read shortlist. Report the deferral; when only weak/secondary
+  // matches exist, fall back rather than conceal a possible real target.
+  const defer=graphMatches&&primary.some(c=>c.exact||c.consumers.size||c.changedReview);
+  const pool=defer?primary:candidates;
+  const selected=pool.slice(0,6),paths=new Set(selected.map(c=>c.file.path)),links=new Map(selected.map(c=>[c.file.path,[]]));
+  const compareLink=(a,b)=>Number(Boolean(referenceKinds.get(a.path)))-Number(Boolean(referenceKinds.get(b.path)))||
+    Number(!a.observedImport)-Number(!b.observedImport)||Number(a.direction!=="consumer")-Number(b.direction!=="consumer")||order(a.path,b.path)||a.line-b.line;
+  if(graphMatches)for(const edge of graph.edges){
+    if(!byPath.has(edge.from)||byPath.get(edge.from).fingerprint!==edge.source?.fingerprint)continue;
+    const targets=edge.to?[edge.to]:edge.candidates??[],direct=observedImport(edge,targets);
+    for(const target of targets){
       if(!byPath.has(target)||target===edge.from)continue;
       for(const [p,other,direction] of [[edge.from,target,"dependency"],[target,edge.from,"consumer"]]){
         if(!paths.has(p))continue;
-        const list=links.get(p);
-        if(list.length<3&&!list.some(l=>l.path===other&&l.direction===direction))list.push({path:other,direction,resolution:edge.resolution,sourcePath:edge.from,line:edge.source.line});
+        const list=links.get(p),link={path:other,direction,resolution:edge.resolution,sourcePath:edge.from,line:edge.source.line,observedImport:direct};
+        const existing=list.findIndex(l=>l.path===other&&l.direction===direction);
+        if(existing>=0){if(compareLink(link,list[existing])>=0)continue;list.splice(existing,1);}
+        list.push(link);list.sort(compareLink);if(list.length>3)list.pop();
       }
     }
   }
+  const deferred=defer?candidates.filter(c=>c.reference):[];
+  if(deferred.length){
+    meta.deferredReferenceCount=deferred.length;
+    meta.deferredReferences=deferred.filter(c=>Buffer.byteLength(JSON.stringify(c.file.path))<=180).slice(0,3).map(c=>({path:c.file.path,role:c.role}));
+  }
+  if(selected.length)meta.guidance=implementationGuidance;
+  if(selected.some(c=>c.consumers.size))meta.importerCountCap=3;
   const tests=new Map();
   for(const file of files.files)if(testPath(file.path)){
     const key=testAssociation(file.path,true);if(key){const list=tests.get(key)??[];if(list.length<2)list.push(file.path);tests.set(key,list);}
   }
   meta.matchedFiles=candidates.length;meta.selectedFiles=selected.length;
   meta.lexicalScanBounded=true;meta.omittedBySelection=Math.max(0,candidates.length-selected.length);
-  return {meta,rows:selected.map(({file,symbol,offset,reasons})=>{
+  return {meta,rows:selected.map(({file,symbol,offset,reasons,role,hint,consumers})=>{
     const excerpt=preview(file,symbol?.source.offset??offset);
     const namedTests=testPath(file.path)?[]:tests.get(testAssociation(file.path,false))??[];
-    return {content:{path:file.path,reasons,...(symbol?{declaration:{name:symbol.name,kind:symbol.kind,line:symbol.source.line,confidence:symbol.confidence}}:{}),...(excerpt?{excerpt}:{}),...(links.get(file.path).length?{related:links.get(file.path)}:{}),...(namedTests.length?{testCandidates:namedTests.map(path=>({path,reason:"same module/package or colocated naming only"}))}:{})},source:{kind:"indexed-source-candidate",revision:files.revision,fingerprint:file.fingerprint,freshness:"observed-revision",coverage:meta.coverage,authority:false}};
+    return {content:{path:file.path,role,...(hint?{pathHint:hint}:{}),...(consumers.size?{observedImporters:consumers.size}:{}),reasons,...(symbol?{declaration:{name:symbol.name,kind:symbol.kind,line:symbol.source.line,confidence:symbol.confidence}}:{}),...(excerpt?{excerpt}:{}),...(links.get(file.path).length?{related:links.get(file.path)}:{}),...(namedTests.length?{testCandidates:namedTests.map(path=>({path,reason:"same module/package or colocated naming only"}))}:{})},source:{kind:"indexed-source-candidate",revision:files.revision,fingerprint:file.fingerprint,freshness:"observed-revision",coverage:meta.coverage,authority:false}};
   })};
 }

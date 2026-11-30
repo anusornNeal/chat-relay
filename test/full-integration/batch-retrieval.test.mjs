@@ -122,6 +122,8 @@ test("batch capability is optional and current authority still fences foreign ac
 
 test("task-focused refresh delivers one-shot scoped code evidence and exact criteria in one admission", {timeout:30000}, async t=>{
  const f=await fixture(t),taskSessionId=f.taskSessionId;
+ await fs.mkdir(path.join(f.repo,"legacy"));
+ await fs.writeFile(path.join(f.repo,"legacy","source.ts"),source);
  assert.ok(f.runtime.capabilities.includes("full.intelligence.task-context"));
  const before={admissions:f.admissions,inspections:f.inspections};
  const taskContext={consumerId:"instant",query:"Reuse value0",phase:"implement",requirements:["Preserve value0 output","Preserve value0 output"],budgetBytes:8000};
@@ -137,6 +139,11 @@ test("task-focused refresh delivers one-shot scoped code evidence and exact crit
  assert.equal(pack.items.filter(x=>x.kind==="user-requirement").length,1);
  const candidate=pack.items.find(x=>x.kind==="code-candidate"&&x.content.path==="source.ts");
  assert.ok(candidate);assert.match(candidate.content.excerpt.preview,/function value0/);
+ assert.equal(candidate.content.role,"imported-implementation-candidate");
+ assert.equal(candidate.content.observedImporters,1);
+ assert.ok(pack.taskFocus.deferredReferences.some(r=>r.path==="legacy/source.ts"&&r.role==="comparison-reference"));
+ assert.ok(!pack.items.some(r=>r.kind==="code-candidate"&&r.content.path==="legacy/source.ts"));
+ assert.match(pack.taskFocus.guidance,/preserve constraints/);
  assert.ok(candidate.content.related.some(x=>x.path==="consumer.ts"&&x.direction==="consumer"));
  assert.equal(candidate.source.fingerprint,"sha256:"+createHash("sha256").update(source).digest("hex"));
  assert.equal(candidate.source.revisionRef,"fileRevision");assert.equal(candidate.source.authority,false);
