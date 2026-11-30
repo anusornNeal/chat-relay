@@ -12,6 +12,7 @@ import {DatabaseSync} from "node:sqlite";
 import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
 import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
 import {processTreeSnapshot,compareProcessSnapshots,remainingProcessIdentities,distribution} from "./performance-processes.mjs";
+import {captureWindowsFixtureTree,stopWindowsFixtureTree} from "./performance-teardown.mjs";
 
 const repo=fileURLToPath(new URL("../../",import.meta.url));
 const args=process.argv.slice(2);
@@ -49,10 +50,15 @@ async function port(){
   const server=net.createServer();server.listen(0,"127.0.0.1");await once(server,"listening");
   const value=server.address().port;await new Promise(resolve=>server.close(resolve));return value;
 }
-function stopFixtureTree(child){
-  if(!alive(child))return;
-  if(process.platform==="win32"){try{execFileSync("taskkill.exe",["/PID",String(child.pid),"/T","/F"],{stdio:"ignore",windowsHide:true});}catch{}}
-  else child.kill("SIGTERM");
+async function stopFixtureTree(child,expectedRoot=null){
+  if(!child)return {ok:true,notStarted:true};
+  if(process.platform==="win32"){
+    if(!alive(child))return {ok:false,unknownCount:1,reason:"original-root-exited-before-ownership-capture"};
+    const ownership=await captureWindowsFixtureTree(child,expectedRoot);
+    return stopWindowsFixtureTree(ownership);
+  }
+  if(alive(child))child.kill("SIGTERM");
+  return {ok:true,method:"owned-child-signal"};
 }
 const scratch=path.resolve(option("--runtime-root")??path.join(repo,".workspace","benchmarks"));
 await fs.mkdir(scratch,{recursive:true});
@@ -68,8 +74,8 @@ const env={...process.env,WRANGLER_SEND_METRICS:"false",CI:"1",TEST_ADMIN_TOKEN:
 delete env.CHAT_RELAY_FULL_BOOTSTRAP;
 process.env.TEST_ADMIN_TOKEN="test-admin";
 let worker,runner,dbFile,report,clean=true;
-let measuredIdentities=[],workerIdentities=[];
-const cleanup={managedRunners:0,storeOwnersReleased:0,remainingManagedProcesses:0,unknownManagedProcesses:0,workerStopped:false,remainingWorkerProcesses:null,unknownWorkerProcesses:null,fixtureRemoved:false};
+let measuredIdentities=[],workerIdentities=[],managedRootIdentity=null,workerRootIdentity=null;
+const cleanup={managedRunners:0,storeOwnersReleased:0,remainingManagedProcesses:0,unknownManagedProcesses:0,workerStopped:false,remainingWorkerProcesses:null,unknownWorkerProcesses:null,fixtureRemoved:false,managedFallback:null,workerStop:null};
 const rows=[];
 const {privateKey,publicKey}=generateKeyPairSync("ed25519");
 const trustedKeys={fixture:publicKey.export({type:"spki",format:"pem"})};
@@ -112,7 +118,7 @@ async function stopRunner(){
   }
   const result=exiting?{cliExitCode:exiting.exitCode,storeOwnerReleased,remainingProcesses:processCheck?.remaining.length??null,unknownProcessIdentities:processCheck?.unknown.length??null}:null;
   if(exiting){cleanup.managedRunners++;if(storeOwnerReleased)cleanup.storeOwnersReleased++;}
-  runner=null;dbFile=null;measuredIdentities=[];
+  runner=null;dbFile=null;measuredIdentities=[];managedRootIdentity=null;
   return result;
 }
 try{
@@ -129,6 +135,7 @@ try{
     "--var","OPENAI_APPS_CHALLENGE:test-openai-apps-challenge"],{cwd:repo,env,stdio:"ignore",windowsHide:true});
   await waitFor("loopback Worker",async()=>(await fetch(base+"/admin/state",{headers:{authorization:"Bearer test-admin"},signal:AbortSignal.timeout(2000)})).ok);
   workerIdentities=(await processTreeSnapshot(worker.pid)).processes.map(({pid,birth})=>({pid,birth}));
+  workerRootIdentity=workerIdentities.find(row=>row.pid===worker.pid)??null;
   const specs=[{kind:"lite",mode:"normal",label:"lite-before"},
     ...["normal","debug","profile"].map(mode=>({kind:"headless",mode,label:"headless-"+mode})),
     ...(gui?["normal","debug","profile"].map(mode=>({kind:"gui",mode,label:"gui-"+mode})):[]),
@@ -191,6 +198,7 @@ try{
       const afterIdle=await processTreeSnapshot(runner.pid);
       assert.ok(alive(worker),"loopback Worker must remain alive throughout the measurement");
       measuredIdentities=afterIdle.processes.map(({pid,birth})=>({pid,birth}));
+      managedRootIdentity=measuredIdentities.find(row=>row.pid===runner.pid)??null;
       if(guiIdentity)observedGui(afterIdle,{expected:guiIdentity});
       const idle={source:afterIdle.source,...compareProcessSnapshots(beforeIdle,afterIdle)};
       const row={variant:spec.label,kind:spec.kind,mode:spec.mode,launch,startupMs,idle,
@@ -231,6 +239,7 @@ try{
       "Usage persistence is disabled equally in all fixture variants; default production usage I/O is outside this comparison.",
       "Zero additional per-tool Durable Object calls is checked by the separate no-quota regression, not inferred from latency.",
       "Observed budget checks are scoped measurements, not release approval or universal performance guarantees.",
+      "Windows fixture teardown binds same-row CIM ancestry/creation to held process handles. Captured-identity closure is observed; transient lifetime descendants are not a kernel containment claim.",
       ...(gui?[]:["No GUI candidate was supplied; GUI process-tree budgets are unmeasured."])]};
 
 }catch(error){
@@ -238,12 +247,23 @@ try{
   report??={kind:"real-loopback-cli-full-performance",version:1,createdAt:new Date().toISOString(),incomplete:true,rows};
   throw error;
 }finally{
-  try{await stopRunner();}catch(error){clean=false;console.error("Managed runner cleanup not confirmed:",error.message);stopFixtureTree(runner);}
+  try{await stopRunner();}catch(error){
+    clean=false;console.error("Managed runner cleanup not confirmed:",error.message);
+    try{
+      cleanup.managedFallback=await stopFixtureTree(runner,managedRootIdentity);
+      if(alive(runner))await waitFor("failed managed CLI exit",()=>!alive(runner),10000);
+    }catch(failure){cleanup.managedFallback={ok:false,unknownCount:1,error:failure.message};}
+    if(measuredIdentities.length)try{
+      const remaining=await remainingProcessIdentities(measuredIdentities);
+      cleanup.remainingManagedProcesses=remaining.remaining.length;cleanup.unknownManagedProcesses=remaining.unknown.length;
+    }catch{cleanup.remainingManagedProcesses=null;cleanup.unknownManagedProcesses=null;}
+  }
   if(alive(worker))try{
     const current=(await processTreeSnapshot(worker.pid)).processes.map(({pid,birth})=>({pid,birth}));
     workerIdentities=[...new Map([...workerIdentities,...current].map(row=>[row.pid+":"+row.birth,row])).values()];
   }catch{clean=false;}
-  stopFixtureTree(worker);
+  try{cleanup.workerStop=await stopFixtureTree(worker,workerRootIdentity);if(!cleanup.workerStop.ok)clean=false;}
+  catch(error){clean=false;cleanup.workerStop={ok:false,unknownCount:1,error:error.message};}
   if(alive(worker))await waitFor("fixture Worker exit",()=>!alive(worker),10000).catch(()=>{clean=false;});
   cleanup.workerStopped=!!worker&&!alive(worker);
   if(workerIdentities.length)try{
