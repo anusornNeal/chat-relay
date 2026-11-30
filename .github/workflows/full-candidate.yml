@@ -61,7 +61,7 @@ jobs:
         run: |
           binary=apps/full-desktop/src-tauri/target/release/chat-relay-full-desktop
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
-          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs test/full-resources/native-job.test.mjs test/full-resources/linux-native-job.test.mjs test/full-resources/native-outcome.test.mjs test/full-integration/linux-native-broker.test.mjs
+          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs test/full-resources/native-job.test.mjs test/full-resources/linux-native-job.test.mjs test/full-resources/native-outcome.test.mjs test/full-integration/windows-powershell-exit.test.mjs test/full-integration/linux-native-broker.test.mjs
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode headless
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode gui --binary "$binary"
           for dir in full-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done
