@@ -15,13 +15,18 @@ const descriptors={
   "full.task.plan":{fields:["taskSessionId","expectedRevision","steps","reason"],session:true,write:true},
   "full.task.phase":{fields:["taskSessionId","expectedRevision","phase"],session:true,write:true},
   "full.task.narrative":{fields:["taskSessionId","expectedRevision","stepId","state","note"],session:true,write:true},
-  "full.task.status":{fields:["taskSessionId","expectedRevision","status"],session:true,write:true}
+  "full.task.status":{fields:["taskSessionId","expectedRevision","status"],session:true,write:true},
+  "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath"],session:true,write:true},
+  "full.workspace.read":{fields:["taskSessionId","relativePath"],session:true}
 };
 export const REMOTE_FULL_OPERATIONS=Object.freeze(Object.keys(descriptors));
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions"]);
+export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>!op.startsWith("full.workspace.")));
+export const REMOTE_WORKSPACE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.workspace.")));
+export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace.snapshot","full.internal.workspace.set"]);
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
- * an evidence producer, a local path or an arbitrary host capability. */
+ * an evidence producer, an arbitrary absolute read target or host capability. */
 export function parseRemoteFullRequest(value){
   require(exact(value,["operation","input"])&&typeof value.operation==="string"&&Object.hasOwn(descriptors,value.operation),"full_capability_unavailable");
   const {operation,input}=value,descriptor=descriptors[operation];
@@ -37,6 +42,19 @@ export function parseRemoteFullRequest(value){
   if(Object.hasOwn(input,"consumerId"))require(id(input.consumerId),"full_invalid_identifier");
   if(operation==="full.task.plan")require(Array.isArray(input.steps)&&input.steps.length<=32&&input.steps.every(step=>exact(step,["stepId","title"])),"full_invalid_task_step");
   if(operation==="full.task.checkpoint")require(exact(input.facts,["requirements","decisions","changedFiles","outcomes","blockers","summary","nextSteps"]),"full_invalid_checkpoint_field");
+  if(operation==="full.workspace.ensure"){
+    require(["git","research","desktop","read-only"].includes(input.kind),"full_invalid_workspace_kind");
+    const has=key=>Object.hasOwn(input,key);
+    if(input.kind==="git"){
+      require(["main","shared"].includes(input.mode),"full_explicit_workspace_required");
+      const boundedPath=value=>typeof value==="string"&&value.length>0&&value.length<=512&&!value.includes("\u0000");
+      require(boundedPath(input.repoPath),"full_invalid_resource_path");
+      require(input.mode==="shared"?boundedPath(input.sharedPath):!has("sharedPath"),"full_invalid_resource_path");
+    }else require(!has("repoPath")&&!has("sharedPath")&&(!has("mode")||input.mode==="none"),"full_invalid_workspace_mode");
+  }
+  if(operation==="full.workspace.read"){
+    require(typeof input.relativePath==="string"&&input.relativePath.length>0&&input.relativePath.length<=512&&input.relativePath.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&part.toLowerCase()!==".git"&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)),"full_invalid_resource_path");
+  }
   let encoded;try{encoded=JSON.stringify(input);}catch{throw new FullContractError("full_invalid_remote_input");}
   require(typeof encoded==="string"&&new TextEncoder().encode(encoded).byteLength<=FULL_LIMITS.frameBytes-4096,"full_frame_too_large");
   return {operation,input:JSON.parse(encoded),requiredScopes:descriptor.write?["read","write"]:["read"]};

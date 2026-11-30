@@ -72,6 +72,7 @@ const terminals = new TerminalManager({
   fastExecIdleMs: process.env.TERMINAL_FAST_EXEC_IDLE_MS,
 });
 const scheduler = new CapabilityScheduler({
+  full:!!fullBootstrap,
   maxQueued: process.env.AGENT_MAX_QUEUED,
   queueTimeoutMs: process.env.AGENT_QUEUE_TIMEOUT_MS,
   fileConcurrency: process.env.AGENT_FILE_CONCURRENCY,
@@ -765,7 +766,7 @@ if(fullBootstrap){
   process.on("message",message=>{if(message?.type==="chat-relay-runner"&&message.command==="shutdown")shutdown("runner_shutdown");});
   process.once("disconnect",()=>shutdown("runner_disconnected"));
   try {
-    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,onUnavailable:()=>{
+    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),scheduler},onUnavailable:()=>{
       if(!fullRuntime||stopping||reauthorizationRequired)return;
       plainError("Full host became unavailable; scoped calls fail closed. No implicit Lite fallback.");
       shutdown("full_host_unavailable");

@@ -6,6 +6,11 @@ on:
       - 'apps/full-desktop/**'
       - 'packages/full-*/**'
       - 'cli/mod-*.mjs'
+      - 'cli/full-*.mjs'
+      - 'cli/remote.mjs'
+      - 'agent/**'
+      - 'src/worker-app.ts'
+      - 'package*.json'
       - 'scripts/full-packaging/**'
       - 'test/full-*/**'
       - '.github/workflows/full-candidate.yml'
@@ -61,3 +66,25 @@ jobs:
           name: unsigned-full-${{ matrix.platform }}-${{ matrix.arch }}
           path: full-candidates/
           if-no-files-found: error
+  remote-headless:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+      - run: npm ci
+      - name: Build and exercise supervised headless candidate on loopback
+        shell: bash
+        run: |
+          node scripts/full-packaging/pack.mjs --output full-headless --version 0.0.0-candidate.1 --mode headless
+          for dir in full-headless/*; do
+            node scripts/full-packaging/smoke.mjs "$dir"
+            node scripts/full-packaging/remote-smoke.mjs "$dir"
+          done

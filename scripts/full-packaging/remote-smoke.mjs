@@ -47,6 +47,13 @@ process.env.TEST_ADMIN_TOKEN="test-admin";
 try{
   await Promise.all([home,allowed,source].map(dir=>fs.mkdir(dir)));
   await fs.writeFile(path.join(allowed,"fixture.txt"),"unchanged");
+  const git=(...args)=>execFileSync("git",["-C",allowed,...args],{stdio:"ignore",windowsHide:true});
+  git("init","-b","main");
+  git("add","fixture.txt");
+  git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","fixture");
+  const shared=path.join(allowed,"shared");
+  git("worktree","add","-b","shared",shared);
+  await fs.writeFile(path.join(allowed,"oversized.txt"),"x".repeat(8193));
   const {privateKey,publicKey}=generateKeyPairSync("ed25519");
   const payload=Buffer.from(JSON.stringify(raw));
   await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
@@ -80,7 +87,7 @@ try{
   const admin=async(route,body)=>{const r=await post(route,"test-admin",body);assert.ok(r.ok,JSON.stringify(r));return r.data;};
   const configReady=async()=>{
     const r=await direct(owner,{action:"agent.config"});
-    return r.ok&&r.data.payload?.protocol?.capabilities?.includes("full.sessions")?r.data.payload:null;
+    return r.ok&&["full.sessions","full.workspace.readonly"].every(cap=>r.data.payload?.protocol?.capabilities?.includes(cap))?r.data.payload:null;
   };
   await waitFor("verified Full agent",configReady,45000);
   console.log("PASS signed candidate -> actual CLI -> supervised host -> local Worker");
@@ -118,6 +125,33 @@ try{
   const legacy=await direct(owner,{action:"fs.read",path:path.join(allowed,"fixture.txt")});
   assert.ok(legacy.ok&&legacy.data.payload?.content==="unchanged",JSON.stringify(legacy));
   console.log("PASS real Worker ACL, cross-account isolation, authority injection, legacy fallback blocked");
+  const newSession=async(key)=>(await call(owner,"full.session.ensure",{intent:"create",idempotencyKey:key,title:key})).session.taskSessionId;
+  const mainId=await newSession("main-workspace"),sharedId=await newSession("shared-workspace"),researchId=await newSession("research-workspace"),deniedId=await newSession("denied-workspace");
+  const bind={taskSessionId:mainId,kind:"git",mode:"main",repoPath:allowed};
+  const bound=await call(owner,"full.workspace.ensure",bind);
+  assert.equal(bound.binding.state,"ready");assert.equal(bound.binding.mode,"main");assert.equal(bound.readOnly,true);
+  assert.equal(bound.binding.rootRef,undefined);
+  assert.equal((await call(owner,"full.workspace.ensure",bind)).binding.workspaceId,bound.binding.workspaceId);
+  const sharedBound=await call(owner,"full.workspace.ensure",{taskSessionId:sharedId,kind:"git",mode:"shared",repoPath:allowed,sharedPath:shared});
+  assert.equal(sharedBound.binding.branch,"shared");
+  assert.equal((await call(owner,"full.workspace.ensure",{taskSessionId:researchId,kind:"research"})).binding.mode,"none");
+  assert.equal((await call(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:"fixture.txt"})).content,"unchanged");
+  assert.equal((await call(owner,"full.workspace.read",{taskSessionId:sharedId,relativePath:"fixture.txt"})).content,"unchanged");
+  await denied(reader.token,"full.workspace.read",{taskSessionId:mainId,relativePath:"fixture.txt"});
+  await denied(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:"../home/secrets.json"});
+  await denied(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:".git/config"});
+  await denied(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:"oversized.txt"});
+  await denied(owner,"full.workspace.read",{taskSessionId:researchId,relativePath:"fixture.txt"});
+  await denied(owner,"full.workspace.ensure",{...bind,taskSessionId:deniedId,repoPath:root});
+  await denied(owner,"full.workspace.ensure",{...bind,taskSessionId:deniedId,mode:"isolated"});
+  await denied(owner,"full.workspace.ensure",{...bind,mode:"shared",sharedPath:shared});
+  assert.equal((await call(owner,"full.session.snapshot",{taskSessionId:deniedId,consumerId:"denied-check"})).workspace,null);
+  assert.equal((await direct(owner,{action:"full.internal.workspace.snapshot",input:{taskSessionId:mainId}})).status,409);
+  // A junction is available to unprivileged Windows fixture processes.
+  const alias=path.join(allowed,"outside-alias");
+  await fs.symlink(home,alias,process.platform==="win32"?"junction":"dir");
+  await denied(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:"outside-alias/secrets.json"});
+  console.log("PASS real Core workspace admission, main/shared/non-code binding, bounded reads, root and account isolation");
   const mcp=async(token,operation,input)=>{
     const response=await fetch(base+"/mcp?key="+encodeURIComponent(token),{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"full_session",arguments:{agentId,operation,input}}}),signal:AbortSignal.timeout(20000)});
     const body=await response.text();assert.ok(response.ok,body);
@@ -138,7 +172,8 @@ try{
     return succeeded(r)&&r.data.payload.result.cursor.producerEpoch!==snapshot.cursor.producerEpoch?r.data.payload.result:null;
   },45000);
   assert.deepEqual(restored.session.facts,snapshot.session.facts);assert.equal(restored.session.revision,2);assert.equal(restored.gap,true);
-  console.log("PASS real CLI restart, verified cache reactivation, durable SQLite continuity");
+  assert.equal((await call(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:"fixture.txt"})).content,"unchanged");
+  console.log("PASS real CLI restart, verified cache reactivation, durable SQLite and workspace continuity");
   console.log(JSON.stringify({ok:true,node:process.version,schema:raw.schema.writeVersion,artifactVersion:raw.version,fixtureTrust:true}));
 }catch(error){
   console.error("Runner log:",runnerLogs);console.error("Worker log:",workerLogs);throw error;

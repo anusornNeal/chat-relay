@@ -1355,7 +1355,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   registerTool(
     "full_session",
     {
-      description: "Explicit Full session/task metadata only. Select agentId and operation; input contains an explicit session ID where required. No filesystem, terminal, evidence producer or implicit chat binding. Requires an opted-in Full agent. Checkpoint and status are narrative, not QA approval.",
+      description: "Explicit Full session/task metadata and read-only workspace access. Select agentId and operation; input contains an explicit session ID where required. Workspace ensure requires explicit kind and main/shared Git mode; isolated provisioning, scoped writes, terminal and evidence producers are unavailable. Workspace read accepts a relative text-file path. Requires an opted-in Full agent. Checkpoint and status are narrative, not QA approval.",
       inputSchema: { agentId: z.string().regex(/^[a-z0-9_-]{1,64}$/), operation: z.enum([...REMOTE_FULL_OPERATIONS] as [string, ...string[]]), input: z.record(z.string(), z.unknown()) },
       annotations: annotationsForTool("full_session", { readOnlyHint: false, destructiveHint: false }),
       ...oauthToolSecurity(),

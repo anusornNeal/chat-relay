@@ -1,5 +1,5 @@
 import {fullUnavailable,FullContractError} from "../packages/full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_FULL_OPERATIONS,REMOTE_FULL_CAPABILITIES} from "../packages/full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,REMOTE_FULL_CAPABILITIES} from "../packages/full-contracts/remote-session.mjs";
 import path from "node:path";
 
 export const FULL_STARTUP_EXIT_CODE=6;
@@ -15,25 +15,37 @@ export function takeFullBootstrap(env=process.env){
   require(data&&data.headless===true&&typeof data.coreRunnerId==="string"&&typeof data.sessionDirectory==="string"&&path.isAbsolute(data.sessionDirectory)&&data.artifact&&typeof data.artifact.executablePath==="string"&&path.isAbsolute(data.artifact.executablePath)&&Array.isArray(data.artifact.capabilities)&&data.artifact.capabilities.includes("full.sessions")&&data.artifact.capabilities.every(c=>REMOTE_FULL_CAPABILITIES.includes(c)),"full_invalid_host_configuration");
   return data;
 }
-export async function startRemoteFull({bootstrap,agentId,onUnavailable}){
+export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspaceBroker}){
   if(!bootstrap)return null;
   const {startFullHost}=await import("./full-host.mjs");
   const host=await startFullHost({optIn:true,artifact:bootstrap.artifact,coreRunnerId:bootstrap.coreRunnerId,headless:true,
     configuration:{agentId,sessionDirectory:bootstrap.sessionDirectory},onUnavailable});
   // A signed manifest by itself is not proof of provider availability.
-  if(!REMOTE_FULL_OPERATIONS.every(op=>host.operations.includes(op))){
+  if(!REMOTE_SESSION_OPERATIONS.every(op=>host.operations.includes(op))){
     await host.dispose();
     throw new FullContractError("full_capability_unavailable");
+  }
+  let workspace=null;
+  if(workspaceBroker&&bootstrap.artifact.capabilities.includes("full.workspace.readonly")){
+    try{
+      require(WORKSPACE_BROKER_OPERATIONS.every(op=>host.operations.includes(op)),"full_capability_unavailable");
+      const {createRemoteWorkspaceBroker}=await import("./full-workspace-broker.mjs");
+      workspace=await createRemoteWorkspaceBroker({...workspaceBroker,host,artifact:bootstrap.artifact});
+    }catch(error){await host.dispose();throw error;}
   }
   return Object.freeze({
     host,
     get available(){return host.available;},
-    get capabilities(){return host.available?["full.sessions"]:[];},
+    get capabilities(){return host.available?["full.sessions",...(workspace?["full.workspace.readonly"]:[])]:[];},
     async dispatch(payload){
       if(!host.available)return fullUnavailable();
       try{
         const parsed=parseAuthorizedFullInvocation(payload,agentId);
-        const response=await host.request(parsed.operation,payload,{taskSessionId:parsed.input.taskSessionId,timeoutMs:15000});
+        let response;
+        if(REMOTE_WORKSPACE_OPERATIONS.includes(parsed.operation)){
+          require(workspace,"full_capability_unavailable");
+          response=await workspace(payload,parsed);
+        }else response=await host.request(parsed.operation,payload,{taskSessionId:parsed.input.taskSessionId,timeoutMs:15000});
         return {ok:true,result:response};
       }catch(error){return {ok:false,error:typeof error?.code==="string"&&/^full_[a-z0-9_]+$/.test(error.code)?error.code:"full_operation_failed"};}
     },

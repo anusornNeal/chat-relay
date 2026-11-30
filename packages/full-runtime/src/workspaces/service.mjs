@@ -70,7 +70,7 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
   },work);
 
   async function ensure({principal,taskSessionId,attemptId,kind,mode,repoPath,baseRef,sharedPath}){
-    const initial=snapshot(principal,taskSessionId);
+    const initial=await snapshot(principal,taskSessionId);
     const workspaceId=workspaceIdFor(principal,taskSessionId);
     if(initial.workspace){
       if(mode!==undefined&&mode!==initial.workspace.mode)throw err("full_workspace_mode_conflict");
@@ -107,7 +107,7 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
     }else throw err("full_invalid_workspace_kind");
     const claims=await claimsFor(binding);
     return withAdmission(principal,taskSessionId,attemptId,claims,async()=>{
-      const current=snapshot(principal,taskSessionId);
+      const current=await snapshot(principal,taskSessionId);
       if(current.workspace){
         if(current.workspace.mode!==binding.mode||current.workspace.workspaceKind!==binding.workspaceKind||
           (binding.rootRef&&!samePath(current.workspace.rootRef,binding.rootRef)))throw err("full_workspace_intent_mismatch");
@@ -115,10 +115,10 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
       }
       if(binding.mode==="isolated"&&kind==="git")await git.assertOwnedFresh(binding);
       if(kind==="artifact")await artifacts.assertFresh(binding);
-      const saved=persist(principal,taskSessionId,current.session.revision,binding);
+      const saved=await persist(principal,taskSessionId,current.session.revision,binding);
       // Do not start side effects until the exact intent is acknowledged.
       if(saved.acknowledged!==true)throw err("full_workspace_intent_unsaved");
-      return provision(principal,taskSessionId,snapshot(principal,taskSessionId));
+      return provision(principal,taskSessionId,await snapshot(principal,taskSessionId));
     });
   }
 
@@ -135,23 +135,23 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
       // Preserve the exact pending intent; no fallback to main and no cleanup.
       // If CAS conflicts or disk is full, the old durable pending state remains.
       if(binding.state!=="ready"){
-        try{persist(principal,taskSessionId,view.session.revision,{...binding,state:"failed"});}catch{}
+        try{await persist(principal,taskSessionId,view.session.revision,{...binding,state:"failed"});}catch{}
       }
       throw error;
     }
     if(binding.state!=="ready"){
-      const saved=persist(principal,taskSessionId,view.session.revision,{...binding,state:"ready"});
+      const saved=await persist(principal,taskSessionId,view.session.revision,{...binding,state:"ready"});
       if(saved.acknowledged!==true)throw err("full_workspace_binding_unsaved");
     }
     return {binding:{...binding,state:"ready"},attribution:scope(binding),resumed:result.resumed===true};
   }
 
   async function resume({principal,taskSessionId,attemptId}){
-    const initial=snapshot(principal,taskSessionId),binding=initial.workspace;
+    const initial=await snapshot(principal,taskSessionId),binding=initial.workspace;
     if(!binding)throw err("full_workspace_intent_required");
     const claims=await claimsFor(binding);
     return withAdmission(principal,taskSessionId,attemptId,claims,async()=>{
-      const current=snapshot(principal,taskSessionId);
+      const current=await snapshot(principal,taskSessionId);
       if(current.workspace?.workspaceId!==binding.workspaceId)throw err("full_workspace_intent_mismatch");
       return provision(principal,taskSessionId,current);
     });
@@ -159,13 +159,13 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
 
   async function cleanup({principal,taskSessionId,attemptId,confirmed}){
     if(confirmed!==true)throw err("full_workspace_cleanup_confirmation_required");
-    const initial=snapshot(principal,taskSessionId),binding=initial.workspace;
+    const initial=await snapshot(principal,taskSessionId),binding=initial.workspace;
     if(!binding||binding.workspaceKind!=="git"||binding.mode!=="isolated")throw err("full_workspace_cleanup_blocked");
-    const inactive=()=>{
-      const v=snapshot(principal,taskSessionId);
+    const inactive=async()=>{
+      const v=await snapshot(principal,taskSessionId);
       return ["completed","cancelled"].includes(v.session.status)&&v.jobSummary.unresolved===0&&v.claimSummary.unresolved===0&&v.workspace?.workspaceId===binding.workspaceId;
     };
-    if(!inactive())throw err("full_workspace_cleanup_blocked");
+    if(!await inactive())throw err("full_workspace_cleanup_blocked");
     // A closed task cannot accept new durable claims in the session store.
     // Cleanup therefore needs a separately authorized Core maintenance
     // admission owner, not a new claim attributed to the closed task.

@@ -18,6 +18,13 @@ test("public Full contract rejects authority, unsupported effects and observed e
   for(const request of [
     {operation:"full.invoke",input:{}},
     {operation:"fs.write",input:{}},
+    {operation:"full.internal.workspace.set",input:{}},
+    {operation:"full.workspace.ensure",input:{taskSessionId:"task",kind:"git",repoPath:"/repo"}},
+    {operation:"full.workspace.ensure",input:{taskSessionId:"task",kind:"git",mode:"isolated",repoPath:"/repo"}},
+    {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:"../file"}},
+    {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:".git/config"}},
+    {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:"C:/file"}},
+    {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:"NUL.txt"}},
     {operation:"full.session.ensure",input:{intent:"create",idempotencyKey:"new",verifiedBinding:{}}},
     {operation:"full.session.list",input:{principal:owner}},
     {operation:"full.task.checkpoint",input:{taskSessionId:"task",expectedRevision:1,facts:{evidence:[]}}},
@@ -55,6 +62,7 @@ test("supervised session provider isolates accounts, applies CAS and preserves d
   const input={intent:"create",idempotencyKey:"first",title:"Same title"};
   const first=await call("full.session.ensure",input),id=first.session.taskSessionId;
   assert.equal((await call("full.session.ensure",input)).session.taskSessionId,id);
+  assert.equal((await runtime.dispatch(make("full.workspace.ensure",{taskSessionId:id,kind:"research"}))).ok,false);
   const second=await call("full.session.ensure",{...input,idempotencyKey:"second"});
   assert.notEqual(second.session.taskSessionId,id);
   assert.equal((await call("full.session.ensure",{...input,intent:"ensure",idempotencyKey:"ambiguous"})).disposition,"choose-session");

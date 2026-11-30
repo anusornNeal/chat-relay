@@ -1,5 +1,5 @@
 import {FullContractError,FULL_API_VERSION} from "../../../full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_FULL_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,WORKSPACE_BROKER_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
 import {openSessionStore} from "../session/store.mjs";
 import {createTaskRuntime} from "../tasks/runtime.mjs";
 
@@ -23,7 +23,7 @@ export function createSessionProvider(){
     runtime=createTaskRuntime({store});
   }
   function close(){const previous=store;store=null;runtime=null;previous?.close();}
-  const operations=Object.fromEntries(REMOTE_FULL_OPERATIONS.map(operation=>[operation,{capability:"full.sessions",available,handler:async(payload,context)=>{
+  const operations=Object.fromEntries(REMOTE_SESSION_OPERATIONS.map(operation=>[operation,{capability:"full.sessions",available,handler:async(payload,context)=>{
     require(available(),"full_unavailable");
     const call=parseAuthorizedFullInvocation(payload,agentId);
     require(call.operation===operation&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
@@ -42,6 +42,25 @@ export function createSessionProvider(){
       default:throw new FullContractError("full_capability_unavailable");
     }
   }}]));
+  // Private inherited-IPC surface. Only Core can supply the binding; public
+  // request parsing deliberately excludes these operation names.
+  for(const operation of WORKSPACE_BROKER_OPERATIONS)operations[operation]={
+    capability:"full.workspace.readonly",available,handler:async(payload,context)=>{
+      require(available(),"full_unavailable");
+      const call=parseAuthorizedFullInvocation(payload?.invocation,agentId);
+      require(REMOTE_WORKSPACE_OPERATIONS.includes(call.operation)&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
+      require(!context.signal.aborted,"full_cancelled_before_start");
+      const args={principal:call.principal,taskSessionId:call.input.taskSessionId};
+      if(operation==="full.internal.workspace.snapshot"){
+        const view=store.snapshot({...args,consumerId:"workspace-broker"});
+        return {session:{revision:view.session.revision,status:view.session.status},workspace:view.workspace};
+      }
+      require(call.operation==="full.workspace.ensure","full_unauthorized");
+      const binding=payload.binding;
+      require(binding?.taskSessionId===args.taskSessionId&&binding.workspaceKind===call.input.kind&&binding.mode===(call.input.mode??"none"),"full_invalid_workspace_binding");
+      return store.setWorkspace({...args,expectedRevision:payload.expectedRevision,binding});
+    }
+  };
   return Object.freeze({initialize,close,available,operations,
     health(){return {available:true,ownerEpoch:epoch,providers:available()?["sessions"]:[]};},
     // GUI remains unavailable for production activation until memory and
