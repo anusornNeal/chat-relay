@@ -49,7 +49,7 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
     assert(victim,"full_intelligence_capacity");
     engines.delete(victim[0]);await victim[1].service?.close();
   }
-  async function run(call,{workspaceId,verifiedRoot,signal}){
+  async function run(call,{workspaceId,verifiedRoot,signal,verificationPaths}){
     assert(!closing&&!signal?.aborted,"full_cancelled_before_start");
     const {operation,input,principal}=call;
     const taskSessionId=input.taskSessionId;
@@ -104,6 +104,14 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
         const result=await service.refresh({force:true,signal:signal?AbortSignal.any([signal,budget]):budget});
         const view=service.capture();
         if(!entry.baseline&&view.files.revision&&result.files?.published)entry.baseline=baselineOf(view);
+        if(verificationPaths){
+          assert(result.published&&view.files.revision?.coverage==="complete"&&view.files.state==="current","full_verification_revision_unavailable");
+          const inputs=verificationPaths.map(key=>{
+            const file=view.files.files.find(f=>f.path===key);
+            assert(file,"full_verification_input_unavailable");return {key,fingerprint:file.fingerprint};
+          });
+          return {revision:view.files.revision,inputs};
+        }
         return observed({...result,baselineRevision:entry.baseline?.files.revision??null});
       }
       if(operation==="full.intelligence.context"){

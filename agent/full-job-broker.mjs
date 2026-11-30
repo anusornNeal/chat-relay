@@ -1,14 +1,14 @@
 import {createHash,randomUUID} from "node:crypto";
 import {FullContractError} from "../packages/full-contracts/index.mjs";
 import {JOB_BROKER_OPERATION} from "../packages/full-contracts/remote-session.mjs";
-import {createNativeJobProvider} from "./full-native-job.mjs";
+import {createNativeJobProvider,verificationEnvironment} from "./full-native-job.mjs";
 import {validateCommand} from "./terminal-manager.mjs";
 
 export const AGENT_EFFECT_KEY="effects:agent";
 const fail=code=>new FullContractError(code);
 const check=(v,code)=>{if(!v)throw fail(code);};
 const hash=v=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
-const publicJob=job=>{const {requestFingerprint,...result}=job;return result;};
+const publicJob=job=>{const {requestFingerprint,verification,...result}=job;return {...result,...(verification?{verification:{checkId:verification.check.checkId,revision:verification.revision,observationState:verification.observationState}}:{})};};
 const unknown=error=>["full_outcome_unknown","full_settlement_unknown","full_unavailable","full_control_queue_full"].includes(error?.code);
 const sameOwner=(a,b)=>a.accountId===b.accountId&&a.agentId===b.agentId&&a.taskSessionId===b.taskSessionId;
 const waitBounded=async(promise,ms)=>{
@@ -27,7 +27,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
   const admission=scheduler.fullAdmission,active=new Map(),attempts=new Map(),starts=new Map(),retained=new Map();
   let closing=false,stuck=false;
   const scope=(principal,taskSessionId)=>({accountId:principal.accountId,agentId:principal.agentId,taskSessionId});
-  const rpc=(invocation,kind,jobId,fields={})=>host.request(JOB_BROKER_OPERATION,{invocation,kind,jobId,...fields},{taskSessionId:invocation.input.taskSessionId,timeoutMs:8000,waitForSettlement:true});
+  const rpc=(invocation,kind,jobId,fields={})=>host.request(JOB_BROKER_OPERATION,{invocation,kind,jobId,...fields},{taskSessionId:invocation.input.taskSessionId,timeoutMs:invocation.input.verificationCheckId?16000:8000,waitForSettlement:true});
   function prune(){
     for(const [id,value] of retained)if(Date.now()>=value.until)retained.delete(id);
     while(retained.size>16)retained.delete(retained.keys().next().value);
@@ -66,7 +66,18 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     await refresh(entry);
     const reason=entry.proof.reason;
     const event=reason==="exited"?sequence(entry,"exited",{exitCode:entry.proof.exitCode}):sequence(entry,"cancelled",{stopConfirmed:true,stopReason:reason});
-    const result=await rpc(entry.invocation,"finish",entry.jobId,{event});
+    // Containment is already proved; an unavailable/revoked workspace
+    // observation cannot turn a stopped process into an unresolved one.
+    let verifiedRoot=null;
+    if(entry.job.verification&&!entry.knownAbsent){
+      try{
+        const parsed={input:entry.invocation.input,principal:entry.invocation.principal,operation:entry.invocation.operation};
+        const binding=await workspaceFor(entry.invocation,parsed);
+        const root=await verifyWorkspace(binding);
+        if(root===entry.root)verifiedRoot=root;
+      }catch{}
+    }
+    const result=await rpc(entry.invocation,"finish",entry.jobId,{event,verifiedRoot,environment:verificationEnvironment(artifact.artifactId)});
     if(!result.acknowledged||!result.released)return false;
     entry.job=result.job;return true;
   };
@@ -125,7 +136,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       check(!closing&&!legacyBusy(),"full_legacy_effect_active");
       let saved;
       try{
-        saved=await rpc(invocation,"reserve",jobId,{workspaceId:binding.workspaceId,attemptId,requestFingerprint,claims:lease.snapshot().claims});
+        saved=await rpc(invocation,"reserve",jobId,{workspaceId:binding.workspaceId,attemptId,requestFingerprint,claims:lease.snapshot().claims,...(input.verificationCheckId?{verifiedRoot:root,environment:verificationEnvironment(artifact.artifactId)}:{})});
       }catch(error){
         // A transport loss can hide a committed reservation. No process is
         // launched; do not give away the possibly durable claim.
@@ -135,7 +146,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       check(saved.acknowledged===true,"full_job_intent_unsaved");
       if(saved.disposition==="retry")return {disposition:"retry",job:publicJob(saved.job)};
       lease.retain(jobId);
-      const entry={owner,attemptId,jobId,invocation,lease,job:saved.job,native:null,proof:null,tail:Promise.resolve(),done:null,knownAbsent:false};
+      const entry={owner,attemptId,jobId,invocation,lease,root,job:saved.job,native:null,proof:null,tail:Promise.resolve(),done:null,knownAbsent:false};
       active.set(jobId,entry);attempts.set(attemptId,entry);
       try{
         if(closing)throw fail("full_cancelled_before_start");
@@ -155,7 +166,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     const owner=scope(principal,input.taskSessionId);
     if(operation==="full.job.start"){
       const jobId="job-"+hash([owner.accountId,owner.agentId,owner.taskSessionId,input.idempotencyKey]).slice(0,48);
-      const fingerprint=hash([input.command,input.timeoutMs]);
+      const fingerprint=hash([input.command,input.timeoutMs,...(input.verificationCheckId?[input.verificationCheckId]:[])]);
       const existing=starts.get(jobId);
       if(existing){check(existing.fingerprint===fingerprint,"full_idempotency_conflict");return existing.promise;}
       const promise=Promise.resolve().then(()=>start(invocation,parsed,jobId,fingerprint));

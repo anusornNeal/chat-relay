@@ -27,24 +27,30 @@ const descriptors={
   "full.intelligence.impact":{fields:["taskSessionId","baseGeneration","proposedPaths","proposedSymbolIds","mandatoryChecks"],session:true},
   "full.intelligence.context":{fields:["taskSessionId","consumerId","phase","query","budgetBytes","requirements","learn","cursor","refresh"],session:true},
   "full.intelligence.acknowledge":{fields:["taskSessionId","consumerId","deliveryId"],session:true},
-  "full.job.start":{fields:["taskSessionId","idempotencyKey","command","timeoutMs"],session:true,terminal:true,write:true},
+  "full.job.start":{fields:["taskSessionId","idempotencyKey","command","timeoutMs","verificationCheckId"],session:true,terminal:true,write:true},
   "full.job.status":{fields:["taskSessionId","jobId"],session:true},
   "full.job.read":{fields:["taskSessionId","jobId","afterSeq"],session:true,terminal:true},
   "full.job.cancel":{fields:["taskSessionId","jobId"],session:true,terminal:true,write:true},
-  "full.job.reconcile":{fields:["taskSessionId","jobId"],session:true,terminal:true,write:true}
+  "full.job.reconcile":{fields:["taskSessionId","jobId"],session:true,terminal:true,write:true},
+  "full.verification.plan":{fields:["taskSessionId","expectedRevision","requirements","checks","risk","knownImplementationComplete","staticReviewComplete"],session:true,write:true},
+  "full.verification.record":{fields:["taskSessionId","expectedRevision","jobId"],session:true,write:true},
+  "full.verification.assess":{fields:["taskSessionId"],session:true},
+  "full.diagnostics.snapshot":{fields:["taskSessionId","cursor"],session:true}
 };
 export const REMOTE_FULL_OPERATIONS=Object.freeze(Object.keys(descriptors));
 export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.session.")||op.startsWith("full.task.")));
 export const REMOTE_WORKSPACE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.workspace.")));
 export const REMOTE_INTELLIGENCE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.intelligence.")));
 export const REMOTE_JOB_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.job.")));
+export const VERIFICATION_ASSESS_OPERATION="full.internal.verification.assess";
+export const DIAGNOSTICS_OPERATION="full.diagnostics.snapshot";
 export const JOB_BROKER_OPERATION="full.internal.jobs.run";
 export const RESOURCE_HEALTH_OPERATION="full.internal.resources.health";
 export const INTELLIGENCE_BROKER_OPERATION="full.internal.intelligence.run";
 export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace.snapshot","full.internal.workspace.set"]);
 export const EDIT_BROKER_OPERATION="full.internal.workspace.edit";
 export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.jobs"]);
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.jobs","full.verification","full.diagnostics"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
  * an evidence producer, an arbitrary absolute read target or host capability. */
@@ -106,8 +112,25 @@ export function parseRemoteFullRequest(value){
   if(operation==="full.intelligence.context"||operation==="full.intelligence.acknowledge")require(id(input.consumerId),"full_invalid_identifier");
   if(operation==="full.intelligence.context")require(input.budgetBytes===undefined||Number.isSafeInteger(input.budgetBytes)&&input.budgetBytes>=4096&&input.budgetBytes<=32000,"full_context_invalid_budget_or_query");
   if(operation==="full.intelligence.acknowledge")require(id(input.deliveryId),"full_invalid_identifier");
+  if(operation==="full.verification.plan"||operation==="full.verification.record")require(Number.isSafeInteger(input.expectedRevision)&&input.expectedRevision>=1,"full_revision_required");
+  if(operation==="full.verification.plan"){
+    require(Array.isArray(input.requirements)&&input.requirements.length>=1&&input.requirements.length<=16&&input.requirements.every(r=>exact(r,["requirementId","title"])&&id(r.requirementId)&&typeof r.title==="string"&&r.title.trim()&&r.title.length<=256),"full_invalid_verification_plan");
+    require(Array.isArray(input.checks)&&input.checks.length>=1&&input.checks.length<=8,"full_invalid_verification_plan");
+    for(const c of input.checks){
+      require(exact(c,["checkId","title","requirementIds","mandatory","command","timeoutMs","paths"])&&id(c.checkId)&&typeof c.title==="string"&&c.title.trim()&&c.title.length<=128&&Array.isArray(c.requirementIds)&&c.requirementIds.length>=1&&c.requirementIds.length<=8&&c.requirementIds.every(id)&&typeof c.mandatory==="boolean","full_invalid_verification_check");
+      require(typeof c.command==="string"&&c.command.trim()&&c.command.length<=4000&&!c.command.includes("\u0000"),"full_invalid_job_request");
+      require(c.timeoutMs===undefined||Number.isSafeInteger(c.timeoutMs)&&c.timeoutMs>=1000&&c.timeoutMs<=1800000,"full_invalid_timeout");
+      require(Array.isArray(c.paths)&&c.paths.length>=1&&c.paths.length<=6&&c.paths.every(p=>relativePath(p)&&p.length<=100)&&new Set(c.paths.map(p=>p.toLowerCase())).size===c.paths.length,"full_verification_input_limit");
+    }
+    require(new Set(input.checks.flatMap(c=>c.paths)).size<=12,"full_verification_input_limit");
+    require(input.risk===undefined||["trivial","low","normal","high"].includes(input.risk),"full_invalid_verification_plan");
+    require(["knownImplementationComplete","staticReviewComplete"].every(k=>input[k]===undefined||typeof input[k]==="boolean"),"full_invalid_verification_plan");
+  }
+  if(operation==="full.verification.record")require(id(input.jobId),"full_invalid_job");
+  if(operation===DIAGNOSTICS_OPERATION&&input.cursor!==undefined)require(exact(input.cursor,["epoch","sequence","sourceGaps"])&&id(input.cursor.epoch)&&Number.isSafeInteger(input.cursor.sequence)&&input.cursor.sequence>=0&&Number.isSafeInteger(input.cursor.sourceGaps)&&input.cursor.sourceGaps>=0,"full_invalid_cursor");
   if(operation==="full.job.start"){
     require(id(input.idempotencyKey)&&typeof input.command==="string"&&input.command.trim().length>0&&input.command.length<=4000&&!input.command.includes("\u0000"),"full_invalid_job_request");
+    require(input.verificationCheckId===undefined||id(input.verificationCheckId),"full_invalid_verification_check");
     input.timeoutMs=input.timeoutMs===undefined?120000:input.timeoutMs;
     require(Number.isSafeInteger(input.timeoutMs)&&input.timeoutMs>=1000&&input.timeoutMs<=1800000,"full_invalid_timeout");
   }else if(REMOTE_JOB_OPERATIONS.includes(operation)){

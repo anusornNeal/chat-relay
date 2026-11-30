@@ -1,5 +1,6 @@
 import {performance} from "node:perf_hooks";
 import {randomUUID} from "node:crypto";
+import {REMOTE_FULL_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
 
 const ID=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const TYPES=new Set(["tool.accepted","tool.completed","job.changed","activity.progress"]);
@@ -8,7 +9,7 @@ const ACTIONS=new Set(["ping","fs.stat","fs.list","fs.read","fs.readMany","fs.ba
 const id=value=>typeof value==="string"&&ID.test(value);
 const duration=value=>Number.isFinite(value)&&value>=0&&value<=86400000?value:null;
 const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
-const knownAction=value=>ACTIONS.has(value)?value:typeof value==="string"&&value.startsWith("full.")?"full.operation":"other";
+const knownAction=value=>ACTIONS.has(value)||REMOTE_FULL_OPERATIONS.includes(value)?value:typeof value==="string"&&value.startsWith("full.")?"full.operation":"other";
 const assert=(condition,code)=>{if(!condition)throw new Error(code);};
 const scopeMatches=(a,b)=>a?.accountId===b.accountId&&a?.agentId===b.agentId&&a?.taskSessionId===b.taskSessionId;
 function timing(value,source="core-wall-clock-reported"){
@@ -83,7 +84,7 @@ export function createDiagnostics({scope,capacity=256,retentionMs=900000,clock=(
     const result={type:event.type,requestId:event.requestId,producerEpoch:event.producerEpoch,sourceSequence:event.sequence,action:knownAction(event.action)};
     for(const key of ["activityId","toolCallId","jobId"])if(id(event[key]))result[key]=event[key];
     if(typeof event.ok==="boolean")result.ok=event.ok;
-    if(event.type==="tool.completed")result.timing=timing(event);
+    if(event.type==="tool.completed")result.timing=REMOTE_FULL_OPERATIONS.includes(event.action)&&event.localMeasurement?.source==="monotonic-local"?timing({durationMs:event.localMeasurement.durationMs},"monotonic-local"):timing(event);
     if(mode!=="normal"){
       const numeric={requestBytes:count(event.requestBytes),responseBytes:count(event.responseBytes),queueDepth:count(event.queueDepth),active:count(event.active)};
       result.debug={mode,expiresAt,metrics:numeric};

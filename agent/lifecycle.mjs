@@ -38,6 +38,7 @@ const ALLOWED_WHILE_DRAINING = new Set([
   "full.job.read",
   "full.job.cancel",
   "full.job.reconcile",
+  "full.diagnostics.snapshot",
 ]);
 
 const ALLOWED_WHILE_FINALIZING = new Set([

@@ -1,4 +1,6 @@
 import { validateEvidence } from "../../../full-contracts/index.mjs";
+import { planVerification } from "../verification/index.mjs";
+import { eligiblePath } from "../intelligence/files/git-source.mjs";
 export class StoreError extends Error {
   constructor(code, message = code, details) { super(message); this.name="StoreError"; this.code=code; if(details!==undefined)this.details=details; }
 }
@@ -34,7 +36,7 @@ function relativePath(value) {
 export const EMPTY_FACTS=Object.freeze({requirements:[],decisions:[],changedFiles:[],outcomes:[],evidence:[],blockers:[],summary:"",nextSteps:[]});
 export function normalizeFacts(value,taskSessionId) {
   requireStore(value&&typeof value==="object"&&!Array.isArray(value),"full_invalid_checkpoint");
-  const allowed=[...Object.keys(EMPTY_FACTS),"taskRuntime"];
+  const allowed=[...Object.keys(EMPTY_FACTS),"taskRuntime","verificationPlan"];
   requireStore(Object.keys(value).every(key=>allowed.includes(key)),"full_invalid_checkpoint_field");
   const f={...EMPTY_FACTS,...value};
   requireStore(Array.isArray(f.changedFiles)&&f.changedFiles.length<=128&&Array.isArray(f.evidence)&&f.evidence.length<=32,"full_invalid_checkpoint");
@@ -47,8 +49,24 @@ export function normalizeFacts(value,taskSessionId) {
       return {...v,sourceRef:boundedText(v.sourceRef,2048)};
     })};
   if(f.taskRuntime!==undefined)result.taskRuntime=normalizeTaskRuntime(f.taskRuntime);
+  if(f.verificationPlan!==undefined)result.verificationPlan=normalizeVerificationPlan(f.verificationPlan);
   requireStore(Buffer.byteLength(JSON.stringify(result))<=24*1024,"full_checkpoint_too_large");
   return result;
+}
+// Only a trusted verification adapter can write this field. Commands are
+// represented by action fingerprints, never persisted as raw shell text.
+export function normalizeVerificationPlan(value){
+  requireStore(value?.version===1&&Array.isArray(value.requirements)&&value.requirements.length>=1&&value.requirements.length<=16&&Array.isArray(value.checks)&&value.checks.length>=1&&value.checks.length<=8,"full_invalid_verification_plan");
+  const requirements=value.requirements.map(r=>({requirementId:id(r.requirementId),title:boundedText(r.title,256)}));
+  const checks=value.checks.map(c=>{
+    requireStore(c.kind==="automated"&&typeof c.mandatory==="boolean"&&typeof c.actionRef==="string"&&/^sha256:[a-f0-9]{64}$/.test(c.actionRef)&&Array.isArray(c.paths)&&c.paths.length>=1&&c.paths.length<=6&&c.paths.every(p=>eligiblePath(p)&&p.length<=100&&relativePath(p)===p)&&new Set(c.paths.map(p=>p.toLowerCase())).size===c.paths.length,"full_invalid_verification_check");
+    requireStore(Array.isArray(c.requirementIds)&&c.requirementIds.length>=1&&c.requirementIds.length<=8,"full_invalid_verification_check");
+    return {checkId:id(c.checkId),kind:"automated",title:boundedText(c.title,128),requirementIds:[...new Set(c.requirementIds.map(id))],mandatory:c.mandatory,actionRef:c.actionRef,paths:[...c.paths].sort()};
+  });
+  requireStore(new Set(checks.map(c=>c.checkId)).size===checks.length&&new Set(checks.flatMap(c=>c.paths)).size<=12,"full_invalid_verification_plan");
+  const plan={version:1,requirements,checks,risk:value.risk,knownImplementationComplete:value.knownImplementationComplete===true,staticReviewComplete:value.staticReviewComplete===true};
+  try{planVerification({...plan,mandatoryChecks:checks.filter(c=>c.mandatory),recommendedChecks:checks.filter(c=>!c.mandatory)});}catch{throw new StoreError("full_invalid_verification_plan");}
+  return plan;
 }
 // Versioned task-runtime state is an allowlisted part of the same facts
 // checkpoint, not an independent database or opaque serialized blob.

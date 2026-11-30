@@ -5,8 +5,9 @@ import {randomUUID,createHash} from "node:crypto";
 import {pathToFileURL} from "node:url";
 import {FullContractError} from "../packages/full-contracts/index.mjs";
 import {canonicalFileResource} from "./full-resources.mjs";
-import {ISOLATION_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,RESOURCE_HEALTH_OPERATION,EDIT_BROKER_OPERATION} from "../packages/full-contracts/remote-session.mjs";
+import {ISOLATION_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,RESOURCE_HEALTH_OPERATION,EDIT_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION} from "../packages/full-contracts/remote-session.mjs";
 import {createRemoteJobBroker,AGENT_EFFECT_KEY} from "./full-job-broker.mjs";
+import {verificationEnvironment} from "./full-native-job.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const within=(root,target)=>{
@@ -25,6 +26,7 @@ const MAX_READ_BYTES=8192;
 export async function createRemoteWorkspaceBroker({host,artifact,git,roots,scheduler,files,terminalEnabled=false,legacyBusy=()=>false}){
   const scopedEdits=artifact.capabilities.includes("full.workspace.edit")&&host.operations.includes(EDIT_BROKER_OPERATION)&&typeof files?.editMany==="function";
   let scopedWriteStarts=0;
+  const verification=artifact.capabilities.includes("full.verification")&&["full.verification.plan","full.verification.record",VERIFICATION_ASSESS_OPERATION].every(op=>host.operations.includes(op));
   const intelligence=artifact.capabilities.includes("full.intelligence")&&host.operations.includes(INTELLIGENCE_BROKER_OPERATION);
   const isolation=terminalEnabled===true&&artifact.capabilities.includes("full.workspace.isolated")&&host.operations.includes(ISOLATION_BROKER_OPERATION)&&["planOwned","assertOwnedFresh","provisionOwned","inspectOwned"].every(key=>typeof git?.[key]==="function");
   require(typeof git?.planShared==="function"&&typeof roots==="function"&&scheduler?.fullAdmission,"full_capability_unavailable");
@@ -94,8 +96,8 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
       const result=await service.ensure({...input,principal,attemptId});
       return {...result,binding:visibleBinding(result.binding),readOnly:!scopedEdits||result.binding.workspaceKind!=="git"};
     }
-    const isIntelligence=REMOTE_INTELLIGENCE_OPERATIONS.includes(operation),isEdit=operation==="full.workspace.edit";
-    require(operation==="full.workspace.read"||isEdit&&scopedEdits||isIntelligence&&intelligence,"full_capability_unavailable");
+    const isIntelligence=REMOTE_INTELLIGENCE_OPERATIONS.includes(operation),isEdit=operation==="full.workspace.edit",isAssess=operation==="full.verification.assess";
+    require(operation==="full.workspace.read"||isEdit&&scopedEdits||isIntelligence&&intelligence||isAssess&&verification,"full_capability_unavailable");
     const {workspace:binding}=await snapshot();
     require(binding?.state==="ready","full_workspace_not_ready");
     const code=binding.workspaceKind==="git";
@@ -113,8 +115,8 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
         const result=await files.editMany(operations,root,{strictPaths:true});
         return {...result,workspaceId:current.workspaceId,provenance:"core-scoped-file-edit",requiresIntelligenceRefresh:result.succeeded>0,atomicity:"per-file"};
       }
-      if(isIntelligence){
-        try{return await host.request(INTELLIGENCE_BROKER_OPERATION,{invocation,workspaceId:current.workspaceId,verifiedRoot:root},{taskSessionId,timeoutMs:12000,waitForSettlement:true});}
+      if(isIntelligence||isAssess){
+        try{return await host.request(isAssess?VERIFICATION_ASSESS_OPERATION:INTELLIGENCE_BROKER_OPERATION,{invocation,workspaceId:current.workspaceId,verifiedRoot:root,...(isAssess?{environment:verificationEnvironment(artifact.artifactId)}:{})},{taskSessionId,timeoutMs:12000,waitForSettlement:true});}
         catch(error){if(error.code==="full_settlement_unknown")lease.quarantine();throw error;}
       }
       const requested=path.join(root,...input.relativePath.split("/"));
@@ -151,5 +153,5 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     scopedWriteStarts++;
     try{return await dispatchOperation(invocation,parsed);}finally{scopedWriteStarts--;}
   }
-  return Object.freeze({dispatch,close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(isolation?["full.workspace.isolated"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence"]:[]),...(jobs?["full.jobs"]:[])]});
+  return Object.freeze({dispatch,close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(isolation?["full.workspace.isolated"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence"]:[]),...(verification?["full.verification"]:[]),...(jobs?["full.jobs"]:[])]});
 }

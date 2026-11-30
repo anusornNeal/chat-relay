@@ -9,7 +9,10 @@ integrated candidate, `remote --full --headless` supports explicitly configured
 verified artifacts, authenticated session/task metadata, isolated Git provisioning,
 bounded workspace reads, exact file edits and observed code intelligence/context.
 Windows native terminal jobs use an authenticated, durable job journal and a
-verified Job Object provider. Unsupported providers and GUI activation fail
+verified Job Object provider. Declared verification plans bind checks to actual
+job identity, observed revision and relevant input fingerprints; authenticated
+diagnostics combine scoped durable state with bounded disposable activity.
+Unsupported providers and GUI activation fail
 closed; REL-60 owns trusted effect adapters. Arbitrary shell commands are not
 filesystem-sandboxed: their agent-wide exclusive effect claim serializes Full
 workspace operations and blocks known conflicting legacy effects.

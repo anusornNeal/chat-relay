@@ -21,6 +21,7 @@ function essentials(task,requirements){
   rows.push(item("task-state",{taskSessionId:s.taskSessionId??s.id,status:s.status,phase:task.taskRuntime?.phase??null,revision:s.revision,unresolvedJobs:task.jobSummary?.unresolved??null,qaStatus:task.qaStatus??"not-assessed"},{kind:"session-projection",revision:s.revision},true));
   if(task.workspace)rows.push(item("workspace",{workspaceId:task.workspace.workspaceId,mode:task.workspace.mode,state:task.workspace.state,workspaceKind:task.workspace.workspaceKind,baseCommit:task.workspace.baseCommit??null},{kind:"durable-workspace-binding",revision:s.revision},true));
   else rows.push(item("workspace-unavailable","No workspace binding observed",{kind:"session-projection",revision:s.revision},true));
+  if(f.verificationPlan)rows.push(item("verification-plan",f.verificationPlan,{kind:"declared-verification-plan",revision:s.revision,authority:false},true));
   for(const e of array(f.evidence,32))rows.push(item("observed-evidence",e,{kind:"recorded-evidence",revision:e.revision,freshness:"requires-verification"},true,e.evidenceId));
   for(const j of array(task.observedJobOutcomes,32))rows.push(item("job-outcome",j,{kind:"durable-job-projection",revision:s.revision},true,j.jobId));
   return rows;

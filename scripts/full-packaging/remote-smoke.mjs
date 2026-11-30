@@ -50,10 +50,11 @@ try{
   await fs.writeFile(path.join(allowed,".gitignore"),".workspace/\nshared/\n");
   await fs.writeFile(path.join(allowed,"src.ts"),"export function relayValue(){ return 1; }\n");
   await fs.writeFile(path.join(allowed,"src.test.ts"),"import {relayValue} from './src';\nrelayValue();\n");
+  await fs.writeFile(path.join(allowed,"src.verify.test.mjs"),"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {relayValue} from './src.ts';\ntest('returns required value',()=>assert.equal(relayValue(),2));\n");
   const git=(...args)=>execFileSync("git",["-C",allowed,...args],{stdio:"ignore",windowsHide:true});
   git("init","-b","main");
   git("config","core.autocrlf","false");
-  git("add","fixture.txt",".gitignore","src.ts","src.test.ts");
+  git("add","fixture.txt",".gitignore","src.ts","src.test.ts","src.verify.test.mjs");
   git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","fixture");
   const shared=path.join(allowed,"shared");
   git("worktree","add","-b","shared",shared);
@@ -93,7 +94,7 @@ try{
     const r=await direct(owner,{action:"agent.config"});
     if(!r.ok)return null;
     const caps=r.data.payload?.protocol?.capabilities??[];
-    const missing=["full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence",...(raw.capabilities.includes("full.jobs")?["full.jobs"]:[])].filter(cap=>!caps.includes(cap));
+    const missing=["full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.verification","full.diagnostics",...(raw.capabilities.includes("full.jobs")?["full.jobs"]:[])].filter(cap=>!caps.includes(cap));
     if(missing.length)throw new Error("missing capabilities: "+missing.join(", "));
     return r.data.payload;
   };
@@ -232,7 +233,9 @@ try{
   assert.equal(ownMcp.error,false,JSON.stringify(ownMcp));assert.equal(ownMcp.payload.payload.result.session.taskSessionId,id);
   assert.equal((await mcp(reader.token,"full.session.snapshot",{taskSessionId:id})).error,true);
   console.log("PASS MCP full_session uses authenticated Worker principal");
-  let durableJobId=null,runningJobId=null;
+  const getRevision=async()=>(await call(owner,"full.session.snapshot",{taskSessionId:isolatedId})).session.revision;
+  const diagnosticsInput={taskSessionId:isolatedId};
+  let verificationEvidenceId=null,diagnosticsCursor=null,durableJobId=null,runningJobId=null;
   if(raw.capabilities.includes("full.jobs")){
     const command={taskSessionId:isolatedId,idempotencyKey:"native-exit",command:"Write-Output 'native-fixture'; [IO.File]::WriteAllText((Join-Path (Get-Location) 'job-marker.txt'),'owned'); exit 7",timeoutMs:10000};
     const started=await call(owner,"full.job.start",command);
@@ -252,6 +255,88 @@ try{
     await denied(reader.token,"full.job.status",jobInput);
     await denied(reader.token,"full.job.read",jobInput);
     await denied(reader.token,"full.job.cancel",jobInput);
+    // First product demo: explicit criteria, real isolated implementation,
+    // native execution of an actual node:test assertion and durable evidence.
+    const taskSessionId=isolatedId;
+    const checkCommand="node --test src.verify.test.mjs; exit $LASTEXITCODE";
+    const mutationCommand="Set-Content -Path scoped.txt -Value 'changed-during-check' -NoNewline; exit 0";
+    const planInput={taskSessionId,requirements:[{requirementId:"value",title:"relayValue returns 2"}],
+      checks:[{checkId:"unit",title:"Actual Node unit test",requirementIds:["value"],mandatory:true,command:checkCommand,timeoutMs:15000,paths:["src.ts","src.verify.test.mjs"]},
+        {checkId:"mutation",title:"Input stability negative case",requirementIds:["value"],mandatory:false,command:mutationCommand,timeoutMs:10000,paths:["scoped.txt"]}],
+      risk:"normal",knownImplementationComplete:true,staticReviewComplete:false};
+    const planBlocked=await call(owner,"full.verification.plan",{...planInput,expectedRevision:await getRevision()});
+    assert.equal(planBlocked.eligibleForExecution,false);
+    const jobCheck={taskSessionId,verificationCheckId:"unit",command:checkCommand,timeoutMs:15000};
+    await denied(owner,"full.job.start",{...jobCheck,idempotencyKey:"unreviewed-check"});
+    const planned=await call(owner,"full.verification.plan",{...planInput,staticReviewComplete:true,expectedRevision:await getRevision()});
+    assert.equal(planned.eligibleForExecution,true);
+    assert.ok(!JSON.stringify(planned).includes(checkCommand));
+    await denied(owner,"full.job.start",{...jobCheck,idempotencyKey:"wrong-check",command:"exit 0"});
+    await denied(owner,"full.verification.record",{taskSessionId,jobId:durableJobId,expectedRevision:await getRevision()});
+    await denied(owner,"full.verification.record",{taskSessionId,jobId:durableJobId,expectedRevision:await getRevision(),outcome:"pass"});
+    await denied(reader.token,"full.verification.assess",{taskSessionId});
+    await denied(reader.token,"full.verification.plan",{...planInput,expectedRevision:await getRevision()});
+    const assess=()=>call(owner,"full.verification.assess",{taskSessionId});
+    assert.equal((await assess()).checks.find(c=>c.checkId==="unit").status,"not-run");
+    const runCheck=async(key,options=jobCheck)=>{
+      const start=await call(owner,"full.job.start",{...options,idempotencyKey:key});
+      const target={taskSessionId,jobId:start.job.jobId};
+      const final=await waitFor("verification job "+key,async()=>{
+        const state=await call(owner,"full.job.status",target);
+        return state.job.state==="exited"&&!state.liveOwner?state:false;
+      });
+      return {target,final:final.job};
+    };
+    const record=async target=>call(owner,"full.verification.record",{...target,expectedRevision:await getRevision()});
+    const testPass=await runCheck("actual-test-pass");
+    assert.equal(testPass.final.exitCode,0,JSON.stringify(testPass));
+    assert.equal(testPass.final.verification.observationState,"stable");
+    assert.equal((await assess()).qaStatus,"not-passed");
+    const passed=await record(testPass.target);
+    assert.equal(passed.evidence.outcome,"pass");
+    verificationEvidenceId=passed.evidence.evidenceId;
+    assert.equal((await record(testPass.target)).disposition,"retry");
+    assert.equal((await assess()).qaStatus,"checks-passed");
+    const firstDiagnostic=await call(owner,"full.diagnostics.snapshot",diagnosticsInput);
+    assert.equal(firstDiagnostic.gates.recordedEvidence,1);
+    assert.equal(firstDiagnostic.gates.qaStatus,"not-assessed");
+    assert.ok(firstDiagnostic.activity.events.some(e=>e.action==="full.verification.record"&&e.timing.source==="monotonic-local"));
+    assert.equal(firstDiagnostic.live.activeReservations,0);
+    assert.ok(!JSON.stringify(firstDiagnostic).includes(checkCommand));
+    await denied(reader.token,"full.diagnostics.snapshot",diagnosticsInput);
+    await denied(reader.token,"full.verification.record",{...testPass.target,expectedRevision:await getRevision()});
+    const exactEdit=async(relativePath,oldText,newText)=>{
+      const result=await call(owner,"full.workspace.edit",{taskSessionId,operations:[{op:"edit",relativePath,edits:[{oldText,newText}]}]});
+      assert.equal(result.succeeded,1,JSON.stringify(result));
+    };
+    await exactEdit("scoped.txt","scoped","unrelated");
+    assert.equal((await assess()).checks.find(c=>c.checkId==="unit").status,"pass");
+    await exactEdit("src.ts","return 2","return 3");
+    assert.equal((await assess()).checks.find(c=>c.checkId==="unit").status,"stale");
+    const failure=await runCheck("actual-test-fail");
+    assert.notEqual(failure.final.exitCode,0);
+    assert.equal((await assess()).checks.find(c=>c.checkId==="unit").status,"unknown");
+    assert.equal((await record(failure.target)).evidence.outcome,"fail");
+    assert.equal((await assess()).checks.find(c=>c.checkId==="unit").status,"fail");
+    const mutating=await runCheck("actual-input-mutation",{taskSessionId,verificationCheckId:"mutation",command:mutationCommand,timeoutMs:10000});
+    assert.equal(mutating.final.exitCode,0);
+    assert.equal(mutating.final.verification.observationState,"changed");
+    assert.equal((await record(mutating.target)).evidence.outcome,"unknown");
+    await exactEdit("src.ts","return 3","return 2");
+    const recheck=await runCheck("actual-test-recheck");
+    assert.equal(recheck.final.exitCode,0);
+    const latestEvidence=await record(recheck.target);
+    verificationEvidenceId=latestEvidence.evidence.evidenceId;
+    const review=await assess();
+    assert.equal(review.qaStatus,"checks-passed");assert.equal(review.requirements[0].status,"checks-passed");
+    const resumedPack=(await call(owner,"full.intelligence.context",{...contextInput,consumerId:"demo-review"})).pack;
+    assert.ok(resumedPack.items.some(i=>i.kind==="verification-plan"));
+    assert.ok(resumedPack.items.some(i=>i.kind==="observed-evidence"&&i.content.evidenceId===verificationEvidenceId));
+    const nextDiagnostic=await call(owner,"full.diagnostics.snapshot",{...diagnosticsInput,cursor:firstDiagnostic.activity.cursor});
+    assert.ok(nextDiagnostic.activity.events.length>0);
+    assert.equal(nextDiagnostic.gates.recordedEvidence,4);
+    diagnosticsCursor=nextDiagnostic.activity.cursor;
+    console.log("PASS actual node:test implementation journey, declared check gate, durable pass/fail, selective stale/unknown evidence, scoped diagnostics and review context");
     const legacyJob=await direct(owner,{action:"terminal.start",command:"Start-Sleep -Seconds 15",cwd:allowed});
     assert.ok(legacyJob.data.payload?.sessionId,JSON.stringify(legacyJob));
     await denied(owner,"full.job.start",{...command,idempotencyKey:"legacy-conflict"});
@@ -263,6 +348,10 @@ try{
     });
     const long=await call(owner,"full.job.start",{taskSessionId:isolatedId,idempotencyKey:"native-cancel",command:"Start-Sleep -Seconds 20",timeoutMs:25000});
     runningJobId=long.job.jobId;
+    const liveDiagnostic=await call(owner,"full.diagnostics.snapshot",diagnosticsInput);
+    assert.ok(liveDiagnostic.live.activeReservations>=1);
+    assert.ok(liveDiagnostic.jobs.some(j=>j.jobId===runningJobId&&j.state==="running"));
+    assert.ok(liveDiagnostic.claimSummary.unresolved>=1);
     const deniedLegacy=await direct(owner,{action:"fs.write",path:path.join(allowed,"legacy-conflict.txt"),content:"bad"});
     assert.equal(deniedLegacy.data.payload?.ok,false,JSON.stringify(deniedLegacy));
     await assert.rejects(fs.access(path.join(allowed,"legacy-conflict.txt")));
@@ -304,6 +393,22 @@ try{
     assert.equal((await call(owner,"full.job.read",jobInput)).outputAvailable,false);
     const state=await call(owner,"full.session.snapshot",{taskSessionId:isolatedId});
     assert.equal(state.claimSummary.unresolved,0);assert.equal(state.jobSummary.unresolved,0);
+  }
+  if(verificationEvidenceId){
+    const resume=await call(owner,"full.session.ensure",{intent:"resume",taskSessionId:isolatedId,idempotencyKey:"demo-resume"});
+    assert.equal(resume.session.taskSessionId,isolatedId);
+    const verification=await call(owner,"full.verification.assess",{taskSessionId:isolatedId});
+    assert.equal(verification.qaStatus,"checks-passed");
+    assert.equal(verification.checks.find(c=>c.checkId==="unit").evidence[0].evidenceId,verificationEvidenceId);
+    const recoveredDiagnostic=await call(owner,"full.diagnostics.snapshot",{...diagnosticsInput,cursor:diagnosticsCursor});
+    assert.equal(recoveredDiagnostic.activity.gap,true);
+    assert.equal(recoveredDiagnostic.gates.recordedEvidence,4);
+    assert.equal(recoveredDiagnostic.claimSummary.unresolved,0);
+    assert.equal(recoveredDiagnostic.jobSummary.unresolved,0);
+    const resumed=(await call(owner,"full.intelligence.context",{...contextInput,consumerId:"demo-second-chat"})).pack;
+    assert.ok(resumed.items.some(i=>i.kind==="verification-plan"));
+    assert.ok(resumed.items.some(i=>i.kind==="observed-evidence"&&i.content.evidenceId===verificationEvidenceId));
+    console.log("PASS first-demo resume: persisted plan/evidence and scoped diagnostics after actual runner restart");
   }
   console.log("PASS real CLI restart, verified cache reactivation, durable SQLite, jobs and workspace continuity");
   console.log(JSON.stringify({ok:true,node:process.version,schema:raw.schema.writeVersion,artifactVersion:raw.version,fixtureTrust:true}));

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import {spawn} from "node:child_process";
+import {createHash} from "node:crypto";
 import {StringDecoder} from "node:string_decoder";
 import {FullContractError} from "../packages/full-contracts/index.mjs";
 import {validateCommand} from "./terminal-manager.mjs";
@@ -13,6 +14,14 @@ const nativeEnvironment=()=>Object.fromEntries(Object.entries(process.env).filte
   // Preserve normal developer environment (including SDK/tool paths).
   return !/^(?:RELAY_|AGENT_|CHAT_RELAY_|NODE_CHANNEL_|OPENAI_APPS_|TEST_ADMIN_TOKEN$|CALLER_TOKEN$|ADMIN_TOKEN$)/i.test(key);
 }));
+// Stable selected toolchain environment identity, not a claim of a complete
+// machine/dependency snapshot. Hash values rather than disclosing paths.
+export function verificationEnvironment(artifactId){
+  const keys=new Set(["path","java_home","android_home","android_sdk_root","gradle_user_home","node_options","systemroot"]);
+  const selected=Object.entries(nativeEnvironment()).filter(([key])=>keys.has(key.toLowerCase())).map(([key,value])=>[key.toLowerCase(),value]).sort(([a],[b])=>a.localeCompare(b));
+  const digest=createHash("sha256").update(JSON.stringify([process.version,artifactId,selected])).digest("hex");
+  return "native-v1:"+process.platform+"-"+process.arch+":"+digest;
+}
 function outputBuffer(){
   const rows=[];let seq=0,bytes=0;
   const decoders={stdout:new StringDecoder("utf8"),stderr:new StringDecoder("utf8")};

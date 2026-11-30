@@ -57,6 +57,10 @@ function encode(meta){
   assert(value.length<=2048&&Buffer.byteLength(value)<=2048,"full_verification_metadata_over_budget");
   return value;
 }
+// Check bounded provenance before a real job is allowed to start.
+export function assertJobEvidenceBudget({check,metadata,jobId,attemptId,ownerEpoch}){
+  return encode({...metadata,method:"automated",checkActionRef:check.actionRef,requirementIds:check.requirementIds,actualResult:"Exit code 4294967295; input stability unconfirmed",job:{jobId,attemptId,ownerEpoch}});
+}
 function decode(sourceRef){
   if(typeof sourceRef!=="string"||!sourceRef.startsWith(PREFIX))return null;
   try{return normalizeMetadata(JSON.parse(sourceRef.slice(PREFIX.length)));}catch{return null;}
@@ -72,7 +76,7 @@ function createEvidence({taskSessionId,check,revision,metadata,outcome,observedA
   const kind=check.kind==="mental"?"static":check.kind;
   return validateEvidence({taskSessionId,evidenceId,checkId:check.checkId,revision,kind,outcome,sourceRef:encode({...metadata,checkActionRef:check.actionRef,requirementIds:check.requirementIds}),observedAt});
 }
-export function assessVerification({plan,evidence,currentRevision,currentInputs,environment}){
+export function assessVerification({plan,evidence,currentRevision,currentInputs,environment,jobObservations=[]}){
   assert(plan&&Array.isArray(plan.checks)&&Array.isArray(plan.requirements)&&Array.isArray(evidence)&&evidence.length<=32,"full_invalid_verification_assessment");
   assert(nonempty(environment,160),"full_invalid_verification_environment");
   const revision=validateRevision(currentRevision),inputs=new Map(normalizeInputs(currentInputs,1024,true).map(x=>[x.key,x.fingerprint]));
@@ -99,8 +103,13 @@ export function assessVerification({plan,evidence,currentRevision,currentInputs,
     // Never pick an older pass to hide a newer failure/unknown.
     const latest=items[0];let status=check.available?"not-run":"blocked";
     if(latest)status=latest.freshness==="current"?latest.observedOutcome:latest.freshness==="stale"?"stale":"unknown";
+    // Do not hide a newer unrecorded execution behind an older recorded pass.
+    const recorded=new Set(items.map(e=>e.metadata?.job?.jobId).filter(Boolean));
+    const pending=jobObservations.filter(j=>j.checkId===check.checkId&&j.actionRef===check.actionRef&&!recorded.has(j.jobId)&&
+      (!["exited","cancelled"].includes(j.state)||!j.observedAt||!latest||Date.parse(j.observedAt)>=Date.parse(latest.observedAt))).sort((a,b)=>(b.observedAt??b.preparedAt??"").localeCompare(a.observedAt??a.preparedAt??""));
+    if(pending.length)status="unknown";
     if(!check.available&&status==="pass")status="blocked";
-    return {...check,status,evidence:items};
+    return {...check,status,evidence:items,...(pending.length?{unrecordedJob:{jobId:pending[0].jobId,state:pending[0].state},observationRequired:true}:{})};
   });
   const requirements=plan.requirements.map(r=>{
     const relevant=rows.filter(c=>c.requirementIds.includes(r.requirementId)),required=relevant.filter(c=>c.mandatory),coverage=required.length?required:relevant;
@@ -119,11 +128,11 @@ export function assessVerification({plan,evidence,currentRevision,currentInputs,
 export function createVerificationService({store,taskRuntime,broker,now=()=>new Date().toISOString()}){
   assert(store&&taskRuntime&&typeof store.getJob==="function","full_verification_provider_required");
   const save=({principal,taskSessionId,expectedRevision,evidence})=>taskRuntime.recordEvidence({principal,taskSessionId,expectedRevision,evidence});
-  async function recordJob({principal,taskSessionId,expectedRevision,check:raw,jobId,attemptId,ownerEpoch,revision,metadata,evidenceId}){
+  async function recordJob({principal,taskSessionId,expectedRevision,check:raw,jobId,attemptId,ownerEpoch,revision,metadata,evidenceId,inputsStable=true,observedAt=now()}){
     const check=checkSpec(raw);assert(check.kind==="automated","full_verification_kind_mismatch");
     const job=await store.getJob({principal,taskSessionId,jobId});
     assert(job.jobId===jobId&&job.attemptId===attemptId&&job.ownerEpoch===ownerEpoch,"full_verification_job_identity_mismatch");
-    const value=createEvidence({taskSessionId,check,revision,metadata:{...metadata,method:"automated",actualResult:actualJobResult(job),job:{jobId,attemptId,ownerEpoch}},outcome:jobOutcome(job),observedAt:now(),evidenceId});
+    const value=createEvidence({taskSessionId,check,revision,metadata:{...metadata,method:"automated",actualResult:actualJobResult(job)+(inputsStable?"":"; input stability unconfirmed"),job:{jobId,attemptId,ownerEpoch}},outcome:inputsStable?jobOutcome(job):"unknown",observedAt,evidenceId});
     return save({principal,taskSessionId,expectedRevision,evidence:value});
   }
   async function recordObservation({principal,taskSessionId,expectedRevision,check:raw,revision,metadata,outcome,evidenceId}){

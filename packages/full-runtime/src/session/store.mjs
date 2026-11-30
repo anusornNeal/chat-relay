@@ -284,7 +284,12 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return entry?parse(entry.value):null;
     });
   }
-  function reserveOwnedJob({principal,taskSessionId,workspaceId,jobId,attemptId,requestFingerprint,claims}){
+  function verificationJobs({principal,taskSessionId}){
+    return read(()=>{const row=owned(principal,taskSessionId);
+      return db.prepare("SELECT value FROM jobs WHERE session_id=?").all(row.id).map(x=>parse(x.value)).filter(j=>j.verification).map(j=>({jobId:j.jobId,state:j.state,checkId:j.verification.check.checkId,actionRef:j.verification.check.actionRef,preparedAt:j.verification.preparedAt,observedAt:j.verification.observedAt}));
+    });
+  }
+  function reserveOwnedJob({principal,taskSessionId,workspaceId,jobId,attemptId,requestFingerprint,claims,verification}){
     const value=asContract(newJob,{jobId,attemptId,ownerEpoch});
     requireStore(typeof requestFingerprint==="string"&&/^[a-f0-9]{64}$/.test(requestFingerprint),"full_invalid_job_request");
     requireStore(Array.isArray(claims)&&claims.length>0&&claims.length<=16,"full_invalid_claims");
@@ -302,12 +307,18 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       requireStore(binding&&parse(binding.value).workspaceId===workspaceId&&parse(binding.value).state==="ready","full_workspace_not_ready");
       requireStore(db.prepare("SELECT count(*) n FROM jobs WHERE session_id=?").get(row.id).n<LIMITS.jobs,"full_job_limit");
       for(const claim of normalized)putClaim(row,claim);
-      const job={...value,requestFingerprint};
+      if(verification!==undefined){
+        const plan=parse(row.facts).verificationPlan;
+        requireStore(plan&&verification.planFingerprint===fingerprint(plan)&&verification.revision.workspaceId===workspaceId&&verification.observationState==="before-observed","full_verification_plan_changed");
+        const revision=db.prepare("SELECT value FROM workspace_revisions WHERE session_id=?").get(row.id);
+        requireStore(revision&&json(parse(revision.value))===json(verification.revision),"full_verification_revision_changed");
+      }
+      const job={...value,requestFingerprint,...(verification?{verification}:{})};
       db.prepare("INSERT INTO jobs(job_id,session_id,value) VALUES(?,?,?)").run(jobId,row.id,json(job));
       return {acknowledged:true,disposition:"accepted",job};
     });
   }
-  function finishOwnedJob({principal,taskSessionId,jobId,event}){
+  function finishOwnedJob({principal,taskSessionId,jobId,event,verificationOutcome}){
     return write(()=>{
       const row=owned(principal,taskSessionId,"terminal");scopePrincipal(principal,"write");
       const previous=jobRow(principal,taskSessionId,jobId,"terminal");
@@ -329,6 +340,10 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       if(next.state==="cancelled"){
         requireStore(["cancelled","timed-out"].includes(event.stopReason),"full_invalid_job_outcome");
         next.stopReason=event.stopReason;
+      }
+      if(previous.verification&&terminal){
+        requireStore(verificationOutcome&&["stable","changed","unknown"].includes(verificationOutcome.observationState)&&typeof verificationOutcome.observedAt==="string"&&Number.isFinite(Date.parse(verificationOutcome.observedAt)),"full_verification_observation_required");
+        next.verification={...previous.verification,observationState:verificationOutcome.observationState,observedAt:verificationOutcome.observedAt};
       }
       for(const claim of claims)putClaim(row,{...claim,state:terminal?"released":"quarantined"});
       db.prepare("UPDATE jobs SET value=? WHERE job_id=? AND session_id=?").run(json(next),jobId,row.id);
@@ -464,5 +479,5 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     try{transaction(db,()=>{guard();reconcileUncertain(db);db.prepare("UPDATE store_owner SET epoch=NULL WHERE id=1").run();});}
     finally{disposed=true;db.close();}
   }
-  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,unresolvedResources,lookupOwnedJob,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
+  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,unresolvedResources,lookupOwnedJob,verificationJobs,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
 }

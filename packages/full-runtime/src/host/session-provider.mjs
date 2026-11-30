@@ -1,8 +1,9 @@
 import {FullContractError,FULL_API_VERSION} from "../../../full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION,WORKSPACE_BROKER_OPERATIONS,EDIT_BROKER_OPERATION,ISOLATION_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION} from "../../../full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION,WORKSPACE_BROKER_OPERATIONS,EDIT_BROKER_OPERATION,ISOLATION_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION,DIAGNOSTICS_OPERATION} from "../../../full-contracts/remote-session.mjs";
 import {openSessionStore} from "../session/store.mjs";
 import {createTaskRuntime} from "../tasks/runtime.mjs";
 import {createRemoteIntelligenceProvider} from "./intelligence-provider.mjs";
+import {createRemoteVerificationProvider} from "./verification-provider.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const ack=saved=>({acknowledged:saved.acknowledged,revision:saved.revision,taskSessionId:saved.session.taskSessionId,status:saved.session.status});
@@ -10,10 +11,10 @@ function projectSnapshot(snapshot){
   // Session metadata does not imply authorization to read a local path.
   // Actual path operations must independently validate current allowed roots.
   const workspace=snapshot.workspace;
-  return {...snapshot,jobs:snapshot.jobs.map(({requestFingerprint,...job})=>job),workspace:workspace?{workspaceId:workspace.workspaceId,taskSessionId:workspace.taskSessionId,mode:workspace.mode,workspaceKind:workspace.workspaceKind,state:workspace.state,branch:workspace.branch,baseCommit:workspace.baseCommit}:null};
+  return {...snapshot,jobs:snapshot.jobs.map(({requestFingerprint,verification,...job})=>({...job,...(verification?{verification:{checkId:verification.check.checkId,revision:verification.revision,observationState:verification.observationState}}:{})})),workspace:workspace?{workspaceId:workspace.workspaceId,taskSessionId:workspace.taskSessionId,mode:workspace.mode,workspaceKind:workspace.workspaceKind,state:workspace.state,branch:workspace.branch,baseCommit:workspace.baseCommit}:null};
 }
 export function createSessionProvider(){
-  let store=null,runtime=null,intelligence=null,agentId=null,epoch=null;
+  let store=null,runtime=null,intelligence=null,verification=null,agentId=null,epoch=null;
   const available=()=>!!store;
   function initialize({ownerEpoch,configuration,allowedCapabilities}){
     if(configuration?.sessionDirectory===undefined)return;
@@ -23,8 +24,9 @@ export function createSessionProvider(){
     store=openSessionStore({directory:configuration.sessionDirectory,ownerEpoch});
     runtime=createTaskRuntime({store});
     if(allowedCapabilities.includes("full.intelligence"))intelligence=createRemoteIntelligenceProvider({store,taskRuntime:runtime});
+    if(allowedCapabilities.includes("full.verification")&&intelligence)verification=createRemoteVerificationProvider({store,taskRuntime:runtime,intelligence});
   }
-  async function close(){const previous=store,provider=intelligence;store=null;runtime=null;intelligence=null;try{await provider?.close();}finally{previous?.close();}}
+  async function close(){const previous=store,provider=intelligence;store=null;runtime=null;intelligence=null;verification=null;try{await provider?.close();}finally{previous?.close();}}
   const operations=Object.fromEntries(REMOTE_SESSION_OPERATIONS.map(operation=>[operation,{capability:"full.sessions",available,handler:async(payload,context)=>{
     require(available(),"full_unavailable");
     const call=parseAuthorizedFullInvocation(payload,agentId);
@@ -50,7 +52,7 @@ export function createSessionProvider(){
     capability:operation===ISOLATION_BROKER_OPERATION?"full.workspace.isolated":operation===EDIT_BROKER_OPERATION?"full.workspace.edit":"full.workspace.readonly",available,handler:async(payload,context)=>{
       require(available(),"full_unavailable");
       const call=parseAuthorizedFullInvocation(payload?.invocation,agentId);
-      require((REMOTE_WORKSPACE_OPERATIONS.includes(call.operation)||REMOTE_INTELLIGENCE_OPERATIONS.includes(call.operation)||REMOTE_JOB_OPERATIONS.includes(call.operation))&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
+      require((REMOTE_WORKSPACE_OPERATIONS.includes(call.operation)||REMOTE_INTELLIGENCE_OPERATIONS.includes(call.operation)||REMOTE_JOB_OPERATIONS.includes(call.operation)||call.operation==="full.verification.assess")&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
       require(!context.signal.aborted,"full_cancelled_before_start");
       const args={principal:call.principal,taskSessionId:call.input.taskSessionId};
       if(operation==="full.internal.workspace.snapshot"||operation===EDIT_BROKER_OPERATION){
@@ -84,18 +86,56 @@ export function createSessionProvider(){
     require(call.operation==="full.job.start"||call.input.jobId===jobId,"full_unauthorized");
     switch(payload.kind){
       case "lookup":return store.lookupOwnedJob({...args,jobId});
-      case "reserve":
+      case "reserve":{
         require(call.operation==="full.job.start","full_unauthorized");
-        return store.reserveOwnedJob({...args,jobId,workspaceId:payload.workspaceId,attemptId:payload.attemptId,requestFingerprint:payload.requestFingerprint,claims:payload.claims});
+        let observation;
+        if(call.input.verificationCheckId){
+          require(verification,"full_capability_unavailable");
+          observation=await verification.prepare(call,{workspaceId:payload.workspaceId,verifiedRoot:payload.verifiedRoot,environment:payload.environment,jobId,attemptId:payload.attemptId,ownerEpoch:context.ownerEpoch,signal:context.signal});
+        }
+        require(!context.signal.aborted,"full_cancelled_before_start");
+        return store.reserveOwnedJob({...args,jobId,workspaceId:payload.workspaceId,attemptId:payload.attemptId,requestFingerprint:payload.requestFingerprint,claims:payload.claims,verification:observation});
+      }
       case "event":
         require(call.operation==="full.job.start"||call.operation==="full.job.cancel","full_unauthorized");
         require(["running","cancel-requested"].includes(payload.event?.state),"full_invalid_job_event");
         return store.recordJobEvent({...args,jobId,event:payload.event});
-      case "finish":
+      case "finish":{
         require(call.operation==="full.job.start","full_unauthorized");
-        return store.finishOwnedJob({...args,jobId,event:payload.event});
+        const job=store.lookupOwnedJob({...args,jobId});
+        require(job,"full_unauthorized");
+        let verificationOutcome;
+        if(job.verification&&["exited","cancelled"].includes(payload.event?.state)&&!["exited","cancelled"].includes(job.state)){
+          verificationOutcome=verification?await verification.finish(call,{job,verifiedRoot:payload.environment===job.verification.environment?payload.verifiedRoot:null,signal:context.signal}):{observationState:"unknown",observedAt:new Date().toISOString()};
+        }
+        // Even if observation fails, actual tree-stop proof can be committed.
+        return store.finishOwnedJob({...args,jobId,event:payload.event,verificationOutcome});
+      }
       default:throw new FullContractError("full_capability_unavailable");
     }
+  }};
+  for(const operation of ["full.verification.plan","full.verification.record",VERIFICATION_ASSESS_OPERATION])operations[operation]={
+    capability:"full.verification",available:()=>!!verification,handler:async(payload,context)=>{
+      const call=parseAuthorizedFullInvocation(operation===VERIFICATION_ASSESS_OPERATION?payload?.invocation:payload,agentId);
+      require(!!verification&&call.operation===(operation===VERIFICATION_ASSESS_OPERATION?"full.verification.assess":operation)&&call.input.taskSessionId===context.taskSessionId&&!context.signal.aborted,"full_unauthorized");
+      try{
+        if(operation==="full.verification.plan")return verification.plan(call);
+        if(operation==="full.verification.record")return await verification.record(call);
+        return await verification.assess(call,{workspaceId:payload.workspaceId,verifiedRoot:payload.verifiedRoot,environment:payload.environment,signal:context.signal});
+      }catch(error){if(!error?.code&&/^full_[a-z0-9_]+$/.test(error?.message??""))throw new FullContractError(error.message);throw error;}
+    }
+  };
+  operations[DIAGNOSTICS_OPERATION]={capability:"full.diagnostics",available,handler:async(payload,context)=>{
+    const call=parseAuthorizedFullInvocation(payload,agentId);
+    require(call.operation===DIAGNOSTICS_OPERATION&&call.input.taskSessionId===context.taskSessionId&&!context.signal.aborted,"full_unauthorized");
+    const args={principal:call.principal,taskSessionId:call.input.taskSessionId};
+    const task=runtime.read(args),projected=projectSnapshot(task),facts=task.session.facts;
+    const workspace=projected.workspace;
+    const revision=workspace?.workspaceKind==="git"&&workspace.state==="ready"?store.readWorkspaceRevision({...args,workspaceId:workspace.workspaceId}):null;
+    return {task:{taskSessionId:task.session.taskSessionId,title:task.session.title,status:task.session.status,revision:task.session.revision,phase:task.taskRuntime.phase,steps:task.taskRuntime.steps.map(({stepId,title,state,outcomeKind,jobId})=>({stepId,title,state,outcomeKind,jobId})),unresolvedSteps:task.unresolvedSteps},
+      workspace,publishedRevision:revision,jobs:projected.jobs,claims:task.claims,jobSummary:task.jobSummary,claimSummary:task.claimSummary,
+      blockers:facts.blockers.slice(0,8),blockersOmitted:Math.max(0,facts.blockers.length-8),gates:{workspaceReady:workspace?.state==="ready",jobsUnresolved:task.jobSummary.unresolved,claimsUnresolved:task.claimSummary.unresolved,verificationPlanPresent:!!facts.verificationPlan,recordedEvidence:facts.evidence.length,qaStatus:"not-assessed"},
+      provenance:task.provenance,partial:task.jobSummary.omitted>0||task.claimSummary.omitted>0||facts.blockers.length>8};
   }};
   return Object.freeze({initialize,close,available,operations,
     health(){return {available:true,ownerEpoch:epoch,providers:available()?["sessions"]:[]};},

@@ -24,6 +24,11 @@ test("public Full contract rejects authority, unsupported effects and observed e
     {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:".workspace/worktrees/other/src.ts"}},
     {operation:"full.internal.intelligence.run",input:{}},
     {operation:"full.internal.jobs.run",input:{}},
+    {operation:"full.internal.verification.assess",input:{}},
+    {operation:"full.verification.record",input:{taskSessionId:"task",expectedRevision:1,jobId:"job",outcome:"pass"}},
+    {operation:"full.verification.assess",input:{taskSessionId:"task",currentInputs:[]}},
+    {operation:"full.diagnostics.snapshot",input:{taskSessionId:"task",accountId:"other"}},
+    {operation:"full.task.checkpoint",input:{taskSessionId:"task",expectedRevision:1,facts:{verificationPlan:{}}}},
     {operation:"full.job.start",input:{taskSessionId:"task",idempotencyKey:"job",command:"echo fixture",cwd:"/outside"}},
     {operation:"full.job.cancel",input:{taskSessionId:"task",jobId:"job",event:{state:"cancelled"}}},
     {operation:"full.workspace.edit",input:{taskSessionId:"task",operations:[{op:"create",relativePath:"../escaped",content:"fixture"}]}},
@@ -47,6 +52,9 @@ test("public Full contract rejects authority, unsupported effects and observed e
   assert.deepEqual(make("full.job.start",{taskSessionId:"task",idempotencyKey:"job",command:"echo fixture"}).principal.scopes,["read","write","terminal"]);
   assert.deepEqual(make("full.job.read",{taskSessionId:"task",jobId:"job"}).principal.scopes,["read","terminal"]);
   assert.deepEqual(make("full.workspace.edit",{taskSessionId:"task",operations:[{op:"create",relativePath:"fixture.txt",content:"fixture"}]}).principal.scopes,["read","write"]);
+  assert.deepEqual(make("full.verification.record",{taskSessionId:"task",expectedRevision:1,jobId:"job"}).principal.scopes,["read","write"]);
+  assert.deepEqual(make("full.verification.assess",{taskSessionId:"task"}).principal.scopes,["read"]);
+  assert.deepEqual(make("full.diagnostics.snapshot",{taskSessionId:"task"}).principal.scopes,["read"]);
   const request=make("full.session.ensure",{intent:"create",idempotencyKey:"new"});
   assert.deepEqual(request.principal.scopes,["read","write"]);
   assert.throws(()=>parseAuthorizedFullInvocation({...request,principal:{...request.principal,scopes:["read"]}},agentId));
