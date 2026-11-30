@@ -14,6 +14,12 @@ function item(kind,content,source,essential=false,identity=null){
   const fingerprint=digest([kind,content,source]);
   return {itemId:digest([kind,identity??content]),kind,content,source,essential,fingerprint};
 }
+// One-shot packs need source provenance, not delivery-cache identities.
+function compactFocusedRow(row){
+  const {kind,content,source,essential}=row;
+  if(kind!=="code-candidate")return {kind,content,source,...(essential?{essential:true}:{})};
+  return {kind,content,source:{kind:source.kind,revisionRef:"fileRevision",fingerprint:source.fingerprint,freshness:source.freshness,authority:false}};
+}
 function essentials(task,requirements,focused=false){
   const s=task.session,f=s.facts,rows=[],explicit=new Set();
   for(const value of requirements){if(focused&&explicit.has(value))continue;explicit.add(value);rows.push(item("user-requirement",value,{kind:"explicit-current-user-requirement",revision:s.revision},true));}
@@ -86,16 +92,16 @@ export function createContextService({scope,store,taskRuntime,graph,fileIndex,cl
       if(focused&&!stable&&row.kind==="code-candidate"){omissions.optional++;continue;}
       if(seen.has(row.itemId))continue;seen.add(row.itemId);
       if(!row.essential&&isDelta&&prior.delivered.has(row.fingerprint)){omissions.alreadyDelivered++;continue;}
-      const cost=size(row)+2;
+      const wireRow=focused?compactFocusedRow(row):row,cost=size(wireRow)+2;
       if(bytes+cost>budgetBytes){omissions[row.essential?"essential":"optional"]++;continue;}
-      rows.push(row);bytes+=cost;delivered.add(row.fingerprint);
+      rows.push(wireRow);bytes+=cost;if(!focused)delivered.add(row.fingerprint);
     }
     const deliveryId=focused?null:randomUUID();
-    const result={apiVersion:1,taskSessionId,consumerId,phase,deliveryId,mode:isDelta?"delta":"full",state:!stable?"stale":omissions.essential||omissions.optional||g.state!=="syntax-only"?"partial":"observed",items:rows,omissions,requiredContextUnavailable:omissions.essential>0||!stable,sourceRevisions:{taskRevision:task.session.revision,workspaceRevision:g.revision??null,...(focused?{fileRevision:files?.revision??null}:{})},...(focus?{taskFocus:{...focus.meta,state:stable?focus.meta.state:"stale",deliveredFiles:rows.filter(r=>r.kind==="code-candidate").length,acknowledgmentSupported:false,delivery:"one-shot advisory candidates; verify live source before editing"}}:{}),budget:{unit:"utf8-json-bytes",limit:budgetBytes},retainedByModel:false,limitations:["Delivered does not mean retained by the model.","Checkpoint narratives and explicit Learn retrieval are not authority or observed execution.","Graph/source coverage may be partial; stale spans are labeled.","No transcript or implicit cloud retrieval."],deliveryCursor:focused?null:projection.cursor};
+    const result={apiVersion:1,taskSessionId,consumerId,phase,deliveryId,mode:isDelta?"delta":"full",state:!stable?"stale":omissions.essential||omissions.optional||g.state!=="syntax-only"?"partial":"observed",items:rows,omissions,requiredContextUnavailable:omissions.essential>0||!stable,sourceRevisions:focused?{taskRevision:task.session.revision,fileRevision:files?.revision??null,...(files?.revision&&sourceStamp({revision:files.revision})===sourceStamp({revision:g.revision})?{graphRevisionMatchesFile:true}:{graphRevision:g.revision??null})}:{taskRevision:task.session.revision,workspaceRevision:g.revision??null},...(focus?{taskFocus:{...focus.meta,state:stable?focus.meta.state:"stale",deliveredFiles:rows.filter(r=>r.kind==="code-candidate").length,acknowledgmentSupported:false,delivery:"one-shot advisory candidates; verify live source before editing"}}:{}),budget:{unit:"utf8-json-bytes",limit:budgetBytes},retainedByModel:false,limitations:focused?["Lexical/syntactic candidates, not proven reuse, root cause or test evidence.","Verify live source; tracker and Learn context are caller-supplied, not fetched or revalidated."]:["Delivered does not mean retained by the model.","Checkpoint narratives and explicit Learn retrieval are not authority or observed execution.","Graph/source coverage may be partial; stale spans are labeled.","No transcript or implicit cloud retrieval."],deliveryCursor:focused?null:projection.cursor};
     // Exact serialized bound; remove optional items first, never silently hide
     // required omissions. Reserve metadata overhead before choosing rows.
     while(size(result)>budgetBytes&&result.items.length){
-      const removed=result.items.pop();omissions[removed.essential?"essential":"optional"]++;delivered.delete(removed.fingerprint);result.requiredContextUnavailable||=removed.essential;result.state=stable?"partial":"stale";
+      const removed=result.items.pop();omissions[removed.essential?"essential":"optional"]++;if(!focused)delivered.delete(removed.fingerprint);result.requiredContextUnavailable||=removed.essential;result.state=stable?"partial":"stale";
     }
     if(focus)result.taskFocus.deliveredFiles=result.items.filter(r=>r.kind==="code-candidate").length;
     assert(size(result)<=budgetBytes,"full_context_metadata_over_budget");

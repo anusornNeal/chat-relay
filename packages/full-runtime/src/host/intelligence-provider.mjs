@@ -42,7 +42,13 @@ async function batchQueries(service,input,result){
   // Successful source reads may replace those placeholders within the same cap.
   const reserve=input.readPaths?size({reads:input.readPaths.map(relativePath=>({relativePath,ok:false,error:{code:"full_response_too_large"}}))})+256:0;
   const limit=MAX_RESPONSE-reserve;
-  const response={...result,batchComplete:result.published===true};
+  // A focused-only call already carries provenance in its pack. Do not
+  // send duplicate index/graph statistics and verbose component metadata.
+  const focusedOnly=input.taskContext&&!input.queries&&!input.readPaths;
+  const response=focusedOnly?{
+    published:result.published,baselineRevision:result.baselineRevision,batchComplete:result.published===true,
+    ...(!result.published?{refreshFailure:{files:{state:result.files?.state,error:result.files?.error},graph:{state:result.graph?.state,error:result.graph?.error}}}:{})
+  }:{...result,batchComplete:result.published===true};
   if(input.taskContext){
     let context;
     try{

@@ -131,11 +131,15 @@ test("task-focused refresh delivers one-shot scoped code evidence and exact crit
  const pack=result.taskContext.pack;
  assert.equal(result.taskContext.ok,true);assert.equal(pack.requiredContextUnavailable,false);
  assert.equal(pack.deliveryId,null);assert.equal(pack.deliveryCursor,null);assert.equal(pack.taskFocus.acknowledgmentSupported,false);
+ assert.equal(Object.hasOwn(result,"files"),false);assert.equal(Object.hasOwn(result,"graph"),false);
+ assert.ok(pack.sourceRevisions.fileRevision);assert.equal(pack.sourceRevisions.graphRevisionMatchesFile,true);
+ assert.ok(pack.items.every(r=>!Object.hasOwn(r,"itemId")&&!Object.hasOwn(r,"fingerprint")));
  assert.equal(pack.items.filter(x=>x.kind==="user-requirement").length,1);
  const candidate=pack.items.find(x=>x.kind==="code-candidate"&&x.content.path==="source.ts");
  assert.ok(candidate);assert.match(candidate.content.excerpt.preview,/function value0/);
  assert.ok(candidate.content.related.some(x=>x.path==="consumer.ts"&&x.direction==="consumer"));
  assert.equal(candidate.source.fingerprint,"sha256:"+createHash("sha256").update(source).digest("hex"));
+ assert.equal(candidate.source.revisionRef,"fileRevision");assert.equal(candidate.source.authority,false);
  assert.ok(Buffer.byteLength(JSON.stringify(pack))<=8000);
  assert.equal(pack.taskFocus.deliveredFiles,pack.items.filter(x=>x.kind==="code-candidate").length);
  assert.equal(JSON.stringify(result).includes(f.root),false);
