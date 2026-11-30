@@ -25,6 +25,7 @@ const report={kind:"actual-native-render-synthetic-provider",version:1,startedAt
   checks:{},observations:[],commands:[],limitations:["No screen-reader speech, other OS, production credentials or full process-tree performance claim."]};
 let endpoint,child,closed,step="launch",sequence=0,snapshotCount=0,jobState="accepted",exitCode=null,readOnly=false,snapshotError=null,commandError=null;
 let historyGap=false,detailPartial=false,indexState="not-assessed",summary="fixture accepted",pendingOutput=null,pendingSnapshot=null,pendingCancel=null,confirmedUnknownCancel=false;
+const unavailableIds=new Set();let omitSelectedFromPage=false;
 let outputReply={text:"fixture retained output",nextSeq:1,outputAvailable:true,hasMore:false,truncated:false};
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const deadline=Date.now()+240000;
@@ -36,11 +37,12 @@ function publish(){
   endpoint.publish({type:"job.changed",requestId:"state-"+(++sequence),jobId:"fixture-job",at:new Date().toISOString(),ok:true});
 }
 function snapshot(context){
-  const sessions=ids.map(taskSessionId=>({taskSessionId,title:"Duplicate task",project:"same-project",status:"active"}));
-  const selected=sessions.find(session=>session.taskSessionId===context.input?.selectedId);
+  const all=ids.filter(taskSessionId=>!unavailableIds.has(taskSessionId)).map(taskSessionId=>({taskSessionId,title:"Duplicate task",project:"same-project",status:"active"}));
+  const sessions=all.filter(session=>!omitSelectedFromPage||session.taskSessionId!==context.input?.selectedId);
+  const selected=all.find(session=>session.taskSessionId===context.input?.selectedId);
   const job={jobId:"fixture-job",state:jobState,exitCode,signal:null};
   return {apiVersion:1,ownerEpoch,cursor:context.cursor,scopeId:"native-state-fixture",
-    sessions,detail:selected?{...selected,workspace:null,job,jobs:[job],activity:[],changes:[],evidence:[],
+    sessions,selectedUnavailable:unavailableIds.has(context.input?.selectedId),detail:selected?{...selected,workspace:null,job,jobs:[job],activity:[],changes:[],evidence:[],
       summary,indexState,historyGap,detailPartial}:null,next:null,partial:false,terminalEnabled:true,
     commands:Object.fromEntries(actions.map(action=>[action,{available:!readOnly,reason:readOnly?"Read-only fixture authority":"Available"}]))};
 }
@@ -183,6 +185,49 @@ try{
   await drive("authorizedRefreshAfterDenial",[],{statusContains:["Host connected"],rowsCount:4,detailContains:[ids[1],"CURRENT_SELECTION_MARKER"]});
   await state("deniedSnapshotClearsPrivateData",{snapshotError:"full_presentation_permission_denied"},{statusContains:["Access unavailable","displayed data cleared"],rowsCount:0,detailAbsent:[ids[1],"CURRENT_SELECTION_MARKER"],disabled:[110,111,113,132]});
   await state("finalAuthorizedRefresh",{snapshotError:null},{statusContains:["Host connected"],rowsCount:4,detailContains:[ids[1]],enabled:[111]});
+
+  // Missing from a page is different from a denied current detail lookup.
+  omitSelectedFromPage=true;publish();
+  await drive("offPageSelectionRemainsValid",[],{rowsCount:3,selectedIndex:-1,detailContains:[ids[1]],enabled:[111]});
+  omitSelectedFromPage=false;publish();
+  await drive("offPageSelectionReturnsToList",[],{rowsCount:4,selectedIndex:1,detailContains:[ids[1]],enabled:[111]});
+  outputReply={text:"DELETE_SESSION_OUTPUT",nextSeq:8,truncated:false,hasMore:false,outputAvailable:true};
+  await drive("prepareOutputBeforeDeletion",[click(122)],{detailContains:["DELETE_SESSION_OUTPUT"],enabled:[132]});
+  pendingOutput={started:false};
+  await drive("startOutputBeforeDeletion",[click(132)],{statusContains:["Waiting for the host"],disabled:[132]});
+  await until(()=>pendingOutput.started,"pre-deletion output captured");
+  unavailableIds.add(ids[1]);publish();
+  await drive("deletionInvalidatesPendingOutput",[],{statusContains:["Host changed; refreshing the current view"],disabled:[132]});
+  pendingSnapshot={started:false,selectedId:ids[1]};pendingOutput.resolve();
+  await until(()=>pendingSnapshot.started,"post-deletion snapshot captured");
+  await drive("oldDeletedOutputCannotRepaint",[],{statusContains:["Host changed; refreshing the current view"],detailAbsent:["OLD_OUTPUT_MARKER"]});
+  pendingSnapshot.resolve();
+  await drive("deletedSelectionClearsOutput",[],{rowsCount:3,selectedIndex:-1,
+    detailContains:["Choose a session"],detailAbsent:[ids[1],"DELETE_SESSION_OUTPUT","OLD_OUTPUT_MARKER"],disabled:[111,112,113,131,132]});
+  assert.equal(JSON.parse(await fs.readFile(path.join(directory,"selection.json"),"utf8")).selected,"");
+  report.checks.deletedOutputSelectionNotSaved=true;
+  pendingOutput=null;pendingSnapshot=null;
+  await drive("selectBeforeDeletedSnapshot",[click(120),select(0)],{detailContains:[ids[0]],enabled:[113]});
+  await drive("workspaceFormBeforeDeletion",[click(113),{type:"edit",id:150,value:"C:\\fixture\\deleted-session-path"}],
+    {visible:[150,154,155],fields:[{id:150,value:"C:\\fixture\\deleted-session-path"}]});
+  summary="HELD_DELETED_SNAPSHOT";pendingSnapshot={started:false,selectedId:ids[0]};
+  await drive("startSnapshotBeforeDeletion",[click(100)],{statusContains:["Refreshing host snapshot"]});
+  await until(()=>pendingSnapshot.started,"pre-deletion snapshot captured");
+  unavailableIds.add(ids[0]);publish();
+  await drive("deletionInvalidatesPendingSnapshot",[],{statusContains:["Host changed; refreshing the current view"]});
+  const oldSnapshotResolve=pendingSnapshot.resolve;
+  pendingSnapshot={started:false,selectedId:ids[0]};oldSnapshotResolve();
+  await until(()=>pendingSnapshot.started,"current deleted-detail snapshot captured");
+  await drive("oldDeletedSnapshotCannotRepaint",[],{statusContains:["Host changed; refreshing the current view"],detailAbsent:["HELD_DELETED_SNAPSHOT"]});
+  pendingSnapshot.resolve();
+  await drive("deletedSelectionDismissesWorkspaceForm",[],{rowsCount:2,selectedIndex:-1,
+    detailContains:["Choose a session"],detailAbsent:[ids[0],"HELD_DELETED_SNAPSHOT"],hidden:[150,154,155],disabled:[111,112,113,131,132]});
+  const savedAfterDeletion=JSON.parse(await fs.readFile(path.join(directory,"selection.json"),"utf8"));
+  assert.equal(savedAfterDeletion.scope,"native-state-fixture");assert.equal(savedAfterDeletion.selected,"");
+  report.checks.deletedSnapshotSelectionNotSaved=true;
+  pendingSnapshot=null;
+  await drive("deletedSelectionDoesNotReturnOnRefresh",[click(100)],{rowsCount:2,selectedIndex:-1,statusContains:["Host connected"],
+    detailContains:["Choose a session"],detailAbsent:[ids[0],ids[1],"HELD_DELETED_SNAPSHOT","OLD_OUTPUT_MARKER"]});
   await drive("normalWindowClose",[{type:"close"}]);
   await until(()=>closed,"normal native exit",10000);
   assert.equal(closed.code,0);report.checks.normalExitZero=true;

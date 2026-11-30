@@ -1,21 +1,17 @@
 import {FullContractError,FULL_API_VERSION} from "../../../full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION,WORKSPACE_BROKER_OPERATIONS,EDIT_BROKER_OPERATION,ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,DESKTOP_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_SESSION_LIFECYCLE_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION,WORKSPACE_BROKER_OPERATIONS,EDIT_BROKER_OPERATION,ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,DESKTOP_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
 import {openSessionStore} from "../session/store.mjs";
 import {createTaskRuntime} from "../tasks/runtime.mjs";
 import {createRemoteIntelligenceProvider} from "./intelligence-provider.mjs";
 import {createRemoteVerificationProvider} from "./verification-provider.mjs";
 import {desktopSessionHandler} from "./desktop-provider.mjs";
+import {projectSnapshot} from "./session-projection.mjs";
+import {createSessionExporter} from "./session-export.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const ack=saved=>({acknowledged:saved.acknowledged,revision:saved.revision,taskSessionId:saved.session.taskSessionId,status:saved.session.status});
-function projectSnapshot(snapshot){
-  // Session metadata does not imply authorization to read a local path.
-  // Actual path operations must independently validate current allowed roots.
-  const workspace=snapshot.workspace;
-  return {...snapshot,jobs:snapshot.jobs.map(({requestFingerprint,recovery,verification,...job})=>({...job,...(verification?{verification:{checkId:verification.check.checkId,revision:verification.revision,observationState:verification.observationState}}:{})})),workspace:workspace?{workspaceId:workspace.workspaceId,taskSessionId:workspace.taskSessionId,mode:workspace.mode,workspaceKind:workspace.workspaceKind,state:workspace.state,branch:workspace.branch,baseCommit:workspace.baseCommit}:null};
-}
 export function createSessionProvider(){
-  let store=null,runtime=null,intelligence=null,verification=null,agentId=null,epoch=null,recoveryEnabled=false;
+  let store=null,runtime=null,intelligence=null,verification=null,exporter=null,agentId=null,epoch=null,recoveryEnabled=false;
   const available=()=>!!store;
   function initialize({ownerEpoch,configuration,allowedCapabilities}){
     if(configuration?.sessionDirectory===undefined)return;
@@ -24,10 +20,11 @@ export function createSessionProvider(){
     agentId=configuration.agentId;epoch=ownerEpoch;recoveryEnabled=allowedCapabilities.includes("full.jobs.recovery");
     store=openSessionStore({directory:configuration.sessionDirectory,ownerEpoch});
     runtime=createTaskRuntime({store});
+    if(allowedCapabilities.includes("full.sessions.lifecycle"))exporter=createSessionExporter({store});
     if(allowedCapabilities.includes("full.intelligence"))intelligence=createRemoteIntelligenceProvider({store,taskRuntime:runtime});
     if(allowedCapabilities.includes("full.verification")&&intelligence)verification=createRemoteVerificationProvider({store,taskRuntime:runtime,intelligence});
   }
-  async function close(){const previous=store,provider=intelligence;store=null;runtime=null;intelligence=null;verification=null;try{await provider?.close();}finally{previous?.close();}}
+  async function close(){const previous=store,provider=intelligence;store=null;runtime=null;intelligence=null;verification=null;exporter=null;try{await provider?.close();}finally{previous?.close();}}
   const operations=Object.fromEntries(REMOTE_SESSION_OPERATIONS.map(operation=>[operation,{capability:"full.sessions",available,handler:async(payload,context)=>{
     require(available(),"full_unavailable");
     const call=parseAuthorizedFullInvocation(payload,agentId);
@@ -47,6 +44,24 @@ export function createSessionProvider(){
       default:throw new FullContractError("full_capability_unavailable");
     }
   }}]));
+  for(const operation of REMOTE_SESSION_LIFECYCLE_OPERATIONS)operations[operation]={
+    capability:"full.sessions.lifecycle",available:()=>!!exporter,handler:async(payload,context)=>{
+      require(available()&&exporter,"full_capability_unavailable");
+      const call=parseAuthorizedFullInvocation(payload,agentId);
+      require(call.operation===operation&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
+      require(!context.signal.aborted,"full_cancelled_before_start");
+      const args={...call.input,principal:call.principal};
+      if(operation==="full.session.export")return exporter.page(args);
+      store.checkDeleteSession(args);
+      const commit=()=>{
+        require(!context.signal.aborted,"full_cancelled_before_start");
+        const result=store.deleteSession(args);
+        require(result?.acknowledged===true,"full_commit_failed");
+        return {acknowledged:true,taskSessionId:args.taskSessionId,deletion:"logical",workspaceFilesDeleted:false,forensicErasure:false};
+      };
+      return intelligence?intelligence.forgetSession({...args,signal:context.signal},commit):commit();
+    }
+  };
   operations[DESKTOP_BROKER_OPERATION]={capability:"full.desktop",available,handler:desktopSessionHandler(()=>({store,agentId}))};
   // Private inherited-IPC surface. Only Core can supply the binding; public
   // request parsing deliberately excludes these operation names.

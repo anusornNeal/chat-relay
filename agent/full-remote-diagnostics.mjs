@@ -50,7 +50,7 @@ export async function createRemoteDiagnostics({host,artifact,scheduler}){
     rings.set(key,e);return e;
   }
   function completed(parsed,response,start,metadata={}){
-    if(REMOTE_DIAGNOSTICS_OPERATIONS.includes(parsed.operation))return;
+    if(REMOTE_DIAGNOSTICS_OPERATIONS.includes(parsed.operation)||parsed.operation==="full.session.delete")return;
     const observedStart=performance.now();
     const taskSessionId=parsed.input.taskSessionId??response.result?.session?.taskSessionId;
     if(!taskSessionId)return;
@@ -125,5 +125,5 @@ export async function createRemoteDiagnostics({host,artifact,scheduler}){
         evidenceCount:count(state.gates?.recordedEvidence),qaStatus:"not-assessed"},
       redaction:"allowlisted-identifiers-and-numeric-metadata",persistence:"none",automaticUpload:false};
   }
-  return Object.freeze({completed,snapshot,configure,exportSnapshot,close:()=>rings.clear()});
+  return Object.freeze({completed,snapshot,configure,exportSnapshot,forgetSession:owner=>rings.delete(keyFor(owner,owner.taskSessionId)),close:()=>rings.clear()});
 }

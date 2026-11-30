@@ -110,9 +110,38 @@ test("stopped-unknown proof affects active-job selection and cancel ACK without 
 
 test("snapshot and output reads cannot create an invalidation feedback loop",()=>{
   const service=createDesktopService({principal,dispatch:async()=>({ok:true,result:{}})});
-  for(const operation of ["full.session.list","full.session.snapshot","full.job.read"])assert.equal(service.completed({principal,operation,input:{taskSessionId:"s-a"}},{ok:true}),false);
+  for(const operation of ["full.session.list","full.session.snapshot","full.session.export","full.session.delete","full.job.read"])assert.equal(service.completed({principal,operation,input:{taskSessionId:"s-a"}},{ok:true}),false);
   assert.equal(service.completed({principal:{...principal,accountId:"other"},operation:"full.task.status",input:{taskSessionId:"s-a"}},{ok:true}),false);
   assert.equal(service.completed({principal,operation:"full.task.status",input:{taskSessionId:"s-a"}},{ok:true}),true);
+});
+
+
+test("logical deletion forgets only scoped GUI activity and clears an unavailable saved selection",async()=>{
+  const rows=new Map(["s-a","s-b"].map(taskSessionId=>[taskSessionId,{taskSessionId,title:taskSessionId,status:"cancelled",revision:3,facts:{}}]));
+  let snapshotError=null;
+  const service=createDesktopService({principal,dispatch:async invocation=>{
+    if(invocation.operation==="full.session.list")return {ok:true,result:{items:[...rows.values()],next:null}};
+    const session=rows.get(invocation.input.taskSessionId);
+    if(snapshotError||!session)return {ok:false,error:snapshotError??"full_unauthorized"};
+    return {ok:true,result:{session,jobs:[],claims:[]}};
+  }});
+  const detail=async taskSessionId=>(await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:taskSessionId}})).detail;
+  for(const taskSessionId of rows.keys())service.completed({principal,operation:"full.task.status",input:{taskSessionId}},{ok:true});
+  assert.equal((await detail("s-a")).activity.length,1);
+  assert.equal((await detail("s-b")).activity.length,1);
+  assert.equal(service.forgetSession({...principal,accountId:"foreign",taskSessionId:"s-a"}),false);
+  assert.equal(service.forgetSession({...principal,agentId:"foreign-agent",taskSessionId:"s-a"}),false);
+  assert.equal((await detail("s-a")).activity.length,1);
+  assert.equal(service.forgetSession({...principal,taskSessionId:"s-a"}),true);
+  assert.equal((await detail("s-a")).activity.length,0);
+  assert.equal((await detail("s-b")).activity.length,1);
+  assert.equal(service.completed({principal,operation:"full.session.delete",input:{taskSessionId:"s-a"}},{ok:true,result:{acknowledged:true}}),false);
+  assert.equal((await detail("s-a")).activity.length,0,"deletion completion must not recreate activity");
+  rows.delete("s-a");
+  const missing=await service.snapshot({consumerId:"gui-a",cursor,input:{selectedId:"s-a"}});
+  assert.equal(missing.detail,null);assert.equal(missing.selectedUnavailable,true);assert.deepEqual(missing.sessions.map(row=>row.taskSessionId),["s-b"]);
+  snapshotError="full_unavailable";
+  await assert.rejects(detail("s-b"),{code:"full_unavailable"},"only an unauthorized/missing selection is cleared; outages stay visible");
 });
 
 const childAlive=child=>child&&child.exitCode===null&&child.signalCode===null;

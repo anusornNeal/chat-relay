@@ -49,10 +49,22 @@
         model=createPresentationModel({snapshot:transport.snapshot,command:transport.command,
           restoreSelection:scope=>localStorage.getItem("relay-full-selection:"+scope),
           rememberSelection:(scope,id)=>{const key="relay-full-selection:"+scope;if(id)localStorage.setItem(key,id);else localStorage.removeItem(key);},
-          notify:next=>{view=next;if(refreshPending&&!next.loading&&!next.busy)scheduleRefresh();}});
+          notify:next=>{
+            if(view.selectedId&&!next.selectedId&&next.snapshot?.selectedUnavailable){
+              chosenJob="";showWorkspace=false;repoPath="";sharedPath="";baseRef="";artifactRoot="";
+              requestKeys.delete("session.resume");requestKeys.delete("session.new-attempt");
+            }
+            if(next.loading){refreshPending=false;clearTimeout(refreshTimer);refreshTimer=undefined;}
+            view=next;if(refreshPending&&!next.loading&&!next.busy)scheduleRefresh();
+          }});
         try{
           const stop=await transport.subscribe(message=>{
-            if(active&&model?.events(message))scheduleRefresh();
+            if(active&&model?.events(message)){
+              // The model owns the coalesced follow-up of a physical flight.
+              // Debounce only idle events, never compete for its sole permit.
+              if(view.loading||view.busy){refreshPending=false;clearTimeout(refreshTimer);refreshTimer=undefined;}
+              else scheduleRefresh();
+            }
           },()=>model?.disconnected(),()=>{if(active)scheduleRefresh();});
           if(!active){stop();return;}unsubscribe=stop;
         }catch{/* Manual refresh remains available with a visible state. */}

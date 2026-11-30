@@ -1,5 +1,5 @@
 import {fullUnavailable,FullContractError} from "../packages/full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,REMOTE_FULL_CAPABILITIES,DIAGNOSTICS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS,REMOTE_DESKTOP_OPERATIONS} from "../packages/full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_SESSION_LIFECYCLE_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,REMOTE_FULL_CAPABILITIES,DIAGNOSTICS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS,REMOTE_DESKTOP_OPERATIONS} from "../packages/full-contracts/remote-session.mjs";
 import path from "node:path";
 import {performance} from "node:perf_hooks";
 
@@ -28,7 +28,21 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
   const host=await startFullHost({optIn:true,artifact:bootstrap.artifact,coreRunnerId:bootstrap.coreRunnerId,headless:true,
     configuration:{agentId,sessionDirectory:bootstrap.sessionDirectory},onUnavailable});
   let workspace=null,diagnostics=null,desktop=null,desktopActions=null,pending=0,closed=false,disposal=null;
-  const activeRequests=new Set();
+  const activeRequests=new Set(),taskRequests=new Map();
+  const sessionLifecycle=bootstrap.artifact.capabilities.includes("full.sessions.lifecycle")&&REMOTE_SESSION_LIFECYCLE_OPERATIONS.every(op=>host.operations.includes(op));
+  function enterTask(parsed){
+    const taskSessionId=parsed.input.taskSessionId;
+    if(!sessionLifecycle||!taskSessionId)return null;
+    const key=JSON.stringify([parsed.principal.accountId,parsed.principal.agentId,taskSessionId]);
+    const deleting=parsed.operation==="full.session.delete",prior=taskRequests.get(key);
+    require(!prior?.deleting&&(!deleting||!prior?.active),"full_session_busy");
+    const state=prior??{active:0,deleting:false};
+    state.active++;state.deleting=deleting;taskRequests.set(key,state);
+    return ()=>{
+      state.active--;
+      if(!state.active)taskRequests.delete(key);
+    };
+  }
   try{
     require(REMOTE_SESSION_OPERATIONS.every(op=>host.operations.includes(op)),"full_capability_unavailable");
     if(workspaceBroker&&bootstrap.artifact.capabilities.includes("full.workspace.readonly")){
@@ -61,11 +75,30 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
     pending++;
     let finishRequest;const settled=new Promise(resolve=>{finishRequest=resolve;});activeRequests.add(settled);
     const started=performance.now();
-    let parsed,result;
+    let parsed,result,leaveTask;
     try{
       parsed=parseAuthorizedFullInvocation(payload,agentId);
+      if(REMOTE_SESSION_LIFECYCLE_OPERATIONS.includes(parsed.operation))require(sessionLifecycle,"full_capability_unavailable");
+      // Register synchronously before any await. Normal calls remain concurrent;
+      // deletion rejects busy tasks and fences new calls for this exact owner.
+      leaveTask=enterTask(parsed);
       let response;
-      if(REMOTE_DESKTOP_OPERATIONS.includes(parsed.operation)){
+      if(parsed.operation==="full.session.delete"){
+        const owner={accountId:parsed.principal.accountId,agentId:parsed.principal.agentId,taskSessionId:parsed.input.taskSessionId};
+        const admission=workspaceBroker?.scheduler?.fullAdmission;
+        require(!admission||admission.snapshot({owner}).claims.length===0,"full_session_busy");
+        workspace?.assertSessionIdle(owner);
+        try{
+          response=await host.request(parsed.operation,payload,{taskSessionId:owner.taskSessionId,timeoutMs:15000,waitForSettlement:true});
+        }catch(error){
+          // An unconfirmed timeout cannot reopen this task while deletion may
+          // still be running. Stop this host; no cancellation/replay is inferred.
+          if(error?.code==="full_settlement_unknown")void host.dispose().catch(()=>{});
+          throw error;
+        }
+        require(response?.acknowledged===true&&response.taskSessionId===owner.taskSessionId,"full_session_deletion_unconfirmed");
+        workspace?.forgetSession(owner);diagnostics?.forgetSession(owner);desktop?.forgetSession(owner);
+      }else if(REMOTE_DESKTOP_OPERATIONS.includes(parsed.operation)){
         require(desktopActions,"full_capability_unavailable");
         response=await desktopActions.dispatch(payload,parsed);
       }else if(REMOTE_DIAGNOSTICS_OPERATIONS.includes(parsed.operation)){
@@ -79,11 +112,11 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
       result={ok:true,result:response};
     }catch(error){result={ok:false,error:typeof error?.code==="string"&&/^full_[a-z0-9_]+$/.test(error.code)?error.code:"full_operation_failed"};}
     finally{pending--;}
-    if(parsed){
+    if(parsed&&parsed.operation!=="full.session.delete"){
       try{diagnostics?.completed(parsed,result,started,metadata);}catch{/* disposable diagnostics never change an executed result */}
       try{if(result.ok)desktop?.completed(parsed,result);}catch{/* slow GUI never blocks execution */}
     }
-    activeRequests.delete(settled);finishRequest();
+    leaveTask?.();activeRequests.delete(settled);finishRequest();
     return result;
   }
   return Object.freeze({
@@ -91,7 +124,7 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
     get pending(){return pending;},
     get available(){return !closed&&host.available;},
     get desktopStatus(){return desktop?.status??null;},
-    get capabilities(){return !closed&&host.available?["full.sessions",...(workspace?.capabilities??[]),...(diagnostics?["full.diagnostics"]:[]),...(desktopActions?.capabilities??[])]:[];},
+    get capabilities(){return !closed&&host.available?["full.sessions",...(sessionLifecycle?["full.sessions.lifecycle"]:[]),...(workspace?.capabilities??[]),...(diagnostics?["full.diagnostics"]:[]),...(desktopActions?.capabilities??[])]:[];},
     dispatch,
     async openDesktop(input){
       require(!closed&&host.available&&desktop,"full_unavailable");

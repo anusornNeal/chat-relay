@@ -227,3 +227,120 @@ test("legacy unguarded stale ownership never becomes automatic crash proof",t=>{
   const recovered=openSessionStore({directory,ownerEpoch:"new-owner",recoverPrevious:{ownerEpoch:"legacy-owner",confirmedStopped:true}});
   recovered.close();
 });
+
+
+test("confirmed export includes all retained rows beyond snapshot bounds in deterministic order",t=>{
+  const {directory,store}=setup(t,{historyLimit:40}),s=create(store),taskSessionId=s.taskSessionId;
+  const binding={workspaceId:"export-workspace",taskSessionId,mode:"isolated",workspaceKind:"git",state:"pending",rootRef:path.join(directory,"private-workspace")};
+  store.setWorkspace({principal:A,taskSessionId,expectedRevision:1,binding});
+  store.setWorkspace({principal:A,taskSessionId,expectedRevision:2,binding:{...binding,state:"ready"}});
+  store.checkpoint({principal:A,taskSessionId,expectedRevision:3,facts:{requirements:["Export the retained task facts"],summary:"Durable export fixture"}});
+  const workspaceRevision={workspaceId:binding.workspaceId,generation:1,fingerprint:"sha256:"+"a".repeat(64),coverage:"complete"};
+  store.publishWorkspaceRevision({principal:A,taskSessionId,workspaceId:binding.workspaceId,expectedGeneration:0,revision:workspaceRevision});
+  for(let i=39;i>=0;i--){
+    const key=String(i).padStart(2,"0");
+    store.registerJob({principal:A,taskSessionId,jobId:"job-"+key,attemptId:"attempt-"+key,ownerEpoch:"producer"});
+    store.setClaim({principal:A,taskSessionId,claim:{resourceId:"resource-"+key,taskSessionId,ownerEpoch:"producer",attemptId:"attempt-"+key,mode:"read",state:"reserved"}});
+  }
+  store.appendHistory({principal:A,taskSessionId,events:Array.from({length:48},(_,i)=>event(s,i+1))});
+  const foreign=create(store,{principal:B,idempotencyKey:"foreign-export",title:"Foreign"});
+  store.registerJob({principal:B,taskSessionId:foreign.taskSessionId,jobId:"foreign-job",attemptId:"foreign-attempt",ownerEpoch:"producer"});
+  const ordinary=snapshot(store,s);
+  assert.equal(ordinary.jobs.length,24);assert.equal(ordinary.claims.length,24);
+  assert.equal(ordinary.jobSummary.omitted,16);assert.equal(ordinary.claimSummary.omitted,16);
+  rejects(()=>store.readSessionExport({principal:A,taskSessionId}),"full_export_confirmation_required");
+  for(const principal of [B,C,{...A,scopes:["write"]}])
+    rejects(()=>store.readSessionExport({principal,taskSessionId,confirmed:true}),"full_unauthorized");
+  const exported=store.readSessionExport({principal:R,taskSessionId,confirmed:true});
+  assert.equal(exported.schemaVersion,STORE_SCHEMA_VERSION);assert.equal(exported.ownerEpoch,"owner-1");
+  assert.deepEqual(exported.session.facts.requirements,["Export the retained task facts"]);
+  assert.equal(exported.workspace.rootRef,binding.rootRef); // Raw trusted-host API; public projection is separate.
+  assert.deepEqual(exported.workspaceRevision,workspaceRevision);
+  assert.deepEqual(exported.jobs.map(job=>job.jobId),Array.from({length:40},(_,i)=>"job-"+String(i).padStart(2,"0")));
+  assert.deepEqual(exported.claims.map(claim=>claim.resourceId),Array.from({length:40},(_,i)=>"resource-"+String(i).padStart(2,"0")));
+  assert.deepEqual(exported.history.map(item=>item.storeSequence),Array.from({length:40},(_,i)=>i+9));
+  assert.equal(exported.historyFloor,8);assert.equal(exported.historySequence,48);
+  assert.deepEqual(store.readSessionExport({principal:R,taskSessionId,confirmed:true}),exported);
+});
+
+test("delete precheck and final CAS preserve successor and workspace files across reopen",t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),"relay-session-delete-"));
+  let store=openSessionStore({directory,ownerEpoch:"delete-owner"});
+  t.after(()=>{try{store.close();}finally{fs.rmSync(directory,{recursive:true,force:true});}});
+  const workspaceRoot=path.join(directory,"workspace-kept"),file=path.join(workspaceRoot,"notes.txt");
+  fs.mkdirSync(workspaceRoot);const text="Preserve this workspace: ท 🚀\n";fs.writeFileSync(file,text);
+  const s=create(store,{verifiedBinding:{kind:"chat",id:"delete-fixture-chat",verified:true}}),taskSessionId=s.taskSessionId;
+  const binding={workspaceId:"delete-workspace",taskSessionId,mode:"isolated",workspaceKind:"git",state:"pending",rootRef:workspaceRoot};
+  store.setWorkspace({principal:A,taskSessionId,expectedRevision:1,binding});
+  store.setWorkspace({principal:A,taskSessionId,expectedRevision:2,binding:{...binding,state:"ready"}});
+  store.publishWorkspaceRevision({principal:A,taskSessionId,workspaceId:binding.workspaceId,expectedGeneration:0,
+    revision:{workspaceId:binding.workspaceId,generation:1,fingerprint:"sha256:"+"b".repeat(64),coverage:"complete"}});
+  const jobId="delete-job",attemptId="delete-attempt",ownerEpoch="delete-owner";
+  store.registerJob({principal:A,taskSessionId,jobId,attemptId,ownerEpoch});
+  const claim={resourceId:"delete-resource",taskSessionId,ownerEpoch,attemptId,mode:"write",state:"reserved"};
+  store.setClaim({principal:A,taskSessionId,claim});
+  for(const method of ["checkDeleteSession","deleteSession"]){
+    rejects(()=>store[method]({principal:A,taskSessionId,confirmed:true,expectedRevision:3}),"full_session_active");
+    rejects(()=>store[method]({principal:A,taskSessionId,expectedRevision:3}),"full_delete_confirmation_required");
+  }
+  store.recordJobEvent({principal:A,taskSessionId,jobId,event:{jobId,attemptId,ownerEpoch,sequence:1,state:"exited",exitCode:0}});
+  store.setClaim({principal:A,taskSessionId,claim:{...claim,state:"released"}});
+  const finished=store.checkpoint({principal:A,taskSessionId,expectedRevision:3,facts:{summary:"Explicitly finished"},status:"completed"});
+  store.appendHistory({principal:A,taskSessionId,events:[event(s,1)]});
+  const view=snapshot(store,s);
+  store.acknowledgeConsumer({principal:R,taskSessionId,consumerId:"consumer-1",cursor:view.cursor,revision:view.session.revision});
+  const successor=store.ensure({principal:A,taskSessionId,intent:"new-attempt",idempotencyKey:"delete-successor",title:"Successor"}).session;
+  const args={principal:A,taskSessionId,confirmed:true,expectedRevision:finished.revision};
+  for(const method of ["checkDeleteSession","deleteSession"]){
+    for(const principal of [R,B,C])rejects(()=>store[method]({...args,principal}),"full_unauthorized");
+    for(const expectedRevision of [0,-1,1.5,"4",NaN,Number.MAX_SAFE_INTEGER+1])
+      rejects(()=>store[method]({...args,expectedRevision}),"full_revision_required");
+    rejects(()=>store[method]({...args,expectedRevision:finished.revision-1}),"full_revision_conflict");
+  }
+  const precheck=store.checkDeleteSession(args);
+  assert.deepEqual({allowed:precheck.allowed,taskSessionId:precheck.taskSessionId,revision:precheck.revision,status:precheck.status},
+    {allowed:true,taskSessionId,revision:finished.revision,status:"completed"});
+  assert.equal(precheck.workspace.rootRef,workspaceRoot);
+  // An earlier precheck is not a token that bypasses the final request's CAS.
+  rejects(()=>store.deleteSession({...args,expectedRevision:finished.revision-1}),"full_revision_conflict");
+  assert.equal(store.readSessionExport({principal:R,taskSessionId,confirmed:true}).jobs.length,1);
+  assert.equal(store.deleteSession(args).acknowledged,true);
+  rejects(()=>store.deleteSession(args),"full_unauthorized"); // No fabricated receipt after logical deletion.
+  assert.equal(fs.readFileSync(file,"utf8"),text);
+  store.close();
+  const db=new DatabaseSync(path.join(directory,"sessions.sqlite"));
+  try{
+    for(const table of ["bindings","requests","workspaces","jobs","claims","history","consumers","workspace_revisions"])
+      assert.equal(db.prepare("SELECT count(*) n FROM "+table+" WHERE session_id=?").get(taskSessionId).n,0,table);
+    assert.equal(db.prepare("SELECT previous_id FROM sessions WHERE id=?").get(successor.taskSessionId).previous_id,taskSessionId);
+  }finally{db.close();}
+  store=openSessionStore({directory,ownerEpoch:"delete-reopened"});
+  rejects(()=>store.readSessionExport({principal:A,taskSessionId,confirmed:true}),"full_unauthorized");
+  const retained=store.readSessionExport({principal:A,taskSessionId:successor.taskSessionId,confirmed:true});
+  assert.equal(retained.session.previousSessionId,taskSessionId);assert.equal(retained.session.status,"active");
+  assert.equal(fs.readFileSync(file,"utf8"),text);
+});
+
+test("delete rejects uncertain jobs and quarantined claims even with legacy terminal metadata",t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),"relay-session-delete-fence-"));
+  let store=openSessionStore({directory,ownerEpoch:"fence-before"});
+  t.after(()=>{try{store.close();}finally{fs.rmSync(directory,{recursive:true,force:true});}});
+  const jobSession=create(store),claimSession=create(store,{idempotencyKey:"claim-session"});
+  store.registerJob({principal:A,taskSessionId:jobSession.taskSessionId,jobId:"uncertain-delete-job",attemptId:"uncertain-attempt",ownerEpoch:"fence-before"});
+  store.setClaim({principal:A,taskSessionId:claimSession.taskSessionId,claim:{resourceId:"uncertain-delete-resource",taskSessionId:claimSession.taskSessionId,
+    ownerEpoch:"fence-before",attemptId:"claim-attempt",mode:"write",state:"reserved"}});
+  store.close(); // Actual reconciliation makes the job unknown and the claim quarantined.
+  // Seed an inconsistent legacy terminal marker offline. Deletion must inspect
+  // actual durable job/claim state, not trust that marker or an old precheck.
+  const legacy=new DatabaseSync(path.join(directory,"sessions.sqlite"));
+  try{legacy.prepare("UPDATE sessions SET status='completed' WHERE id IN (?,?)").run(jobSession.taskSessionId,claimSession.taskSessionId);}
+  finally{legacy.close();}
+  store=openSessionStore({directory,ownerEpoch:"fence-after"});
+  assert.equal(store.readSessionExport({principal:A,taskSessionId:jobSession.taskSessionId,confirmed:true}).jobs[0].state,"outcome-unknown");
+  assert.equal(store.readSessionExport({principal:A,taskSessionId:claimSession.taskSessionId,confirmed:true}).claims[0].state,"quarantined");
+  for(const method of ["checkDeleteSession","deleteSession"]){
+    rejects(()=>store[method]({principal:A,taskSessionId:jobSession.taskSessionId,confirmed:true,expectedRevision:1}),"full_jobs_unresolved");
+    rejects(()=>store[method]({principal:A,taskSessionId:claimSession.taskSessionId,confirmed:true,expectedRevision:1}),"full_resources_unresolved");
+  }
+  assert.equal(store.listSessions({principal:A}).items.length,2);
+});

@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
         Arc,
     },
@@ -376,6 +376,7 @@ fn request(b: &Bootstrap, kind: &str, action: &str, input: &Value) -> Result<Val
 #[derive(Clone)]
 struct Work {
     generation: u64,
+    invalidation: u64,
     selected: String,
     kind: &'static str,
     action: String,
@@ -405,7 +406,13 @@ fn worker(hwnd: H, b: Arc<Bootstrap>, alive: Arc<AtomicBool>) -> SyncSender<Work
     });
     tx
 }
-fn subscriber(hwnd: H, b: Arc<Bootstrap>, alive: Arc<AtomicBool>, dirty: Arc<AtomicBool>) {
+fn subscriber(
+    hwnd: H,
+    b: Arc<Bootstrap>,
+    alive: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
+    invalidation: Arc<AtomicU64>,
+) {
     thread::spawn(move || {
         let mut backoff = 250;
         while alive.load(Ordering::Relaxed) {
@@ -439,6 +446,7 @@ fn subscriber(hwnd: H, b: Arc<Bootstrap>, alive: Arc<AtomicBool>, dirty: Arc<Ato
                 {
                     return Err("full_invalid_presentation_response".into());
                 }
+                invalidation.fetch_add(1, Ordering::SeqCst);
                 unsafe {
                     PostMessageW(hwnd, WM_INVALIDATE, 1, 0);
                 }
@@ -450,6 +458,8 @@ fn subscriber(hwnd: H, b: Arc<Bootstrap>, alive: Arc<AtomicBool>, dirty: Arc<Ato
                     {
                         return Err("full_invalid_presentation_response".into());
                     }
+                    // Fence each authenticated event, including coalesced ones.
+                    invalidation.fetch_add(1, Ordering::SeqCst);
                     if !dirty.swap(true, Ordering::Relaxed) {
                         unsafe {
                             PostMessageW(hwnd, WM_INVALIDATE, 0, 0);
@@ -474,6 +484,7 @@ struct App {
     bootstrap: Arc<Bootstrap>,
     alive: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
+    invalidation: Arc<AtomicU64>,
     tx: SyncSender<Work>,
     snapshot: Value,
     selected: String,
@@ -608,11 +619,16 @@ impl App {
             self.refresh_requested = true;
             return;
         }
+        // This request consumes the pending invalidation debounce. A timer
+        // left armed here could queue a redundant refresh after this delivery.
+        unsafe { KillTimer(self.hwnd, 1); }
+        self.dirty.store(false, Ordering::Relaxed);
         self.refresh_requested = false;
         self.busy_snapshot = true;
         self.generation += 1;
         let work = Work {
             generation: self.generation,
+            invalidation: self.invalidation.load(Ordering::SeqCst),
             selected: self.selected.clone(),
             kind: "snapshot",
             action: String::new(),
@@ -663,6 +679,7 @@ impl App {
         }
         let work = Work {
             generation: self.generation,
+            invalidation: self.invalidation.load(Ordering::SeqCst),
             selected: self.selected.clone(),
             kind: "command",
             action: action.into(),
@@ -1264,7 +1281,9 @@ impl App {
         let work = delivery.work;
         if work.kind == "snapshot" {
             self.busy_snapshot = false;
-            if work.generation == self.generation {
+            if work.generation == self.generation
+                && work.invalidation == self.invalidation.load(Ordering::SeqCst)
+            {
                 match delivery.result {
                     Ok(value) => {
                         if value["apiVersion"] != 1
@@ -1275,14 +1294,37 @@ impl App {
                             self.notice = "Invalid host snapshot. Displayed data is stale.".into();
                         } else {
                             let scope = value_str(&value, "scopeId").to_owned();
+                            let unavailable = value["selectedUnavailable"] == true
+                                && !work.selected.is_empty()
+                                && work.selected == self.selected;
                             self.connected = true;
                             self.notice.clear();
                             self.snapshot = value;
                             if scope != self.scope {
                                 self.scope = scope;
                                 self.selected.clear();
+                                self.chosen_job.clear();
                                 self.clear_output();
                                 self.restore_selection();
+                            }
+                            // A missing paginated row is not authority to clear.
+                            // This flag comes from the exact owned detail lookup.
+                            if unavailable && self.selected == work.selected {
+                                self.selected.clear();
+                                self.chosen_job.clear();
+                                self.clear_output();
+                                self.generation += 1;
+                                self.keys.remove("session.resume");
+                                self.keys.remove("session.new-attempt");
+                                for id in [150, 152, 157] {
+                                    self.set_text(id, "");
+                                }
+                                if self.form == 2 {
+                                    self.form = 0;
+                                    self.set_text(144, "");
+                                }
+                                self.save_selection();
+                                self.notice = "Selected session is unavailable. Local view and saved selection cleared.".into();
                             }
                         }
                     }
@@ -1314,6 +1356,8 @@ impl App {
                 Ok(value) => {
                     if work.action == "job.output" {
                         if work.selected == self.selected
+                            && work.generation == self.generation
+                            && work.invalidation == self.invalidation.load(Ordering::SeqCst)
                             && value_str(&work.input, "jobId") == self.output_job
                         {
                             self.output.push_str(value_str(&value, "text"));
@@ -1367,7 +1411,9 @@ impl App {
                 Err(error) => {
                     if work.selected == self.selected
                         && (work.action != "job.output"
-                            || value_str(&work.input, "jobId") == self.output_job)
+                            || (work.generation == self.generation
+                                && work.invalidation == self.invalidation.load(Ordering::SeqCst)
+                                && value_str(&work.input, "jobId") == self.output_job))
                     {
                         self.notice = message(&error);
                     }
@@ -1606,6 +1652,10 @@ unsafe extern "system" fn window_proc(hwnd: H, msg: u32, w: usize, l: isize) -> 
                 app.render();
             } else {
                 app.refresh_requested = true;
+                if app.busy_snapshot || app.busy_action {
+                    app.notice = "Host changed; refreshing the current view.".into();
+                    app.render_status();
+                }
                 SetTimer(hwnd, 1, 150, null());
             }
             0
@@ -1790,6 +1840,7 @@ pub fn run() {
         } // EM_SETLIMITTEXT
         let alive = Arc::new(AtomicBool::new(true));
         let dirty = Arc::new(AtomicBool::new(false));
+        let invalidation = Arc::new(AtomicU64::new(0));
         let tx = worker(hwnd, b.clone(), alive.clone());
         let app = Box::new(App {
             hwnd,
@@ -1797,6 +1848,7 @@ pub fn run() {
             bootstrap: b.clone(),
             alive: alive.clone(),
             dirty: dirty.clone(),
+            invalidation: invalidation.clone(),
             tx,
             snapshot: json!({}),
             selected: String::new(),
@@ -1833,7 +1885,7 @@ pub fn run() {
         UI_BORROWED.with(|flag| flag.set(false));
         ShowWindow(hwnd, 5);
         UpdateWindow(hwnd);
-        subscriber(hwnd, b, alive, dirty);
+        subscriber(hwnd, b, alive, dirty, invalidation);
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
             if msg.message == 0x100

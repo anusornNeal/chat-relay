@@ -41,7 +41,7 @@ export function normalizeSnapshot(raw){
   }
   const commands=Object.fromEntries(ACTIONS.map(action=>[action,{available:raw.commands?.[action]?.available===true,reason:str(raw.commands?.[action]?.reason,128)||"Unavailable from this host"}]));
   return {apiVersion:FULL_API_VERSION,ownerEpoch:raw.ownerEpoch,scopeId:id(raw.scopeId)?raw.scopeId:null,cursor:{consumerId:raw.cursor.consumerId,producerEpoch:raw.cursor.producerEpoch,sequence:raw.cursor.sequence},
-    sessions,detail:normalizeSession(raw.detail),next:id(raw.next)?raw.next:null,commands,terminalEnabled:raw.terminalEnabled===true,activityRetention:str(raw.activityRetention,240),
+    sessions,detail:normalizeSession(raw.detail),selectedUnavailable:raw.selectedUnavailable===true,next:id(raw.next)?raw.next:null,commands,terminalEnabled:raw.terminalEnabled===true,activityRetention:str(raw.activityRetention,240),
     partial:raw.partial===true||(raw.sessions?.length??0)>LIMITS.sessions};
 }
 function errorMessage(error){
@@ -54,57 +54,98 @@ function errorMessage(error){
 }
 const authorityDenied=error=>["full_presentation_permission_denied","full_desktop_authorization_unavailable"].includes(typeof error==="string"?error:error?.message);
 export function createPresentationModel({snapshot,command,notify=()=>{},restoreSelection=()=>null,rememberSelection=()=>{}}){
-  let generation=0,outputGeneration=0,disposed=false;
+  let generation=0,outputGeneration=0,disposed=false,eventCursor=null;
+  // Delivery generations can expire before the transport releases its permit.
+  // Keep physical flights separate and coalesce the latest snapshot intent.
+  let refreshFlight=null,refreshAgain=false,commandFlight=false,outputFlight=false;
   let state={connection:"connecting",snapshot:null,selectedId:null,tab:"Activity",error:null,loading:false,gap:false,after:"",pages:[],busy:false,actionError:null,actionNotice:null,output:null,outputLoading:false};
   const update=patch=>{if(disposed)return;state={...state,...patch};notify(state);};
   const remember=selectedId=>{if(state.snapshot?.scopeId)try{rememberSelection(state.snapshot.scopeId,selectedId);}catch{}};
-  const clearOutput=()=>{outputGeneration++;return {output:null,outputLoading:false};};
-  const denyAccess=error=>{generation++;update({connection:"denied",loading:false,snapshot:null,...clearOutput(),error:"Current access was denied. Displayed data was cleared.",actionError:errorMessage(error),actionNotice:null});};
+  const clearOutput=()=>{outputGeneration++;return {output:null,outputLoading:outputFlight};};
+  const queueCurrent=()=>{if(refreshFlight||commandFlight)refreshAgain=true;};
+  const denyAccess=error=>{generation++;refreshAgain=false;update({connection:"denied",loading:!!refreshFlight,snapshot:null,...clearOutput(),error:"Current access was denied. Displayed data was cleared.",actionError:errorMessage(error),actionNotice:null});};
+  async function refreshOnce(){
+    const request=++generation,selectedId=state.selectedId;
+    try{
+      const next=normalizeSnapshot(await snapshot({selectedId,after:state.after}));
+      if(disposed||request!==generation)return;
+      const sameScope=next.scopeId&&next.scopeId===state.snapshot?.scopeId;
+      const sameEpoch=state.snapshot?.ownerEpoch===next.ownerEpoch&&state.snapshot?.cursor.consumerId===next.cursor.consumerId;
+      if((state.snapshot?.scopeId===next.scopeId&&sameEpoch&&next.cursor.sequence<state.snapshot.cursor.sequence)||
+        (eventCursor?.consumerId===next.cursor.consumerId&&eventCursor.producerEpoch===next.cursor.producerEpoch&&next.cursor.sequence<eventCursor.sequence))return;
+      let chosen=selectedId;
+      const changedScope=state.snapshot&&state.snapshot.scopeId!==next.scopeId;
+      if(changedScope||!sameScope&&!sameEpoch){
+        chosen=null;
+        if(next.scopeId)try{const restored=restoreSelection(next.scopeId);if(id(restored))chosen=restored;}catch{}
+      }
+      if(!next.scopeId&&!next.sessions.some(s=>s.taskSessionId===chosen))chosen=null;
+      // Missing from a paginated list is not deletion. Only the current
+      // authenticated detail lookup may invalidate this exact selection.
+      const unavailable=next.selectedUnavailable&&id(selectedId)&&chosen===selectedId;
+      if(unavailable){chosen=null;next.detail=null;next.sessions=next.sessions.filter(s=>s.taskSessionId!==selectedId);}
+      const outputReset=changedScope||!sameEpoch||chosen!==state.selectedId||unavailable?clearOutput():{};
+      update({snapshot:next,selectedId:chosen,connection:"connected",error:null,gap:false,...outputReset,
+        ...(state.connection==="denied"?{actionError:null}:{}),
+        ...(unavailable?{actionError:null,actionNotice:"Selected session is unavailable. Its local view and saved selection were cleared."}:{})});
+      if(unavailable)remember(null);
+      // Restore under the new authenticated scope after this physical request
+      // drains; never recurse into the snapshot transport's single permit.
+      if(chosen&&chosen!==selectedId)refreshAgain=true;
+    }catch(error){
+      if(disposed||request!==generation)return;
+      if(authorityDenied(error))denyAccess(error);
+      else{outputGeneration++;update({connection:"disconnected",outputLoading:outputFlight,error:"Host snapshot unavailable. Any displayed data is stale."});}
+    }
+  }
+  async function runCommand(action,input,output=false){
+    commandFlight=true;outputFlight=output;
+    update({busy:true,outputLoading:outputFlight});
+    try{return await command(action,input);}
+    finally{
+      // Release on actual settlement, before an ACK's follow-up snapshot.
+      commandFlight=false;outputFlight=false;
+      update({busy:false,outputLoading:false});
+    }
+  }
+  async function drainAfterCommand(){
+    if(refreshAgain&&!refreshFlight&&!disposed)await api.refresh();
+  }
   const api={
     get state(){return state;},
     select(value){
       if(!id(value))return;
-      generation++;outputGeneration++;
-      update({selectedId:value,loading:false,output:null,outputLoading:false,actionError:null,actionNotice:null});remember(value);
+      generation++;outputGeneration++;queueCurrent();
+      update({selectedId:value,loading:!!refreshFlight,output:null,outputLoading:outputFlight,actionError:null,actionNotice:null});remember(value);
     },
-    clearSelection(){generation++;outputGeneration++;update({selectedId:null,loading:false,output:null,outputLoading:false});remember(null);},
+    clearSelection(){generation++;outputGeneration++;queueCurrent();update({selectedId:null,loading:!!refreshFlight,output:null,outputLoading:outputFlight});remember(null);},
     setTab(tab){if(["Activity","Changes","Output","Evidence"].includes(tab))update({tab});},
-    async refresh(){
-      const request=++generation,selectedId=state.selectedId;
-      update({loading:true});
-      try{
-        const next=normalizeSnapshot(await snapshot({selectedId,after:state.after}));
-        if(disposed||request!==generation)return;
-        const sameScope=next.scopeId&&next.scopeId===state.snapshot?.scopeId;
-        const sameEpoch=state.snapshot?.ownerEpoch===next.ownerEpoch&&state.snapshot?.cursor.consumerId===next.cursor.consumerId;
-        if(state.snapshot?.scopeId===next.scopeId&&sameEpoch&&next.cursor.sequence<state.snapshot.cursor.sequence){update({loading:false});return;}
-        let chosen=selectedId;
-        const changedScope=state.snapshot&&state.snapshot.scopeId!==next.scopeId;
-        if(changedScope||!sameScope&&!sameEpoch){
-          chosen=null;
-          if(next.scopeId)try{const restored=restoreSelection(next.scopeId);if(id(restored))chosen=restored;}catch{}
-        }
-        if(!next.scopeId&&!next.sessions.some(s=>s.taskSessionId===chosen))chosen=null;
-        const outputReset=changedScope||!sameEpoch||chosen!==state.selectedId?clearOutput():{};
-        update({snapshot:next,selectedId:chosen,connection:"connected",loading:false,error:null,gap:false,...outputReset,...(state.connection==="denied"?{actionError:null}:{})});
-        // Explicitly restored selection is fetched under this new authenticated
-        // scope; the old scope's detail is never reused.
-        if(chosen&&chosen!==selectedId)await api.refresh();
-      }catch(error){
-        if(disposed||request!==generation)return;
-        if(authorityDenied(error))denyAccess(error);
-        else{outputGeneration++;update({connection:"disconnected",loading:false,outputLoading:false,error:"Host snapshot unavailable. Any displayed data is stale."});}
-      }
+    refresh(){
+      if(disposed)return Promise.resolve();
+      refreshAgain=true;
+      if(refreshFlight){generation++;return refreshFlight;}
+      // Install the gate before invoking user/transport callbacks. All callers
+      // await the real drain, including any single coalesced follow-up.
+      let resolve,reject;
+      const flight=new Promise((yes,no)=>{resolve=yes;reject=no;});
+      refreshFlight=flight;
+      void (async()=>{
+        try{
+          update({loading:true});
+          while(refreshAgain&&!disposed){refreshAgain=false;await refreshOnce();}
+        }finally{refreshFlight=null;update({loading:false});}
+      })().then(resolve,reject);
+      return flight;
     },
     async nextPage(){const next=state.snapshot?.next;if(!next||state.loading)return;update({pages:[...state.pages,state.after].slice(-100),after:next});await api.refresh();},
     async previousPage(){if(!state.pages.length||state.loading)return;const pages=state.pages.slice();const after=pages.pop();update({pages,after});await api.refresh();},
     async act(action,input){
-      if(state.busy||disposed)return null;
+      if(commandFlight||disposed)return null;
       if(typeof command!=="function"||!state.snapshot?.commands[action]?.available){update({actionError:"This action is unavailable from the current host."});return null;}
       const selected=state.selectedId,scope=state.snapshot.scopeId;
-      update({busy:true,actionError:null,actionNotice:null});
+      update({actionError:null,actionNotice:null});
       try{
-        const result=await command(action,input);
+        const result=await runCommand(action,input);
         if(disposed||scope!==state.snapshot?.scopeId)return null;
         // Retain a definite ACK for idempotency-key cleanup, but never paint
         // its notice or change selection after the user has moved elsewhere.
@@ -113,31 +154,37 @@ export function createPresentationModel({snapshot,command,notify=()=>{},restoreS
         update({actionNotice:action==="job.cancel"?(result.stopConfirmed?(result.job?.state==="outcome-unknown"?"Job stop confirmed; command outcome unknown.":"Job stop confirmed."):"Cancellation requested. Waiting for confirmed stop."):"Saved by the host."});
         await api.refresh();return result;
       }catch(error){if(!disposed&&scope===state.snapshot?.scopeId){if(authorityDenied(error))denyAccess(error);else if(state.selectedId===selected)update({actionError:errorMessage(error)});}return null;}
-      finally{update({busy:false});}
+      finally{await drainAfterCommand();}
     },
     async loadOutput(jobId,{reset=false}={}){
-      if(!id(jobId)||!state.selectedId||state.outputLoading||typeof command!=="function")return;
+      if(!id(jobId)||!state.selectedId||commandFlight||disposed||typeof command!=="function")return;
       const taskSessionId=state.selectedId,scope=state.snapshot?.scopeId,request=++outputGeneration;
       const previous=!reset&&state.output?.jobId===jobId?state.output:null;
-      update({outputLoading:true,actionError:null});
+      update({actionError:null});
       try{
-        const result=await command("job.output",{taskSessionId,jobId,afterSeq:previous?.nextSeq??0});
+        const result=await runCommand("job.output",{taskSessionId,jobId,afterSeq:previous?.nextSeq??0},true);
         if(disposed||request!==outputGeneration||taskSessionId!==state.selectedId||scope!==state.snapshot?.scopeId)return;
         const joined=(previous?.text??"")+str(result.text,LIMITS.outputChars);
-        update({output:{jobId,text:joined.slice(-LIMITS.outputChars),nextSeq:result.nextSeq??0,hasMore:result.hasMore===true,truncated:result.truncated===true||previous?.truncated===true||joined.length>LIMITS.outputChars,unavailable:result.outputAvailable!==true},outputLoading:false});
-      }catch(error){if(!disposed&&request===outputGeneration&&scope===state.snapshot?.scopeId){if(authorityDenied(error))denyAccess(error);else update({outputLoading:false,actionError:errorMessage(error)});}}
+        update({output:{jobId,text:joined.slice(-LIMITS.outputChars),nextSeq:result.nextSeq??0,hasMore:result.hasMore===true,truncated:result.truncated===true||previous?.truncated===true||joined.length>LIMITS.outputChars,unavailable:result.outputAvailable!==true}});
+      }catch(error){if(!disposed&&request===outputGeneration&&scope===state.snapshot?.scopeId){if(authorityDenied(error))denyAccess(error);else update({actionError:errorMessage(error)});}}
+      finally{await drainAfterCommand();}
     },
-    disconnected(){generation++;outputGeneration++;update({connection:state.connection==="denied"?"denied":"disconnected",loading:false,outputLoading:false,error:state.connection==="denied"?state.error:"Host disconnected. Any displayed data is stale."});},
+    disconnected(){generation++;outputGeneration++;refreshAgain=false;update({connection:state.connection==="denied"?"denied":"disconnected",loading:!!refreshFlight,outputLoading:outputFlight,error:state.connection==="denied"?state.error:"Host disconnected. Any displayed data is stale."});},
     events(message){
       if(disposed||!message||message.kind!=="events")return false;
       const cursor=message.cursor,previous=state.snapshot?.cursor;
       if(!validCursor(cursor))return false;
-      if(!previous)return true;
-      if(cursor.consumerId!==previous.consumerId)return false;
-      if(cursor.producerEpoch===previous.producerEpoch&&cursor.sequence<=previous.sequence&&!message.gap)return false;
-      update({gap:message.gap===true||cursor.producerEpoch!==previous.producerEpoch});return true;
+      if(previous&&cursor.consumerId!==previous.consumerId)return false;
+      const latest=Math.max(-1,...[previous,eventCursor].filter(value=>value?.consumerId===cursor.consumerId&&value.producerEpoch===cursor.producerEpoch).map(value=>value.sequence));
+      if(cursor.sequence<=latest&&!message.gap)return false;
+      eventCursor={consumerId:cursor.consumerId,producerEpoch:cursor.producerEpoch,sequence:Math.max(cursor.sequence,latest)};
+      // Invalidate delivery immediately without pretending its physical
+      // snapshot/command permit has been released. A pending flight drains
+      // the latest view itself; otherwise the UI's event debounce schedules it.
+      generation++;outputGeneration++;queueCurrent();
+      update({loading:!!refreshFlight,outputLoading:outputFlight,gap:message.gap===true||!!previous&&cursor.producerEpoch!==previous.producerEpoch});return true;
     },
-    dispose(){disposed=true;generation++;outputGeneration++;}
+    dispose(){disposed=true;generation++;outputGeneration++;refreshAgain=false;}
   };
   return api;
 }

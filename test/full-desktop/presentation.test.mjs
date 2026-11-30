@@ -15,14 +15,27 @@ test("explicit selection, refresh, tab and host epoch boundaries",async()=>{
   raw={...raw,cursor:{...raw.cursor,consumerId:"new-consumer"}};await m.refresh();
   assert.equal(m.state.selectedId,null);
 });
-test("out-of-order refresh and disconnect cannot resurrect stale state",async()=>{
-  const pending=[];const m=createPresentationModel({snapshot:()=>new Promise(resolve=>pending.push(resolve))});
+test("refreshes share one physical flight, coalesce latest intent, and fence disconnect",async()=>{
+  const pending=[];let secondStarted;
+  const second=new Promise(resolve=>{secondStarted=resolve;});
+  const m=createPresentationModel({snapshot:()=>new Promise(resolve=>{
+    pending.push(resolve);if(pending.length===2)secondStarted();
+  })});
   const a=m.refresh(),b=m.refresh();
-  const raw=fixtureSnapshot();pending[1]({...raw,cursor:{...raw.cursor,sequence:7}});await b;
-  pending[0](raw);await a;assert.equal(m.state.snapshot.cursor.sequence,7);
-  const c=m.refresh();m.disconnected();pending[2](raw);await c;
+  assert.equal(a,b,"callers await the same physical drain");
+  assert.equal(pending.length,1,"a second request is queued rather than overlapping");
+  const raw=fixtureSnapshot();pending[0](raw);await second;
+  pending[1]({...raw,cursor:{...raw.cursor,sequence:7}});await Promise.all([a,b]);
+  assert.equal(m.state.snapshot.cursor.sequence,7);assert.equal(m.state.loading,false);
+  const c=m.refresh();m.disconnected();
+  assert.equal(m.state.loading,true,"disconnect invalidates delivery, not the active permit");
+  pending[2](raw);await c;
   assert.equal(m.state.connection,"disconnected");assert.equal(m.state.snapshot.cursor.sequence,7);
+  assert.equal(m.state.loading,false);
+  const d=m.refresh(),e=m.refresh();m.dispose();pending[3](raw);
+  await Promise.all([d,e]);assert.equal(pending.length,4,"dispose drains the active request without starting the queued one");
 });
+
 test("gap requests refresh only for this consumer, and errors retain stale marker",async()=>{
   let fail=false;const raw=fixtureSnapshot();const m=createPresentationModel({snapshot:async()=>{if(fail)throw Error("offline");return raw;}});
   await m.refresh();
@@ -75,7 +88,7 @@ test("output authorization denial clears previously visible data",async()=>{
   assert.equal(m.state.output,null);assert.equal(m.state.outputLoading,false);
 });
 
-test("snapshot denial fences a pending output response and later snapshot",async()=>{
+test("queued snapshot denial clears the account view and fences pending output",async()=>{
   let outputResolve,snapshotResolve,denied=false,pendingSnapshot=false;
   const raw={...fixtureSnapshot(),scopeId:"scope-a"};
   const m=createPresentationModel({snapshot:async()=>{
@@ -86,9 +99,11 @@ test("snapshot denial fences a pending output response and later snapshot",async
   await m.refresh();m.select("fixture-rel-52");
   const output=m.loadOutput("job-a");
   pendingSnapshot=true;const oldRefresh=m.refresh();
-  denied=true;await m.refresh();
-  outputResolve({text:"late private output",nextSeq:1,outputAvailable:true});
-  snapshotResolve(raw);await Promise.all([output,oldRefresh]);
+  denied=true;const deniedRefresh=m.refresh();
+  snapshotResolve(raw);await Promise.all([oldRefresh,deniedRefresh]);
+  assert.equal(m.state.connection,"denied");assert.equal(m.state.snapshot,null);
+  assert.equal(m.state.outputLoading,true,"the denied view does not release the still-pending output permit");
+  outputResolve({text:"late private output",nextSeq:1,outputAvailable:true});await output;
   assert.equal(m.state.connection,"denied");assert.equal(m.state.snapshot,null);
   assert.equal(m.state.output,null);assert.equal(m.state.outputLoading,false);
 });
@@ -146,4 +161,78 @@ test("a previous selection cannot deliver output into the next session",async()=
   const output=m.loadOutput("job-a");m.select("fixture-rel-53");
   finish({text:"private previous output",nextSeq:1,outputAvailable:true});await output;
   assert.equal(m.state.output,null);assert.equal(m.state.outputLoading,false);
+});
+
+test("an unavailable owned selection clears output and saved ID, while off-page selection stays valid",async()=>{
+  const base={...fixtureSnapshot(),scopeId:"scope-a"},selectedId=base.sessions[0].taskSessionId;
+  const saved=new Map([["scope-a",selectedId]]),remembered=[];
+  let raw={...base,detail:base.sessions[0],selectedUnavailable:false},pendingOutput,pendingSnapshot,holdOutput=false,holdSnapshot=false;
+  const m=createPresentationModel({snapshot:async()=>{
+    if(holdSnapshot){holdSnapshot=false;return new Promise(resolve=>{pendingSnapshot=resolve;});}
+    return raw;
+  },command:async()=>{
+    if(holdOutput)return new Promise(resolve=>{pendingOutput=resolve;});
+    return {text:"CURRENT_PRIVATE_OUTPUT",nextSeq:1,outputAvailable:true};
+  },restoreSelection:scope=>saved.get(scope)??null,rememberSelection:(scope,id)=>{
+    remembered.push([scope,id]);if(id)saved.set(scope,id);else saved.delete(scope);
+  }});
+  await m.refresh();assert.equal(m.state.selectedId,selectedId);
+  await m.loadOutput("job-a");
+  raw={...raw,sessions:raw.sessions.filter(s=>s.taskSessionId!==selectedId)};
+  await m.refresh();assert.equal(m.state.selectedId,selectedId,"absence from this page never implies deletion");
+  assert.equal(m.state.output.text,"CURRENT_PRIVATE_OUTPUT");
+  holdOutput=true;const oldOutput=m.loadOutput("job-a");
+  holdSnapshot=true;const oldSnapshot=m.refresh();
+  const captured=raw;
+  raw={...raw,selectedUnavailable:true,detail:null,cursor:{...raw.cursor,sequence:raw.cursor.sequence+1}};
+  const current=m.refresh();pendingSnapshot(captured);await Promise.all([oldSnapshot,current]);
+  assert.equal(m.state.selectedId,null);assert.equal(m.state.output,null);
+  assert.equal(m.state.outputLoading,true,"data is cleared while the physical output request drains");
+  assert.equal(saved.has("scope-a"),false);assert.deepEqual(remembered.at(-1),["scope-a",null]);
+  pendingOutput({text:"LATE_DELETED_OUTPUT",nextSeq:99,outputAvailable:true});await oldOutput;
+  assert.equal(m.state.selectedId,null);assert.equal(m.state.output,null);assert.equal(m.state.snapshot.detail,null);
+  assert.equal(m.state.outputLoading,false);assert.match(m.state.actionNotice,/unavailable/);
+  raw={...raw,selectedUnavailable:false};await m.refresh();
+  assert.equal(m.state.selectedId,null,"a later refresh does not restore the deleted saved ID");
+});
+
+test("one invalidation drains a single-permit transport and applies the current deleted selection",async()=>{
+  const base={...fixtureSnapshot(),scopeId:"scope-a",commands:{"job.cancel":{available:true}}},selectedId=base.sessions[0].taskSessionId;
+  let raw={...base,detail:base.sessions[0],selectedUnavailable:false},holdSnapshot=false,finishSnapshot,finishOutput;
+  let snapshotActive=false,commandActive=false,snapshotCalls=0,commandCalls=0,overlaps=0;
+  const m=createPresentationModel({snapshot:async()=>{
+    if(snapshotActive){overlaps++;throw Error("snapshot_busy");}
+    snapshotActive=true;snapshotCalls++;
+    try{
+      if(holdSnapshot){holdSnapshot=false;return await new Promise(resolve=>{finishSnapshot=resolve;});}
+      return raw;
+    }finally{snapshotActive=false;}
+  },command:async()=>{
+    if(commandActive){overlaps++;throw Error("command_busy");}
+    commandActive=true;commandCalls++;
+    try{return await new Promise(resolve=>{finishOutput=resolve;});}finally{commandActive=false;}
+  }});
+  await m.refresh();m.select(selectedId);
+  const oldOutput=m.loadOutput("job-a");holdSnapshot=true;const oldSnapshot=m.refresh();
+  const captured={...raw,detail:{...raw.detail,summary:"OLD_SNAPSHOT_AFTER_EVENT"}};
+  const cursor={...base.cursor,sequence:base.cursor.sequence+1};
+  raw={...raw,detail:null,selectedUnavailable:true,cursor};
+  assert.equal(m.events({kind:"events",cursor}),true);
+  assert.equal(m.state.loading,true);assert.equal(m.state.outputLoading,true);assert.equal(m.state.busy,true);
+  await m.loadOutput("job-a");
+  assert.equal(await m.act("job.cancel",{taskSessionId:selectedId,jobId:"job-a"}),null);
+  assert.equal(commandCalls,1,"logical invalidation must not release the shared command permit");
+  finishSnapshot(captured);await oldSnapshot;
+  assert.equal(snapshotCalls,3,"the lone event schedules exactly one current snapshot after the old one drains");
+  assert.equal(m.state.selectedId,null);assert.equal(m.state.snapshot.detail,null);assert.equal(m.state.output,null);
+  assert.equal(m.state.connection,"connected");assert.equal(m.state.loading,false);assert.equal(m.state.outputLoading,true);
+  finishOutput({text:"DELETED_OUTPUT_AFTER_EVENT",nextSeq:1,outputAvailable:true});await oldOutput;
+  assert.equal(m.state.output,null);assert.equal(m.state.outputLoading,false);assert.equal(m.state.busy,false);
+  assert.equal(overlaps,0,"neither snapshot_busy nor command_busy was generated");
+  assert.equal(snapshotCalls,3,"output settlement does not duplicate the already-drained current refresh");
+  // Even a newly requested response older than the authenticated event cannot
+  // repopulate detail. Only the matching/newer cursor is current authority.
+  raw={...raw,cursor:base.cursor,detail:{...base.sessions[0],summary:"OLD_CURSOR_AFTER_EVENT"}};
+  await m.refresh();assert.equal(m.state.snapshot.detail,null);
+  assert.equal(m.events({kind:"events",cursor}),false,"duplicate invalidation is ignored");
 });

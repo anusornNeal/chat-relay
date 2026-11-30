@@ -91,6 +91,27 @@ test("retained diagnostic aggregates expire with events and do not grow by actio
   now=101;
   assert.deepEqual(d.read({principal:scope}).metrics.actions,[]);
 });
+
+test("logical deletion forgets scoped diagnostic data and cannot seed a new ring from its own completion",async()=>{
+  const {diagnostics:d}=await fixture();
+  const mode=invocation("full.diagnostics.mode","task",{mode:"profile",confirmed:true,durationMs:1000});
+  await d.configure(mode,parsed(mode));
+  const work=invocation("full.workspace.read");
+  d.completed(parsed(work),{ok:true,result:{}},performance.now());
+  const exp=invocation("full.diagnostics.export","task",{confirmed:true});
+  const before=await d.exportSnapshot(exp,parsed(exp));
+  assert.equal(before.activity.events.length,1);assert.equal(before.activity.mode,"profile");
+  assert.equal(d.forgetSession({...principal,accountId:"foreign",taskSessionId:"task"}),false);
+  assert.equal((await d.exportSnapshot(exp,parsed(exp))).activity.events.length,1);
+  assert.equal(d.forgetSession({...principal,taskSessionId:"task"}),true);
+  d.completed(parsed(invocation("full.session.delete")),{ok:true,result:{acknowledged:true}},performance.now());
+  d.completed(parsed(work),{ok:false,error:"full_unauthorized"},performance.now());
+  const after=await d.exportSnapshot(exp,parsed(exp));
+  assert.equal(after.activity.events.length,0);assert.equal(after.activity.mode,"normal");
+  assert.equal(after.activity.instrumentation.samples,0);
+  d.close();
+});
+
 test("resource metrics reuse existing sampler and never start idle polling",()=>{
   let samples=0;
   const admission=new FullResourceAdmission({samplePressure:()=>{samples++;return {memoryPressure:false};}});

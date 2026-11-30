@@ -253,7 +253,7 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
       const existing=starts.get(jobId);
       if(existing){check(existing.fingerprint===fingerprint,"full_idempotency_conflict");return existing.promise;}
       const promise=Promise.resolve().then(()=>start(invocation,parsed,jobId,fingerprint));
-      starts.set(jobId,{fingerprint,promise});
+      starts.set(jobId,{owner,fingerprint,promise});
       try{return await promise;}finally{starts.delete(jobId);}
     }
     const job=await rpc(invocation,"lookup",input.jobId);
@@ -298,6 +298,14 @@ export async function createRemoteJobBroker({host,artifact,scheduler,terminalEna
     await waitBounded(pending(),3000);
     return active.size===0&&!stuck&&starts.size===0;
   }
+  function assertSessionIdle(owner){
+    check(![...active.values(),...held.values(),...starts.values()].some(entry=>sameOwner(entry.owner,owner)),"full_session_busy");
+  }
+  function forgetSession(owner){
+    // Called only after durable logical deletion. Never cancel a process or
+    // release a lease here; admission and durable guards must already be idle.
+    for(const [jobId,entry] of retained)if(sameOwner(entry.owner,owner))retained.delete(jobId);
+  }
   await recoverStartup();
-  return Object.freeze({dispatch,close,recoveryEnabled:!!native.recover,blocksLegacyEffects:()=>stuck||starts.size>0||active.size>0||held.size>0});
+  return Object.freeze({dispatch,close,assertSessionIdle,forgetSession,recoveryEnabled:!!native.recover,blocksLegacyEffects:()=>stuck||starts.size>0||active.size>0||held.size>0});
 }

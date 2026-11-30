@@ -620,14 +620,58 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     return read(()=>{const row=owned(principal,taskSessionId);const entries=db.prepare("SELECT resource_id,value FROM claims WHERE session_id=? AND resource_id>? ORDER BY resource_id LIMIT ?").all(row.id,after,limit+1);
       return {items:entries.slice(0,limit).map(x=>parse(x.value)),next:entries.length>limit?entries[limit-1].resource_id:null};});
   }
-  function deleteSession({principal,taskSessionId,confirmed=false}){
+  // Trusted host only: this raw dataset contains private workspace/recovery
+  // metadata. Project it before hashing, paging or crossing the public boundary.
+  // There is no asynchronous yield between these reads in the sole store writer.
+  function readSessionExport({principal,taskSessionId,confirmed=false}={}){
+    requireStore(confirmed===true,"full_export_confirmation_required");
+    return read(()=>{
+      const row=owned(principal,taskSessionId);
+      const workspace=db.prepare("SELECT value FROM workspaces WHERE session_id=?").get(row.id);
+      const revision=db.prepare("SELECT value FROM workspace_revisions WHERE session_id=?").get(row.id);
+      const jobs=db.prepare("SELECT value FROM jobs WHERE session_id=? ORDER BY job_id LIMIT ?").all(row.id,LIMITS.jobs+1);
+      const claims=db.prepare("SELECT value FROM claims WHERE session_id=? ORDER BY resource_id LIMIT ?").all(row.id,LIMITS.claims+1);
+      const history=db.prepare("SELECT seq,event FROM history WHERE session_id=? ORDER BY seq LIMIT ?").all(row.id,LIMITS.history+1);
+      requireStore(jobs.length<=LIMITS.jobs&&claims.length<=LIMITS.claims&&history.length<=LIMITS.history,"full_export_limit");
+      return {schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,session:publicSession(row),
+        workspace:workspace?parse(workspace.value):null,workspaceRevision:revision?parse(revision.value):null,
+        jobs:jobs.map(item=>parse(item.value)),claims:claims.map(item=>parse(item.value)),
+        history:history.map(item=>({...parse(item.event),storeSequence:item.seq})),
+        historyFloor:row.history_floor,historySequence:row.history_seq};
+    });
+  }
+  function deletableSession({principal,taskSessionId,confirmed=false,expectedRevision}={}){
     requireStore(confirmed===true,"full_delete_confirmation_required");
+    const row=owned(principal,taskSessionId,"write");
+    if(expectedRevision!==undefined){
+      requireStore(Number.isSafeInteger(expectedRevision)&&expectedRevision>=1,"full_revision_required");
+      requireStore(row.revision===expectedRevision,"full_revision_conflict");
+    }
+    requireStore(closed(row.status),"full_session_active");
+    for(const job of db.prepare("SELECT value FROM jobs WHERE session_id=?").all(row.id))
+      requireStore(jobIsSettled(parse(job.value)),"full_jobs_unresolved");
+    for(const claim of db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id))
+      requireStore(parse(claim.value).state==="released","full_resources_unresolved");
+    return row;
+  }
+  function checkDeleteSession(args){
+    return read(()=>{
+      const row=deletableSession(args);
+      const workspace=db.prepare("SELECT value FROM workspaces WHERE session_id=?").get(row.id);
+      return {allowed:true,taskSessionId:row.id,revision:row.revision,status:row.status,workspace:workspace?parse(workspace.value):null};
+    });
+  }
+  function deleteSession(args){
     return write(()=>{
-      const row=owned(principal,taskSessionId,"write");
-      requireStore(closed(row.status),"full_session_active");
-      for(const job of db.prepare("SELECT value FROM jobs WHERE session_id=?").all(row.id))requireStore(jobIsSettled(parse(job.value)),"full_jobs_unresolved");
-      for(const claim of db.prepare("SELECT value FROM claims WHERE session_id=?").all(row.id))requireStore(parse(claim.value).state==="released","full_resources_unresolved");
-      db.prepare("DELETE FROM sessions WHERE id=?").run(row.id);return {acknowledged:true};
+      // The precheck is advisory, never a reusable authority token. Repeat all
+      // guards in the same transaction as DELETE and acknowledge only COMMIT.
+      const row=deletableSession(args);
+      const removed=db.prepare("DELETE FROM sessions WHERE id=? AND revision=?").run(row.id,row.revision);
+      requireStore(removed.changes===1,"full_revision_conflict");
+      // previous_id is historical metadata, not a cascade relation. Successors
+      // survive and may refer to an explicitly deleted, unavailable predecessor.
+      // This logical deletion never touches workspace/Git files or OS leases.
+      return {acknowledged:true};
     });
   }
   function close(){
@@ -635,5 +679,5 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
     try{transaction(db,()=>{guard();reconcileUncertain(db);db.prepare("UPDATE store_owner SET epoch=NULL WHERE id=1").run();});}
     finally{disposed=true;try{db.close();}finally{ownerGuard.close();}}
   }
-  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,lookupDesktopAction,beginDesktopAction,finishDesktopAction,unresolvedResources,listRecoverableJobs,recoverOwnedJob,lookupOwnedJob,verificationJobs,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,deleteSession,close});
+  return Object.freeze({schemaVersion:STORE_SCHEMA_VERSION,ownerEpoch,ensure,checkpoint,setWorkspace,readWorkspaceRevision,publishWorkspaceRevision,setClaim,lookupDesktopAction,beginDesktopAction,finishDesktopAction,unresolvedResources,listRecoverableJobs,recoverOwnedJob,lookupOwnedJob,verificationJobs,reserveOwnedJob,finishOwnedJob,registerJob,getJob,cancellationTarget,recordJobEvent,listJobs,listClaims,appendHistory,snapshot,acknowledgeConsumer,listSessions,readSessionExport,checkDeleteSession,deleteSession,close});
 }

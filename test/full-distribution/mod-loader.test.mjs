@@ -57,6 +57,32 @@ test("signed exact artifact installs then starts offline; negotiated capabilitie
   assert.equal(offline.ok,true,JSON.stringify(offline));assert.equal(offline.artifact.artifactId,online.artifact.artifactId);assert.equal(calls,1);
   assert.equal((await resolveFullMod({...options,requestedVersion:"9.9.9"})).reason,"full_cache_missing");
 });
+test("signed lifecycle capability is optional across installed-cache reuse and older callers",async t=>{
+  const {options}=await setup(t);
+  const capabilities=["full.sessions","full.sessions.lifecycle"];
+  const fixture=release({manifestChanges:{capabilities}});
+  let sourceCalls=0;
+  const installed=await resolveFullMod({...options,supportedCapabilities:capabilities,
+    provider:async()=>{sourceCalls++;return fixture;}});
+  assert.equal(installed.ok,true,JSON.stringify(installed));
+  assert.equal(installed.activation,"ready");
+  assert.deepEqual(installed.artifact.capabilities,capabilities);
+
+  // Negotiation is performed again from the verified signed manifest. Reusing
+  // the same immutable archive never grants a capability the caller lacks.
+  const oldCaller=await resolveFullMod(options);
+  assert.equal(oldCaller.ok,true,JSON.stringify(oldCaller));
+  assert.equal(oldCaller.artifact.artifactId,installed.artifact.artifactId);
+  assert.deepEqual(oldCaller.artifact.capabilities,["full.sessions"]);
+
+  const currentCaller=await resolveFullMod({...options,supportedCapabilities:capabilities,
+    provider:async()=>{sourceCalls++;throw Error("offline provider must not be called");}});
+  assert.equal(currentCaller.ok,true,JSON.stringify(currentCaller));
+  assert.equal(currentCaller.artifact.artifactId,installed.artifact.artifactId);
+  assert.deepEqual(currentCaller.artifact.capabilities,capabilities);
+  assert.equal(sourceCalls,1);
+  assert.match(await fs.readFile(currentCaller.artifact.executablePath,"utf8"),/fixture/);
+});
 test("reject forged signatures, bad hash and incompatible target before installation",async t=>{
   const {options}=await setup(t);
   const other=generateKeyPairSync("ed25519");

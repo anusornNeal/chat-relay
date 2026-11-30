@@ -169,7 +169,7 @@ try{
     const r=await direct(owner,{action:"agent.config"});
     if(!r.ok)return null;
     const caps=r.data.payload?.protocol?.capabilities??[];
-    const missing=["full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.verification","full.diagnostics",...(raw.capabilities.includes("full.jobs")?["full.jobs"]:[])].filter(cap=>!caps.includes(cap));
+    const missing=["full.sessions",...(raw.capabilities.includes("full.sessions.lifecycle")?["full.sessions.lifecycle"]:[]),"full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.verification","full.diagnostics",...(raw.capabilities.includes("full.jobs")?["full.jobs"]:[])].filter(cap=>!caps.includes(cap));
     if(missing.length)throw new Error("missing capabilities: "+missing.join(", "));
     return r.data.payload;
   };
@@ -350,6 +350,86 @@ try{
     assert.equal(worktreeSnapshot(),beforeWorktrees);
     console.log("PASS actual MCP owned document directory, file edits/read, native generation, context ACK, ACL and no Git worktree");
   }
+
+  let deletedLifecycleId=null,deletedLifecycleFile=null,lifecycleExportPages=0;
+  if(raw.capabilities.includes("full.sessions.lifecycle")){
+    deletedLifecycleId=await newSession("explicit-lifecycle");
+    const taskSessionId=deletedLifecycleId,artifactRoot=path.join(allowed,"lifecycle-files");
+    await fs.mkdir(artifactRoot);
+    const binding=await call(owner,"full.workspace.ensure",{taskSessionId,kind:"artifact",artifactRoot});
+    deletedLifecycleFile=path.join(artifactRoot,binding.binding.workspaceId,"preserved.txt");
+    assert.equal((await call(owner,"full.workspace.edit",{taskSessionId,operations:[{op:"create",relativePath:"preserved.txt",content:"Workspace file survives logical session deletion\n"}]})).succeeded,1);
+    await call(owner,"full.intelligence.context",{taskSessionId,consumerId:"lifecycle-context"});
+    let settledJobId=null;
+    if(raw.capabilities.includes("full.jobs")){
+      const job=await call(owner,"full.job.start",{taskSessionId,idempotencyKey:"lifecycle-output",
+        command:platformCommand("Write-Output 'LIFECYCLE_PRIVATE_OUTPUT_FIXTURE'","console.log('LIFECYCLE_PRIVATE_OUTPUT_FIXTURE')"),timeoutMs:10000});
+      settledJobId=job.job.jobId;
+      await waitFor("lifecycle native job settlement",async()=>{
+        const state=await call(owner,"full.job.status",{taskSessionId,jobId:settledJobId});
+        return state.job.state==="exited"&&!state.liveOwner?state:false;
+      });
+      const output=await call(owner,"full.job.read",{taskSessionId,jobId:settledJobId});
+      assert.equal(output.outputAvailable,true);
+      assert.ok(output.chunks.map(chunk=>chunk.text??"").join("").includes("LIFECYCLE_PRIVATE_OUTPUT_FIXTURE"));
+    }
+    const current=await call(owner,"full.session.snapshot",{taskSessionId});
+    await denied(owner,"full.session.export",{taskSessionId});
+    await denied(reader.token,"full.session.export",{taskSessionId,confirmed:true});
+    await denied(reader.token,"full.session.delete",{taskSessionId,confirmed:true,expectedRevision:current.session.revision});
+    await denied(owner,"full.session.delete",{taskSessionId,confirmed:true,expectedRevision:current.session.revision});
+    const sections=new Map();let exportId=null,nextCursor,firstCursor=null,counts;
+    do{
+      assert.ok(lifecycleExportPages<32,"bounded retained export must finish");
+      const page=await call(owner,"full.session.export",{taskSessionId,confirmed:true,...(nextCursor?{cursor:nextCursor}:{})});
+      lifecycleExportPages++;assert.equal(page.format,"chat-relay.session-export");
+      assert.equal(page.taskSessionId,taskSessionId);assert.ok(Buffer.byteLength(JSON.stringify(page))<=49152);
+      assert.equal(page.budget.unit,"utf8-json-bytes");assert.equal(page.retention.scope,"all-retained-public-session-records");
+      if(exportId===null){exportId=page.exportId;counts=page.retention.counts;firstCursor=page.nextCursor;}
+      else{assert.equal(page.exportId,exportId);assert.deepEqual(page.retention.counts,counts);}
+      const rows=sections.get(page.section)??[];assert.equal(page.offset,rows.length);rows.push(...page.items);sections.set(page.section,rows);
+      assert.equal(page.complete,page.nextCursor===null);nextCursor=page.nextCursor;
+    }while(nextCursor);
+    for(const [section,count]of Object.entries(counts))assert.equal(sections.get(section)?.length??0,count);
+    const publicText=JSON.stringify([...sections.values()]);
+    for(const forbidden of ['"rootRef":','"primaryRootRef":','"requestFingerprint":','"recovery":','"command":',"LIFECYCLE_PRIVATE_OUTPUT_FIXTURE","Workspace file survives logical session deletion"])
+      assert.equal(publicText.includes(forbidden),false,"private material omitted: "+forbidden);
+    assert.equal(sections.get("session")[0].taskSessionId,taskSessionId);
+    if(settledJobId)assert.ok(sections.get("jobs").some(job=>job.jobId===settledJobId));
+    assert.ok(firstCursor,"retained workspace/history requires multiple pages");
+    const terminal=await call(owner,"full.task.status",{taskSessionId,expectedRevision:current.session.revision,status:"cancelled"});
+    await denied(owner,"full.session.export",{taskSessionId,confirmed:true,cursor:firstCursor});
+    await denied(owner,"full.session.delete",{taskSessionId,confirmed:true,expectedRevision:current.session.revision});
+    await denied(owner,"full.session.delete",{taskSessionId,expectedRevision:terminal.revision});
+    const deleted=await call(owner,"full.session.delete",{taskSessionId,confirmed:true,expectedRevision:terminal.revision});
+    assert.deepEqual(deleted,{acknowledged:true,taskSessionId,deletion:"logical",workspaceFilesDeleted:false,forensicErasure:false});
+    for(const operation of ["full.session.snapshot","full.session.export","full.diagnostics.snapshot"])
+      await denied(owner,operation,{taskSessionId,...(operation==="full.session.export"?{confirmed:true}:{})});
+    if(settledJobId)await denied(owner,"full.job.read",{taskSessionId,jobId:settledJobId});
+    await denied(owner,"full.session.delete",{taskSessionId,confirmed:true,expectedRevision:terminal.revision});
+    assert.equal(await fs.readFile(deletedLifecycleFile,"utf8"),"Workspace file survives logical session deletion\n");
+    assert.equal((await call(owner,"full.session.snapshot",{taskSessionId:id})).session.taskSessionId,id);
+
+    // This separately owned fixture proves current Worker grants are applied
+    // to lifecycle operations, independently of cross-account rejection.
+    const lifecycleReader=await admin("/admin/users",{id:"lifecycle-reader-"+suffix,name:"Lifecycle reader fixture"});
+    await admin("/admin/grants",{userId:lifecycleReader.user.id,agentId,scopes:["read","write"]});
+    const own=await waitFor("lifecycle writer grant",async()=>{
+      const response=await rawCall(lifecycleReader.token,"full.session.ensure",{intent:"create",idempotencyKey:"own-lifecycle"});
+      return succeeded(response)?response.data.payload.result.session:null;
+    });
+    const ended=await call(lifecycleReader.token,"full.task.status",{taskSessionId:own.taskSessionId,expectedRevision:own.revision,status:"cancelled"});
+    await admin("/admin/grants",{userId:lifecycleReader.user.id,agentId,scopes:["read"]});
+    await waitFor("lifecycle read-only grant",async()=>{
+      const response=await rawCall(lifecycleReader.token,"full.session.ensure",{intent:"create",idempotencyKey:"write-denied"});
+      return response.ok===false&&response.data.error==="permission_denied";
+    });
+    assert.equal((await call(lifecycleReader.token,"full.session.export",{taskSessionId:own.taskSessionId,confirmed:true})).taskSessionId,own.taskSessionId);
+    const readOnlyDelete=await rawCall(lifecycleReader.token,"full.session.delete",{taskSessionId:own.taskSessionId,confirmed:true,expectedRevision:ended.revision});
+    assert.equal(readOnlyDelete.ok,false);assert.equal(readOnlyDelete.data.error,"permission_denied");
+    console.log("PASS authenticated retained-session export, confirmation/ACL/CAS, logical deletion, private-data omission and preserved workspace files");
+  }
+
   if(raw.capabilities.includes("full.desktop")&&config.desktopEnabled){
     desktopId=await newSession("desktop-task");
     await call(owner,"full.workspace.ensure",{taskSessionId:desktopId,kind:"desktop"});
@@ -677,7 +757,14 @@ try{
     assert.equal((await call(owner,"full.session.snapshot",{taskSessionId:desktopId})).claimSummary.unresolved,0);
   }
   console.log("PASS real CLI restart, verified cache reactivation, durable SQLite, jobs, document and desktop receipt continuity");
-  console.log(JSON.stringify({ok:true,node:process.version,schema:raw.schema.writeVersion,artifactVersion:raw.version,fixtureTrust:true}));
+  if(deletedLifecycleId){
+    await denied(owner,"full.session.snapshot",{taskSessionId:deletedLifecycleId});
+    await denied(owner,"full.session.export",{taskSessionId:deletedLifecycleId,confirmed:true});
+    assert.equal(await fs.readFile(deletedLifecycleFile,"utf8"),"Workspace file survives logical session deletion\n");
+    console.log("PASS deleted session remains unavailable after actual runner restart while workspace files survive");
+  }
+  console.log(JSON.stringify({ok:true,node:process.version,schema:raw.schema.writeVersion,artifactVersion:raw.version,fixtureTrust:true,
+    sessionLifecycle:{exercised:deletedLifecycleId!==null,exportPages:lifecycleExportPages,deletedSessionAbsentAfterRestart:deletedLifecycleId!==null}}));
 }catch(error){
   console.error("Runner log:",runnerLogs);console.error("Worker log:",workerLogs);throw error;
 }finally{

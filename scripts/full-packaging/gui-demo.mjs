@@ -21,7 +21,7 @@ import {processTreeSnapshot} from "../../scripts/full-packaging/performance-proc
 if(process.argv[2]==="--control"){
   const directory=path.resolve(process.argv[3]??""),action=process.argv[4];
   const actions=["inspect","start-cancel-job","verify-cancelled","start-continuity-job","verify-window-closed","reopen-gui","await-complete",
-    "start-legacy-job","verify-legacy-window-closed","reopen-legacy-gui","complete-legacy-job","restart-runtime","verify-artifact-gui","seed-navigation","seed-selection","verify-selection","verify-shared-gui","finish","abort"];
+    "start-legacy-job","verify-legacy-window-closed","reopen-legacy-gui","complete-legacy-job","restart-runtime","verify-artifact-gui","seed-navigation","seed-selection","verify-selection","verify-shared-gui","prepare-delete-selected","delete-selected","verify-deleted-selection","reopen-deleted-gui","finish","abort"];
   assert.ok(path.basename(directory)==="commands"&&actions.includes(action),"Use the emitted commands directory and a declared action");
   const stat=await fs.lstat(directory);assert.ok(stat.isDirectory()&&!stat.isSymbolicLink());
   const input={action,...(action==="finish"?{uiObserved:(process.argv[5]??"").split(",").filter(Boolean)}:{})};
@@ -198,11 +198,21 @@ async function legacyStatus(){
   return direct({action:"terminal.read.compact",sessionId:report.legacy.sessionId,afterSeq:0,maxChars:1000,outputMode:"tail",outputChars:1000,waitMs:0});
 }
 async function reopenCompanion(which){
+  const deleted=which==="deleted";
+  if(deleted){
+    assert.equal(report.checks.deletedSelectionCleared,true);
+    await waitFor("deleted selection GUI normal exit",async()=>{
+      const tree=await sameCore(),previousGui=initialChildren[1];
+      return !tree.processes.some(process=>process.pid===previousGui.pid&&process.birth===previousGui.birth);
+    },15000);
+  }
   const before=await sameCore(),[host,previousGui]=initialChildren;
   assert.ok(!before.processes.some(process=>process.pid===previousGui.pid&&process.birth===previousGui.birth),"close the current GUI before reopening");
-  const beforeJob=which==="legacy"?await legacyStatus():await statusOf("continuity");
-  assert.equal(which==="legacy"?beforeJob.status:beforeJob.state,"running");
-  if(which!=="legacy")assert.equal(beforeJob.liveOwner,true);
+  const beforeJob=deleted?null:which==="legacy"?await legacyStatus():await statusOf("continuity");
+  if(!deleted){
+    assert.equal(which==="legacy"?beforeJob.status:beforeJob.state,"running");
+    if(which!=="legacy")assert.equal(beforeJob.liveOwner,true);
+  }
   companionRequest=spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
     cwd:repo,env:{...childEnvironment,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},
     stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
@@ -215,12 +225,20 @@ async function reopenCompanion(which){
   assert.ok(tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth),"Full host birth identity changed during GUI reopen");
   const gui=tree.processes.find(process=>process.ppid===currentCore.pid&&process.imageName?.toLowerCase()==="chat-relay-full-desktop.exe");
   initialChildren=[host,{pid:gui.pid,birth:gui.birth,imageName:gui.imageName}];
-  const snapshot=await full("full.session.snapshot",{taskSessionId});assert.equal(snapshot.cursor.producerEpoch,initialEpoch);
-  const afterJob=which==="legacy"?await legacyStatus():await statusOf("continuity");
-  assert.equal(which==="legacy"?afterJob.status:afterJob.state,"running");
-  if(which!=="legacy")assert.equal(afterJob.liveOwner,true);
+  const snapshot=await full("full.session.snapshot",{taskSessionId:deleted?report.selection.ids[0]:taskSessionId});
+  assert.equal(snapshot.cursor.producerEpoch,deleted?report.deletion.ownerEpoch:initialEpoch);
+  const afterJob=deleted?null:which==="legacy"?await legacyStatus():await statusOf("continuity");
+  if(!deleted){
+    assert.equal(which==="legacy"?afterJob.status:afterJob.state,"running");
+    if(which!=="legacy")assert.equal(afterJob.liveOwner,true);
+  }
   const result={corePid:currentCore.pid,coreBirth:currentCore.birth,hostPid:host.pid,hostBirth:host.birth,previousGuiPid:previousGui.pid,
-    guiPid:gui.pid,guiBirth:gui.birth,hostEpochUnchanged:true,connectionUnchanged:true,jobStillRunning:true,persistedSelection:await selectionState()};
+    guiPid:gui.pid,guiBirth:gui.birth,hostEpochUnchanged:true,connectionUnchanged:true,...(!deleted?{jobStillRunning:true}:{}),
+    persistedSelection:await selectionState(deleted?"":taskSessionId)};
+  if(deleted){
+    report.checks.sameCoreDuringDeletedSelectionReopen=true;report.checks.sameHostDuringDeletedSelectionReopen=true;
+    report.checks.deletedSelectionPreservedOnReopen=true;report.deletion.reopened=result;return result;
+  }
   report.checks.selectionFilePreserved=true;
   if(which==="legacy"){report.checks.legacyReopenedWhileRunning=true;report.legacy.reopened=result;}
   else{report.checks.windowReopenedWhileOwnedJobRunning=true;report.checks.sameCoreDuringWindowReopen=true;report.checks.sameHostDuringWindowReopen=true;report.reopened=result;}
@@ -332,8 +350,82 @@ async function selectionCommand(action){
   }
   throw new Error("unsupported selection fixture action");
 }
+async function deletionCommand(action){
+  assert.equal(report.checks.sharedWorkspaceChosenInGui,true,"complete the actual shared-workspace selection journey first");
+  const selectedId=report.selection.shared.taskSessionId;
+  if(action==="prepare-delete-selected"){
+    assert.ok(!report.deletion,"deletion fixture already prepared; inspect its recorded receipt instead of replaying it");
+    assert.ok((await ready()).protocol.capabilities.includes("full.sessions.lifecycle"),"lifecycle capability required");
+    await selectionState(selectedId);
+    const marker="GUI_DELETE_OUTPUT";
+    const launched=await full("full.job.start",{taskSessionId:selectedId,idempotencyKey:"gui-delete-output",
+      command:"[Console]::WriteLine('GUI_DELETE_OUTPUT'); exit 0",timeoutMs:10000});
+    const stopped=await waitFor("selected deletion fixture job completion",async()=>{
+      const value=await full("full.job.status",{taskSessionId:selectedId,jobId:launched.job.jobId});
+      return value.job?.state==="exited"&&!value.liveOwner?value:null;
+    },15000);
+    assert.equal(stopped.job.exitCode,0);
+    const output=await full("full.job.read",{taskSessionId:selectedId,jobId:launched.job.jobId});
+    assert.ok((output.chunks??[]).map(chunk=>chunk.text??"").join("").includes(marker),"real retained job output must exist before deletion");
+    const before=await full("full.session.snapshot",{taskSessionId:selectedId});
+    await full("full.task.status",{taskSessionId:selectedId,expectedRevision:before.session.revision,status:"completed"});
+    const completed=await full("full.session.snapshot",{taskSessionId:selectedId});
+    assert.equal(completed.session.status,"completed");
+    const pages=[],seen=new Set();let cursor;
+    do{
+      const page=await full("full.session.export",{taskSessionId:selectedId,confirmed:true,...(cursor?{cursor}:{})});
+      assert.equal(page.format,"chat-relay.session-export");assert.equal(page.version,1);
+      assert.equal(page.taskSessionId,selectedId);assert.equal(page.ownerEpoch,completed.cursor.producerEpoch);
+      assert.ok(Buffer.byteLength(JSON.stringify(page))<=49152);assert.equal(page.complete,page.nextCursor===null);
+      if(pages.length)assert.equal(page.exportId,pages[0].exportId);
+      pages.push(page);cursor=page.nextCursor;
+      assert.ok(pages.length<=8,"small retained metadata fixture must remain bounded");
+      if(cursor){assert.ok(!seen.has(cursor));seen.add(cursor);}
+    }while(cursor);
+    const publicWorkspace=pages.find(page=>page.section==="workspace")?.items[0];
+    assert.equal(publicWorkspace?.workspaceId,report.selection.shared.workspaceId);
+    for(const name of ["rootRef","primaryRootRef","baselineStatusFingerprint"])assert.equal(Object.hasOwn(publicWorkspace,name),false);
+    const serialized=JSON.stringify(pages);
+    assert.equal(serialized.includes(marker),false,"export must omit raw retained job output");
+    assert.equal(serialized.includes(report.selection.sharedPath),false,"export must omit private workspace roots");
+    report.deletion={taskSessionId:selectedId,jobId:launched.job.jobId,outputMarker:marker,ownerEpoch:completed.cursor.producerEpoch,
+      expectedRevision:completed.session.revision,
+      exported:{format:pages[0].format,exportId:pages[0].exportId,pages:pages.length,sections:pages.map(page=>page.section),
+        complete:pages.at(-1).complete,maxPageBytes:Math.max(...pages.map(page=>Buffer.byteLength(JSON.stringify(page)))),
+        retainedCounts:pages[0].retention.counts,omissions:pages[0].omissions,sha256:createHash("sha256").update(serialized).digest("hex")}};
+    report.checks.deletionFixtureOutputProduced=true;report.checks.sessionExportedBeforeDelete=true;
+    return {...report.deletion,next:"Observe the selected completed job's retained output in the GUI, then explicitly request delete-selected."};
+  }
+  assert.ok(report.deletion?.exported?.complete,"prepare and export the selected terminal session first");
+  if(action==="delete-selected"){
+    assert.ok(!report.deletion.acknowledgement,"deletion already acknowledged; inspect its receipt instead of replaying the mutation");
+    await selectionState(selectedId);
+    const result=await full("full.session.delete",{taskSessionId:selectedId,confirmed:true,expectedRevision:report.deletion.expectedRevision});
+    assert.deepEqual(result,{acknowledged:true,taskSessionId:selectedId,deletion:"logical",workspaceFilesDeleted:false,forensicErasure:false});
+    report.deletion.acknowledgement=result;report.deletion.committedAt=new Date().toISOString();
+    const listed=await full("full.session.list",{limit:32});
+    assert.equal(listed.items.some(session=>session.taskSessionId===selectedId),false);
+    assert.equal(await fs.readFile(path.join(report.selection.sharedPath,"fixture.txt"),"utf8"),"GUI fixture\n");
+    assert.deepEqual(selectionRows(),report.selection.afterResume,"logical deletion must not mutate either unrelated duplicate task");
+    report.checks.sessionDeletedWithExplicitConfirmation=true;report.checks.deletedWorkspaceFilesPreserved=true;
+    return {...result,unrelatedTasksUnchanged:true};
+  }
+  assert.equal(report.checks.sessionDeletedWithExplicitConfirmation,true);
+  if(action==="verify-deleted-selection"){
+    await waitFor("deleted saved selection cleared by the actual GUI",()=>selectionState(""),15000);
+    const tree=await sameCore(),host=initialChildren[0];
+    assert.ok(tree.processes.some(process=>process.pid===host.pid&&process.birth===host.birth),"deletion must not restart the Full host");
+    const survivor=await full("full.session.snapshot",{taskSessionId:report.selection.ids[0]});
+    assert.equal(survivor.cursor.producerEpoch,report.deletion.ownerEpoch);
+    report.checks.deletedSelectionCleared=true;
+    return {savedSelectionEmpty:true,coreUnchanged:true,hostUnchanged:true,hostEpochUnchanged:true};
+  }
+  if(action==="reopen-deleted-gui")return reopenCompanion("deleted");
+  throw new Error("unsupported deletion fixture action");
+}
 async function command(action,input){
   if(["seed-selection","verify-selection","verify-shared-gui"].includes(action))return selectionCommand(action);
+  if(["prepare-delete-selected","delete-selected","verify-deleted-selection","reopen-deleted-gui"].includes(action))return deletionCommand(action);
   if(action==="inspect"){
     const snapshot=await selected(),diagnostics=await full("full.diagnostics.snapshot",{taskSessionId});
     return {taskSessionId,revision:snapshot.session.revision,workspace:report.session,jobCount:snapshot.jobs?.length??0,gates:diagnostics.gates,
@@ -462,11 +554,15 @@ async function command(action,input){
       "ownedJobCompletedAfterClose","noJobReplay","durableEvidenceRecorded","selectionFilePreserved","legacyStartedWithGui",
       "legacySurvivedWindowClose","legacyControlRemainedUsable","legacyReopenedWhileRunning","legacyCompletedAfterReopen"];
     const selectionChecks=["ambiguousHintRequiresChoice","explicitGuiResumePersisted","unassignedActivityNotAdopted","sharedWorkspaceChosenInGui"];
-    const requiredChecks=scenario==="selection"?selectionChecks:report.selection?[...lifecycleChecks,...selectionChecks]:lifecycleChecks;
+    const deletionChecks=["deletionFixtureOutputProduced","sessionExportedBeforeDelete","sessionDeletedWithExplicitConfirmation",
+      "deletedWorkspaceFilesPreserved","deletedSelectionCleared","sameCoreDuringDeletedSelectionReopen","sameHostDuringDeletedSelectionReopen","deletedSelectionPreservedOnReopen"];
+    const requiredChecks=[...(scenario==="selection"?selectionChecks:report.selection?[...lifecycleChecks,...selectionChecks]:lifecycleChecks),
+      ...(report.deletion?deletionChecks:[])];
     assert.ok(requiredChecks.every(key=>report.checks[key]===true),"required observed checks remain incomplete");
     const lifecycleObservations=["create","bind","running","output","cancel","normal-close","reopened-active","restored-selection","evidence","legacy-reopened"];
     const selectionObservations=["ambiguous-selection","shared-workspace","unassigned-isolation"];
-    const requiredObservations=scenario==="selection"?selectionObservations:report.selection?[...lifecycleObservations,...selectionObservations]:lifecycleObservations;
+    const requiredObservations=[...(scenario==="selection"?selectionObservations:report.selection?[...lifecycleObservations,...selectionObservations]:lifecycleObservations),
+      ...(report.deletion?["deleted-output","deleted-selection-cleared","deleted-selection-reopened"]:[])];
     const allowedObservations=[...new Set([...requiredObservations,"empty","save-failure","keyboard","paging","search","redaction","maximized-layout","artifact"])];
     assert.ok(Array.isArray(input.uiObserved)&&input.uiObserved.length<=allowedObservations.length&&input.uiObserved.every(value=>allowedObservations.includes(value)));
     assert.ok(requiredObservations.every(value=>input.uiObserved.includes(value)),"desktop observer must confirm each required UI outcome");

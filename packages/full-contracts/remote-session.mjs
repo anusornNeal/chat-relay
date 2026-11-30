@@ -39,10 +39,15 @@ const descriptors={
   "full.diagnostics.mode":{fields:["taskSessionId","mode","durationMs","confirmed"],session:true,write:true},
   "full.diagnostics.export":{fields:["taskSessionId","confirmed"],session:true},
   "full.desktop.windows":{fields:["taskSessionId","limit"],session:true,desktopRead:true},
-  "full.desktop.step":{fields:["taskSessionId","idempotencyKey","actions","settleMs"],session:true,write:true,desktopControl:true}
+  "full.desktop.step":{fields:["taskSessionId","idempotencyKey","actions","settleMs"],session:true,write:true,desktopControl:true},
+  "full.session.export":{fields:["taskSessionId","confirmed","cursor"],session:true},
+  "full.session.delete":{fields:["taskSessionId","confirmed","expectedRevision"],session:true,write:true}
 };
 export const REMOTE_FULL_OPERATIONS=Object.freeze(Object.keys(descriptors));
-export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.session.")||op.startsWith("full.task.")));
+// Additive optional operations must not change the baseline required of older
+// verified full.sessions providers during Core startup.
+export const REMOTE_SESSION_LIFECYCLE_OPERATIONS=Object.freeze(["full.session.export","full.session.delete"]);
+export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>(op.startsWith("full.session.")||op.startsWith("full.task."))&&!REMOTE_SESSION_LIFECYCLE_OPERATIONS.includes(op)));
 export const REMOTE_WORKSPACE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.workspace.")));
 export const REMOTE_INTELLIGENCE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.intelligence.")));
 export const REMOTE_JOB_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.job.")));
@@ -58,7 +63,7 @@ export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace
 export const EDIT_BROKER_OPERATION="full.internal.workspace.edit";
 export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
 export const ARTIFACT_BROKER_OPERATION="full.internal.workspace.set-artifact";
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.workspace.artifacts","full.workspace.edit","full.intelligence","full.jobs","full.jobs.recovery","full.verification","full.diagnostics","full.desktop"]);
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.sessions.lifecycle","full.workspace.readonly","full.workspace.isolated","full.workspace.artifacts","full.workspace.edit","full.intelligence","full.jobs","full.jobs.recovery","full.verification","full.diagnostics","full.desktop"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
  * an evidence producer, an arbitrary absolute read target or host capability. */
@@ -73,7 +78,12 @@ export function parseRemoteFullRequest(value){
     if(["resume","new-attempt"].includes(input.intent))require(id(input.taskSessionId),"full_invalid_session_id");
     if(input.intent==="create")require(!Object.hasOwn(input,"taskSessionId"),"full_invalid_session_id");
   }
-  if(operation.startsWith("full.task."))require(Number.isSafeInteger(input.expectedRevision)&&input.expectedRevision>=1,"full_revision_required");
+  if(operation==="full.session.export"){
+    require(input.confirmed===true,"full_export_confirmation_required");
+    if(Object.hasOwn(input,"cursor"))require(typeof input.cursor==="string"&&input.cursor.length>=1&&input.cursor.length<=512&&/^[A-Za-z0-9_-]+$/.test(input.cursor),"full_invalid_cursor");
+  }
+  if(operation==="full.session.delete")require(input.confirmed===true,"full_delete_confirmation_required");
+  if(operation.startsWith("full.task.")||operation==="full.session.delete")require(Number.isSafeInteger(input.expectedRevision)&&input.expectedRevision>=1,"full_revision_required");
   if(operation==="full.session.acknowledge")require(id(input.consumerId)&&Number.isSafeInteger(input.revision)&&input.revision>=1,"full_invalid_cursor");
   if(Object.hasOwn(input,"consumerId"))require(id(input.consumerId),"full_invalid_identifier");
   if(operation==="full.task.plan")require(Array.isArray(input.steps)&&input.steps.length<=32&&input.steps.every(step=>exact(step,["stepId","title"])),"full_invalid_task_step");

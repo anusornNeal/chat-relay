@@ -74,7 +74,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     if(parsed?.principal?.accountId!==principal.accountId||parsed.principal.agentId!==principal.agentId)return false;
     // Reads performed to render the GUI must never invalidate that same GUI;
     // otherwise each refresh would create a self-sustaining request loop.
-    if(["full.session.list","full.session.snapshot","full.job.read"].includes(parsed.operation))return false;
+    if(["full.session.list","full.session.snapshot","full.session.export","full.session.delete","full.job.read"].includes(parsed.operation))return false;
     const taskSessionId=parsed.input?.taskSessionId??result?.result?.session?.taskSessionId;
     if(!id(taskSessionId))return true;
     const previous=activities.get(taskSessionId)??[];
@@ -84,15 +84,29 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     while(activities.size>32)activities.delete(activities.keys().next().value);
     return true;
   }
+  function forgetSession(owner){
+    if(owner?.accountId!==principal.accountId||owner.agentId!==principal.agentId||!id(owner.taskSessionId))return false;
+    activities.delete(owner.taskSessionId);return true;
+  }
   async function snapshot({consumerId,cursor,input={},signal}){
     require(exact(input,["selectedId","after"])&&(input.selectedId===undefined||input.selectedId===null||id(input.selectedId))&&(input.after===undefined||input.after===""||id(input.after)),"full_invalid_presentation_input");
     await refreshAuthority(false,signal);
     const commands=commandAvailability(),terminal=allowTerminal&&currentScopes.includes("terminal");
     const listed=await call("full.session.list",{after:input.after??"",limit:32},signal);
     const sessions=listed.items.map(safeSession);
-    let detail=null;
+    let detail=null,selectedUnavailable=false;
     if(input.selectedId){
-      const source=await call("full.session.snapshot",{taskSessionId:input.selectedId,consumerId},signal);
+      let source;
+      try{source=await call("full.session.snapshot",{taskSessionId:input.selectedId,consumerId},signal);}
+      catch(error){
+        // A saved selection may have been explicitly deleted since the list
+        // read. Clear its view without exposing whether another owner has it.
+        if(error?.code!=="full_unauthorized")throw error;
+        selectedUnavailable=true;
+        const index=sessions.findIndex(session=>session.taskSessionId===input.selectedId);
+        if(index>=0)sessions.splice(index,1);
+      }
+      if(source){
       const facts=source.session.facts??{},rawJobs=source.jobs??[],jobs=rawJobs.map(jobView);
       detail={...safeSession(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
         job:jobView(rawJobs.find(j=>!jobIsSettled(j))??rawJobs[0]),jobs,
@@ -103,8 +117,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         summary:redactPresentationText(facts.summary,1000),indexState:"not-assessed",
         detailPartial:source.historyOmitted>0||source.jobSummary?.omitted>0||source.claimSummary?.omitted>0||(facts.changedFiles?.length??0)>100||(facts.evidence?.length??0)>16,
         historyGap:source.gap===true};
+      }
     }
-    const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions,detail,next:listed.next,partial:!!listed.next,commands,terminalEnabled:terminal,activityRetention:"Last 32 local requests per selected session; older activity may be unavailable"};
+    const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions,detail,selectedUnavailable,next:listed.next,partial:!!listed.next,commands,terminalEnabled:terminal,activityRetention:"Last 32 local requests per selected session; older activity may be unavailable"};
     // Bound encoded UTF-8, including long Thai titles and escaped text. Keep
     // durable identity/state, then trim optional detail with a visible gap.
     const bytes=()=>Buffer.byteLength(JSON.stringify(view));
@@ -142,7 +157,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const raw=(result.chunks??[]).map(c=>c.text??"").join("");
     return {job:jobView(result.job),text:redactPresentationText(raw),nextSeq:result.nextSeq??0,hasMore:result.hasMore===true,truncated:result.truncated===true||raw.length>12000,outputAvailable:result.outputAvailable===true,redaction:"best-effort"};
   }
-  return Object.freeze({snapshot,command,completed,scopeId,authorize:({signal}={})=>refreshAuthority(true,signal),get commands(){return commandAvailability();}});
+  return Object.freeze({snapshot,command,completed,forgetSession,scopeId,authorize:({signal}={})=>refreshAuthority(true,signal),get commands(){return commandAvailability();}});
 }
 
 export async function createFullDesktopBroker({host,artifact,sessionDirectory,principal,dispatch,allowTerminal=false,authorizePrincipal}){
@@ -246,6 +261,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
   return Object.freeze({
     get status(){return {state,pid:child?.pid??null,exit:exitResult,scopeId:service.scopeId};},
     completed(parsed,result){if(service.completed(parsed,result))invalidate({taskSessionId:parsed.input?.taskSessionId});},
+    forgetSession(owner){if(service.forgetSession(owner))invalidate(owner);},
     invalidate,open,close
   });
 }

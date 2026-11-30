@@ -41,15 +41,34 @@ function baselineOf(view){
  * read reservation for each call. No independent scheduler or caller-supplied
  * filesystem root is accepted on the public wire. */
 export function createRemoteIntelligenceProvider({store,taskRuntime}){
-  const engines=new Map();
+  const engines=new Map(),activeScopes=new Map(),forgetting=new Set();
+  const scopeKeyOf=(principal,taskSessionId)=>JSON.stringify([principal.accountId,principal.agentId,taskSessionId]);
   let closing=false;
+  async function closeEntry(key,entry){
+    // Keep the retiring entry discoverable until its real close settles, even
+    // when another task's LRU eviction initiated it.
+    if(!entry.closePromise){
+      entry.retiring=true;
+      entry.closePromise=Promise.resolve().then(()=>entry.service?.close());
+    }
+    await entry.closePromise;
+    if(engines.get(key)===entry)engines.delete(key);
+  }
   async function evict(){
     if(engines.size<MAX_ENGINES)return;
-    const victim=[...engines].find(([,entry])=>!entry.busy);
+    const victim=[...engines].find(([,entry])=>!entry.busy&&!entry.retiring&&!forgetting.has(entry.scopeKey));
     assert(victim,"full_intelligence_capacity");
-    engines.delete(victim[0]);await victim[1].service?.close();
+    await closeEntry(victim[0],victim[1]);
   }
-  async function run(call,{workspaceId,verifiedRoot,signal,verificationPaths}){
+  async function run(call,options){
+    const scopeKey=scopeKeyOf(call.principal,call.input.taskSessionId);
+    assert(!closing&&!options.signal?.aborted,"full_cancelled_before_start");
+    assert(!forgetting.has(scopeKey),"full_session_busy");
+    activeScopes.set(scopeKey,(activeScopes.get(scopeKey)??0)+1);
+    try{return await runScoped(call,options,scopeKey);}
+    finally{const remaining=activeScopes.get(scopeKey)-1;if(remaining)activeScopes.set(scopeKey,remaining);else activeScopes.delete(scopeKey);}
+  }
+  async function runScoped(call,{workspaceId,verifiedRoot,signal,verificationPaths},scopeKey){
     assert(!closing&&!signal?.aborted,"full_cancelled_before_start");
     const {operation,input,principal}=call;
     const taskSessionId=input.taskSessionId;
@@ -60,22 +79,24 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
       assert(typeof verifiedRoot==="string"&&inside(verifiedRoot,binding.rootRef)&&inside(binding.rootRef,verifiedRoot),"full_unauthorized");
       assert(path.relative(verifiedRoot,await fs.realpath(binding.rootRef))==="","full_workspace_changed");
     }else assert(verifiedRoot===null&&(binding.mode==="none"&&["research","desktop","read-only"].includes(binding.workspaceKind)||binding.mode==="isolated"&&binding.workspaceKind==="artifact")&&["full.intelligence.context","full.intelligence.acknowledge"].includes(operation),"full_workspace_not_ready");
+    assert(!closing&&!signal?.aborted,"full_cancelled_before_start");
     const key=JSON.stringify([principal.accountId,principal.agentId,taskSessionId,workspaceId]);
     const writable=principal.scopes.includes("write");
     let entry=engines.get(key);
     if(entry){
-      assert(!entry.busy,"full_intelligence_busy");
+      assert(!entry.busy&&!entry.retiring,"full_intelligence_busy");
       // A context-only engine created under read grant cannot acquire write
       // authority later without a separately ACL-authorized refresh.
       if(operation==="full.intelligence.refresh"&&!entry.writable){
-        engines.delete(key);await entry.service?.close();entry=null;
+        await closeEntry(key,entry);entry=null;
       }else{engines.delete(key);engines.set(key,entry);}
     }
     if(!entry){
       assert(operation==="full.intelligence.refresh"||operation==="full.intelligence.context","full_index_refresh_required");
       await evict();
+      assert(!closing&&!signal?.aborted,"full_cancelled_before_start");
       assert(!engines.has(key)&&engines.size<MAX_ENGINES,"full_intelligence_busy");
-      entry={busy:true,service:null,writable,baseline:null};
+      entry={busy:true,service:null,writable,baseline:null,scopeKey,retiring:false,closePromise:null};
       engines.set(key,entry);
       try{
         if(code){
@@ -132,10 +153,29 @@ export function createRemoteIntelligenceProvider({store,taskRuntime}){
     }catch(error){throw cleanError(error);}
     finally{entry.busy=false;}
   }
+  async function forgetSession({principal,taskSessionId,signal},commit){
+    assert(typeof commit==="function","full_commit_required");
+    assert(principal.scopes.includes("write"),"full_unauthorized");
+    taskRuntime.read({principal,taskSessionId});
+    assert(!closing&&!signal?.aborted,"full_cancelled_before_start");
+    const scopeKey=scopeKeyOf(principal,taskSessionId);
+    // Count the whole run, including root validation and engine creation awaits.
+    // Busy work is rejected, never cancelled or silently stolen for deletion.
+    assert(!activeScopes.has(scopeKey)&&!forgetting.has(scopeKey),"full_session_busy");
+    forgetting.add(scopeKey);
+    try{
+      const owned=[...engines].filter(([,entry])=>entry.scopeKey===scopeKey);
+      assert(owned.every(([,entry])=>!entry.busy),"full_session_busy");
+      for(const [key,entry] of owned)await closeEntry(key,entry);
+      assert(!closing&&!signal?.aborted,"full_cancelled_before_start");
+      // The caller repeats durable ownership/CAS/job/claim guards here. Keep
+      // the fence until that commit has settled; a failed commit is not ACK.
+      return await commit();
+    }finally{forgetting.delete(scopeKey);}
+  }
   async function close(){
     closing=true;
-    const entries=[...engines.values()];engines.clear();
-    await Promise.allSettled(entries.map(entry=>entry.service?.close()));
+    await Promise.allSettled([...engines].map(([key,entry])=>closeEntry(key,entry)));
   }
-  return Object.freeze({run,close});
+  return Object.freeze({run,forgetSession,close});
 }
