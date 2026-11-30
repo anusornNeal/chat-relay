@@ -112,3 +112,7 @@ Task-focused one-shot retrieval and scoped multi-file reads implemented in `eb72
 ## Candidate 21 — task success proxy (2026-11-30)
 
 Independent Qwen 3.5 4B non-thinking paired local patch-selection benchmark: Lite 1/8 vs Full 3/8 success; acceptance 12/24 -> 18/24, retrieval 6/8 -> 8/8, regression 37/48 -> 39/48. Full still over-edits preview/legacy and misses multi-card scope. Four synthetic tasks, not an actual Instant or free-form coding-agent A/B. See [task-success.md](task-success.md) for controls, per-case failures, token counts, limitations, and remaining quality gates. No production deploy.
+
+## Candidate 22 — scope-aware task-success optimization (2026-11-30)
+
+`ec113ea` adds exact identifier and current import-backed ranking, advisory implementation/reference roles, bounded reference deferral, and preserve-constraint guidance. Same Qwen 4B constrained task/seed follow-up: Full 21 3/8 -> Full 22 6/8 (prior Lite 1/8), 3 improved/0 regressed; acceptance 18/24 -> 20/24; regression 39/48 -> 47/48; four -> three retrieved files; prompt tokens +5.1%. Broad 127 passed, one overprescriptive assertion revised, four platform skips; targeted 22/22, no-quota, installed MCP 24/24 passed. Local unsigned headless/GUI packages built. Actual Instant/free-form/held-out model A/B, controlled latency, and two residual requirement failures remain open. [Evidence and limitations](task-success.md). No production deploy.
