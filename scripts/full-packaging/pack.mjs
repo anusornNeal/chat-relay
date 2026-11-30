@@ -188,23 +188,28 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     const nativeJobs=Boolean(helperName)&&["x64","arm64"].includes(process.arch);
     let linuxNativeMetadata;
     if(nativeJobs){
-      const native=path.join(root,helperName);
-      await fs.mkdir(path.dirname(native),{recursive:true});
-      if(process.platform==="win32"){
-        execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort","-C","strip=symbols",path.join(root,"packages/full-runtime/src/resources/windows-job.rs"),"-o",native],{timeout:120000,stdio:"inherit",windowsHide:true});
-      }else{
-        const flags=["-std=c11","-O2","-Wall","-Wextra","-Werror","-D_FORTIFY_SOURCE=2","-fstack-protector-strong","-Wl,-z,relro,-z,now","-s"];
-        const compiler=(...args)=>execFileSync("gcc",args,{encoding:"utf8",timeout:10000,maxBuffer:4096}).trim();
-        const version=compiler("-dumpfullversion","-dumpversion"),target=compiler("-dumpmachine");
-        assert(/^\d+(?:\.\d+){0,3}$/.test(version)&&/^[A-Za-z0-9_.-]{1,128}$/.test(target),"invalid_native_compiler_metadata");
-        const source="packages/full-runtime/src/resources/linux-job.c";
-        execFileSync("gcc",[...flags,path.join(root,source),"-o",native],{timeout:120000,stdio:"inherit"});
-        const hostLibc=process.report?.getReport?.().header?.glibcVersionRuntime;
-        linuxNativeMetadata={binary:helperName,protocol:nativeJobPlatform(process.platform).protocol,source,compiler:{name:"gcc",version,target,flags},
-          buildHostLibc:typeof hostLibc==="string"?{name:"glibc",version:hostLibc,scope:"builder-runtime-not-minimum-compatibility"}:{name:"unknown",scope:"target-validation-required"},
-          prerequisites:["Matching target system libc","Unprivileged user, PID and private mount namespaces permitted","Private procfs mount permitted inside the owned PID namespace","Provider pidfd/namespace containment probe must pass"],staticLibc:false};
-      }
-      await verifyNativeBinary(native);
+      // Compiler sidecars (for example Windows PDBs) must never enter the
+      // archive. Validate and copy only the declared helper from an owned build.
+      const nativeBuild=await fs.mkdtemp(path.join(os.tmpdir(),"relay-full-native-"));
+      try{
+        const native=path.join(nativeBuild,path.basename(helperName));
+        if(process.platform==="win32"){
+          execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort","-C","strip=symbols",path.join(root,"packages/full-runtime/src/resources/windows-job.rs"),"-o",native],{cwd:nativeBuild,timeout:120000,stdio:"inherit",windowsHide:true});
+        }else{
+          const flags=["-std=c11","-O2","-Wall","-Wextra","-Werror","-D_FORTIFY_SOURCE=2","-fstack-protector-strong","-Wl,-z,relro,-z,now","-s"];
+          const compiler=(...args)=>execFileSync("gcc",args,{encoding:"utf8",timeout:10000,maxBuffer:4096}).trim();
+          const version=compiler("-dumpfullversion","-dumpversion"),target=compiler("-dumpmachine");
+          assert(/^\d+(?:\.\d+){0,3}$/.test(version)&&/^[A-Za-z0-9_.-]{1,128}$/.test(target),"invalid_native_compiler_metadata");
+          const source="packages/full-runtime/src/resources/linux-job.c";
+          execFileSync("gcc",[...flags,path.join(root,source),"-o",native],{cwd:nativeBuild,timeout:120000,stdio:"inherit"});
+          const hostLibc=process.report?.getReport?.().header?.glibcVersionRuntime;
+          linuxNativeMetadata={binary:helperName,protocol:nativeJobPlatform(process.platform).protocol,source,compiler:{name:"gcc",version,target,flags},
+            buildHostLibc:typeof hostLibc==="string"?{name:"glibc",version:hostLibc,scope:"builder-runtime-not-minimum-compatibility"}:{name:"unknown",scope:"target-validation-required"},
+            prerequisites:["Matching target system libc","Unprivileged user, PID and private mount namespaces permitted","Private procfs mount permitted inside the owned PID namespace","Provider pidfd/namespace containment probe must pass"],staticLibc:false};
+        }
+        await verifyNativeBinary(native);
+        await copyRegular(native,path.join(root,helperName));
+      }finally{await fs.rm(nativeBuild,{recursive:true,force:true});}
     }
     const core=JSON.parse(await fs.readFile(path.join(repo,"package.json"),"utf8"));
     const sourceAfter=[];for(const name of files)sourceAfter.push([name,digest(await fs.readFile(path.join(repo,name)))]);

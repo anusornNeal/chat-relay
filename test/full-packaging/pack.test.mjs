@@ -4,9 +4,10 @@ import {encodeArchive,checkNativeHeader,checkNativeArchive} from "../../scripts/
 import {digest} from "../../cli/mod-manifest.mjs";
 import {readArchive} from "../../cli/mod-cache.mjs";
 const entry=(name,text,executable=false)=>({name,data:Buffer.from(text),executable});
+const pe64=(machine=0x8664)=>{const bytes=Buffer.alloc(128);bytes.write("MZ");bytes.writeUInt32LE(64,60);bytes.writeUInt32LE(0x4550,64);bytes.writeUInt16LE(machine,68);return bytes;};
 const elf64=(machine=62)=>{const bytes=Buffer.alloc(128);Buffer.from("7f454c46","hex").copy(bytes);bytes[4]=2;bytes[5]=1;bytes[6]=1;bytes.writeUInt16LE(3,16);bytes.writeUInt16LE(machine,18);bytes.writeUInt32LE(1,20);bytes.writeBigUInt64LE(64n,24);bytes.writeUInt16LE(64,52);return bytes;};
 test("native target header rejects cross-architecture binaries",()=>{
-  const pe=Buffer.alloc(128);pe.write("MZ");pe.writeUInt32LE(64,60);pe.writeUInt32LE(0x4550,64);pe.writeUInt16LE(0x8664,68);
+  const pe=pe64();
   checkNativeHeader(pe,"win32","x64");assert.throws(()=>checkNativeHeader(pe,"win32","arm64"),/native_arch_mismatch/);
   const elf=elf64(183);
   checkNativeHeader(elf,"linux","arm64");assert.throws(()=>checkNativeHeader(elf,"linux","x64"),/native_arch_mismatch/);
@@ -32,6 +33,25 @@ test("declared Linux native capability requires exact executable ELF and fingerp
   assert.throws(()=>checkNativeArchive({...manifest,capabilities:["full.jobs.recovery"]},archive([])),/native_recovery_requires_jobs/);
   assert.throws(()=>checkNativeArchive({...manifest,platform:"darwin"},archive([])),/native_jobs_platform_unavailable/);
   assert.throws(()=>checkNativeArchive({...manifest,metadata:{...manifest.metadata,binaries:{}}},archive([{name:native,data:bytes,executable:true}])),/candidate_binary_fingerprint_mismatch/);
+});
+test("Windows native archives keep directory structure without admitting compiler sidecars or extra executables",()=>{
+  const helper="native/relay-full-job.exe",gui="gui/chat-relay-full-desktop.exe",bytes=pe64();
+  for(const mode of ["headless","gui"]){
+    const names=mode==="gui"?[gui,helper]:[helper];
+    const manifest={platform:"win32",arch:"x64",capabilities:["full.jobs","full.jobs.recovery"],
+      metadata:{mode,binaries:Object.fromEntries(names.map(name=>[name,digest(bytes)]))}};
+    const archive=(extra=[])=>readArchive(encodeArchive([
+      entry("packages/full-runtime/src/host/bootstrap.mjs","export {};"),
+      ...names.map(name=>({name,data:bytes,executable:true})),...extra
+    ]));
+    const valid=archive();
+    assert.equal(valid.tree.get("native").directory,true);
+    assert.equal(valid.records.has("native"),false,"implicit directories are tree nodes, not native files");
+    assert.deepEqual(checkNativeArchive(manifest,valid),names);
+    assert.throws(()=>checkNativeArchive(manifest,archive([entry("native/relay-full-job.pdb","compiler sidecar")])),/undeclared_native_binary/);
+    assert.throws(()=>checkNativeArchive(manifest,archive([entry("native/other-helper.exe","undeclared helper")])),/undeclared_native_binary/);
+    assert.throws(()=>checkNativeArchive(manifest,archive([entry("tools/extra.exe","executable outside native",true)])),/undeclared_native_binary/);
+  }
 });
 test("portable ustar bytes deterministic across entry ordering; preserve executable bit",()=>{
   const entries=[entry("packages/full-runtime/src/host/bootstrap.mjs","test"),entry("gui/chat-relay-full-desktop","binary",true),entry("packages/"+"a".repeat(85)+"/"+"b".repeat(20)+".js","long")];
