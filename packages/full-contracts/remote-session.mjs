@@ -63,7 +63,7 @@ export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace
 export const EDIT_BROKER_OPERATION="full.internal.workspace.edit";
 export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
 export const ARTIFACT_BROKER_OPERATION="full.internal.workspace.set-artifact";
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.sessions.lifecycle","full.workspace.readonly","full.workspace.read-batch","full.workspace.isolated","full.workspace.artifacts","full.workspace.edit","full.intelligence","full.intelligence.batch","full.intelligence.task-context","full.jobs","full.jobs.recovery","full.jobs.wait","full.verification","full.diagnostics","full.desktop"]);
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.sessions.lifecycle","full.workspace.readonly","full.workspace.read-batch","full.workspace.isolated","full.workspace.artifacts","full.workspace.edit","full.intelligence","full.intelligence.batch","full.intelligence.task-context","full.intelligence.task-context.expand","full.jobs","full.jobs.recovery","full.jobs.wait","full.verification","full.diagnostics","full.desktop"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
  * an evidence producer, an arbitrary absolute read target or host capability. */
@@ -122,7 +122,8 @@ export function parseRemoteFullRequest(value){
   if(operation==="full.intelligence.refresh"){
     if(Object.hasOwn(input,"taskContext")){
       const context=input.taskContext;
-      require(exact(context,["consumerId","phase","query","requirements","learn","budgetBytes"]),"full_invalid_task_context");
+      require(exact(context,["consumerId","phase","query","requirements","learn","budgetBytes","detail"]),"full_invalid_task_context");
+      require(context.detail===undefined||["compact","expanded"].includes(context.detail),"full_invalid_task_context");
       require(id(context.consumerId)&&typeof context.query==="string"&&context.query.trim().length>0&&context.query.length<=512&&context.query.isWellFormed(),"full_invalid_task_context");
       require(context.phase===undefined||["prepare","read","execute","verify","complete","review","implement","test","resume"].includes(context.phase),"full_invalid_task_context");
       require(context.budgetBytes===undefined||Number.isSafeInteger(context.budgetBytes)&&context.budgetBytes>=4096&&context.budgetBytes<=16000,"full_invalid_task_context");

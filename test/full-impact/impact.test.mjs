@@ -26,3 +26,26 @@ test("same-package Android tests are naming candidates even without explicit imp
   assert.match(v.testCandidates[0].reason,/no dependency edge inferred/);
   assert.equal(v.consumers.length,0);assert.equal(v.coverage,"partial");
 });
+
+test("post-change impact reports shared-to-legacy import change, ignores line moves and stale observations",()=>{
+ const shared=file("shared/Rules.ts","export const rule=1"),legacy=file("legacy/Rules.ts","export const rule=2"),same=file("src/util.ts","export const helper=1");
+ const b={...base,files:[file("src/a.ts","old"),shared,legacy,same]},c={...current,files:[file("src/a.ts","new"),shared,legacy,same]};
+ const edge=(view,specifier,to,line=1,sourceFingerprint=view.files[0].fingerprint)=>({from:"src/a.ts",specifier,to,candidates:to?[to]:[],resolution:to?"relative-path":"unresolved",source:{path:"src/a.ts",fingerprint:sourceFingerprint,line,column:1}});
+ const before={...graph(b,[]),edges:[edge(b,"../shared/Rules","shared/Rules.ts"),edge(b,"./util","src/util.ts",2)]};
+ const after={...graph(c,[]),edges:[edge(c,"../legacy/Rules","legacy/Rules.ts"),edge(c,"./util","src/util.ts",8),edge(c,"missing",null),edge(c,"stale",null,3,fp("stale"))]};
+ const result=analyzeImpact({...args,base:b,current:c,baseGraph:before,currentGraph:after}).observedImportChanges;
+ assert.equal(result.state,"observed-only");
+ assert.equal(result.added,2);assert.equal(result.removed,1);
+ assert.ok(result.changes.some(x=>x.kind==="added"&&x.targets.includes("legacy/Rules.ts")));
+ assert.ok(result.changes.some(x=>x.kind==="removed-from-observations"&&x.targets.includes("shared/Rules.ts")));
+ assert.ok(result.changes.some(x=>x.specifier==="missing"&&x.resolution==="unresolved"));
+ assert.ok(!result.changes.some(x=>["stale","./util"].includes(x.specifier)));
+ assert.equal(analyzeImpact({...args,base:b,current:c,baseGraph:before,currentGraph:{...after,state:"stale"}}).observedImportChanges,undefined);
+ assert.equal(analyzeImpact({...args,base:b,current:c,baseGraph:before,currentGraph:after,proposedPaths:["src/a.ts"]}).observedImportChanges,undefined);
+ const dense={...after,edges:Array.from({length:30},(_,i)=>edge(c,"pkg-"+i+"-"+"x".repeat(300),null))};
+ const bounded=analyzeImpact({...args,base:b,current:c,baseGraph:before,currentGraph:dense});
+ assert.equal(bounded.observedImportChanges.truncated,true);
+ assert.equal(bounded.truncated,true);
+ assert.ok(Buffer.byteLength(JSON.stringify(bounded.observedImportChanges))<=4096);
+ assert.deepEqual(bounded.mandatoryChecks,args.mandatoryChecks);
+});

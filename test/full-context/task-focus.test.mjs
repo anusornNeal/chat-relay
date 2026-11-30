@@ -117,3 +117,45 @@ test("stale, wildcard and ambiguous imports cannot elevate a comparison candidat
  assert.equal(only.rows[0].content.path,legacy.path);
  assert.equal(only.rows[0].content.role,"comparison-reference");
 });
+
+test("criterion anchors retain additional declarations and observed control flow without asserting coverage",()=>{
+ const f=file("account/AccountViewModel.kt","package account\nfun deleteAccount() {\n if (!confirmed) return\n if (position == null) return\n api.deleteAccount()\n}\nfun restoreAccount() {}\n");
+ const syms=[{...sym(f,"deleteAccount","fun"),source:{...sym(f,"deleteAccount","fun").source,line:2}},{...sym(f,"restoreAccount","fun"),source:{...sym(f,"restoreAccount","fun").source,line:7}}];
+ const requirements=["Fix deleteAccount","Cancellation never calls the API","Preserve restoreAccount","Fix deleteAccount"];
+ const view={...files,files:[f]},g={...graph,symbols:syms,edges:[]};
+ const result=taskFocus({files:view,graph:g,query:"deleteAccount restoreAccount",requirements,phase:"implement"});
+ assert.deepEqual(result.meta.reviewCriteria.preserve,[2,3]);
+ assert.equal(result.meta.reviewCriteria.count,3);
+ assert.match(result.meta.reviewCriteria.meaning,/unverified/);
+ const candidate=result.rows[0].content;
+ const named=[candidate.declaration,...candidate.declarationAnchors];
+ assert.deepEqual(named.find(s=>s.name==="deleteAccount").criteria,[1]);
+ assert.deepEqual(named.find(s=>s.name==="restoreAccount").criteria,[3]);
+ assert.equal(candidate.nearbyControlFlow[0].line,3);
+ assert.match(candidate.nearbyControlFlow[0].preview,/!confirmed/);
+ assert.equal(candidate.nearbyControlFlow.length,2);
+ const stale=taskFocus({files:view,graph:{...g,revision:{...revision,generation:2}},query:"deleteAccount",requirements,phase:"implement"});
+ assert.ok(!stale.rows[0].content.declarationAnchors);
+ assert.ok(!stale.rows[0].content.declaration);
+});
+test("expanded retrieval is an opt-in superset of compact candidates including comparison sources",()=>{
+ const main=file("active/Router.ts","export class Router {}");
+ const old=file("legacy/Router.ts","export class Router {}");
+ const extras=Array.from({length:15},(_,i)=>file("feature/Route"+i+".ts","export const Router = 1;"));
+ const view={...files,files:[main,old,...extras]};
+ const g={...graph,symbols:[sym(main,"Router"),sym(old,"Router")],edges:[]};
+ const args={files:view,graph:g,query:"Router",requirements:["Preserve Router"],phase:"implement"};
+ const compact=taskFocus(args),expanded=taskFocus({...args,detail:"expanded"});
+ assert.equal(compact.rows.length,6);assert.equal(expanded.rows.length,12);
+ assert.ok(compact.rows.every(c=>expanded.rows.some(e=>e.content.path===c.content.path)));
+ assert.equal(expanded.meta.detail,"expanded");assert.equal(expanded.meta.omittedBySelection,5);
+ const limited={...args,files:{...view,files:[main,old]}};
+ assert.deepEqual(taskFocus(limited).rows.map(r=>r.content.path),[main.path]);
+ assert.ok(taskFocus({...limited,detail:"expanded"}).rows.some(r=>r.content.path===old.path&&r.content.role==="comparison-reference"));
+});
+
+test("common programming literals cannot fill the task shortlist with unrelated source",()=>{
+ const target=file("feature/Count.ts","export function loadCount(){return true;}"),noise=file("misc/Widget.ts","export const widget={ready:true,other:null};");
+ const result=taskFocus({files:{...files,files:[target,noise]},graph:{...graph,symbols:[sym(target,"loadCount","function")],edges:[]},query:"loadCount",requirements:["loadCount returns true; preserve false/null behavior"],phase:"implement"});
+ assert.deepEqual(result.rows.map(r=>r.content.path),[target.path]);
+});

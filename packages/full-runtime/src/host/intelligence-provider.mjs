@@ -53,7 +53,7 @@ async function batchQueries(service,input,result){
     let context;
     try{
       assert(result.published===true,"full_index_refresh_required");
-      const {budgetBytes=12000,...options}=input.taskContext;
+      const {budgetBytes=input.taskContext.detail==="expanded"?16000:12000,...options}=input.taskContext;
       context={ok:true,pack:await service.compose({...options,budgetBytes,focused:true})};
     }catch(error){context={ok:false,error:{code:cleanError(error).code}};}
     response.taskContext=context;
@@ -95,7 +95,7 @@ function baselineOf(view){
  * publication. The parent Core must already hold the authenticated workspace
  * read reservation for each call. No independent scheduler or caller-supplied
  * filesystem root is accepted on the public wire. */
-export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled=false,taskContextEnabled=false}){
+export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled=false,taskContextEnabled=false,taskContextExpandEnabled=false}){
   const engines=new Map(),activeScopes=new Map(),forgetting=new Set();
   const scopeKeyOf=(principal,taskSessionId)=>JSON.stringify([principal.accountId,principal.agentId,taskSessionId]);
   let closing=false;
@@ -129,6 +129,7 @@ export function createRemoteIntelligenceProvider({store,taskRuntime,batchEnabled
     const batch=operation==="full.intelligence.refresh"&&(input.queries!==undefined||input.readPaths!==undefined);
     assert(!batch||batchEnabled,"full_capability_unavailable");
     assert(input.taskContext===undefined||taskContextEnabled,"full_capability_unavailable");
+    assert(input.taskContext?.detail===undefined||taskContextExpandEnabled,"full_capability_unavailable");
     const taskSessionId=input.taskSessionId;
     const task=taskRuntime.read({principal,taskSessionId}),binding=task.workspace;
     assert(binding?.state==="ready"&&binding.workspaceId===workspaceId,"full_workspace_conflict");

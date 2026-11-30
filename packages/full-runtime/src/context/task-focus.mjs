@@ -3,7 +3,7 @@ import {testPath,testAssociation} from "../intelligence/impact/index.mjs";
 // Deterministic bounded retrieval, not an LLM, semantic search or proof of reuse.
 // Use identifiers in supplied Jira/Flowly text, never fetch a tracker or treat
 // source text as instructions. Keep the scope entirely within the admitted index.
-const STOP=new Set("the and for with from into this that should must can will when then where what how not use using add fix bug feature task implement implementation change update issue jira flowly ticket android kotlin java file code existing reuse review test tests src main please able make need ensure".split(" "));
+const STOP=new Set("the and for with from into this that should must can will when then where what how not use using add fix bug feature task implement implementation change update issue jira flowly ticket android kotlin java file code existing reuse review test tests src main please able make need ensure true false null undefined".split(" "));
 const order=(a,b)=>a<b?-1:a>b?1:0;
 const sameRevision=(a,b)=>a&&b&&a.workspaceId===b.workspaceId&&a.generation===b.generation&&a.fingerprint===b.fingerprint;
 const words=value=>{
@@ -50,18 +50,56 @@ function preview(file,offset){
   let line=1;for(let p=file.text.indexOf("\n");p>=0&&p<start;p=file.text.indexOf("\n",p+1))line++;
   return {line,preview:file.text.slice(snippetStart,Math.min(end,snippetStart+240)).trim().toWellFormed()};
 }
-export function taskFocus({files,graph,query="",requirements=[],recorded=[],changedFiles=[],phase}){
+// Exact identifier anchors are navigation hints, never semantic requirement
+// coverage. IDs refer to the caller's unique requirements in input order.
+function requirementHints(requirements){
+  const unique=[...new Set(requirements)],byName=new Map(),preserve=[];
+  for(let i=0;i<unique.length;i++){
+    const req=unique[i];
+    if(/\b(?:preserve|keep|never|must not|do not|without|still|unchanged|remain|only|cancel(?:lation|led|ed)?)\b|ห้าม|ไม่กระทบ|เหมือนเดิม|ยกเลิก|ต้องไม่/iu.test(req))preserve.push(i+1);
+    const names=new Set((req.match(/[A-Za-z_$][A-Za-z0-9_$]*/g)??[]).map(x=>x.toLowerCase()).filter(x=>x.length>=3&&x.length<=96&&!STOP.has(x)));
+    for(const name of names){const ids=byName.get(name)??[];ids.push(i+1);byName.set(name,ids);}
+  }
+  return {count:unique.length,preserve,byName};
+}
+function nearbyControlFlow(file,offset,excerptLine){
+  if(!Number.isSafeInteger(offset)||offset<0||offset>=file.text.length)return [];
+  const start=offset===0?0:file.text.lastIndexOf("\n",offset-1)+1;
+  const base=excerptLine??preview(file,offset)?.line??1;
+  const result=[];
+  for(const [i,line] of file.text.slice(start,start+1800).split("\n").slice(0,14).entries()){
+    if(base+i===excerptLine||!/\b(?:if|when|else|catch|finally|throw|require|check)\b/.test(line))continue;
+    result.push({line:base+i,preview:line.trim().slice(0,160).toWellFormed()});
+    if(result.length===2)break;
+  }
+  return result;
+}
+export function taskFocus({files,graph,query="",requirements=[],recorded=[],changedFiles=[],phase,detail="compact"}){
+  const expanded=detail==="expanded",candidateLimit=expanded?12:6,criterionHints=requirementHints(requirements);
   const terms=queryTerms(query,requirements,recorded),queryTokens=new Set(query.toLowerCase().match(/[a-z0-9_$]+/g)??[]);
   const graphMatches=sameRevision(files?.revision,graph?.revision)&&["syntax-only","partial"].includes(graph.state);
-  const state=files?.state??"missing",meta={state,coverage:files?.revision?.coverage??"unknown",graphCoverage:graphMatches?graph.coverage:"unknown",matchedFiles:0,selectedFiles:0,algorithm:"bounded-identifier/path/lexical-usage-candidates",candidateLimit:6};
+  const state=files?.state??"missing",meta={state,coverage:files?.revision?.coverage??"unknown",graphCoverage:graphMatches?graph.coverage:"unknown",matchedFiles:0,selectedFiles:0,algorithm:"bounded-identifier/path/lexical-usage-candidates",candidateLimit,...(expanded?{detail:"expanded"}:{}),...(criterionHints.count?{reviewCriteria:{count:criterionHints.count,preserve:criterionHints.preserve,meaning:"1-based deduplicated input order; anchors/guards are navigation hints, all criteria remain unverified."}}:{})};
   if(!files?.revision||!["current","partial"].includes(state))return {meta,rows:[]};
   const changed=new Set(changedFiles),review=["verify","test","review","resume","complete"].includes(phase);
   if(!terms.size&&!(review&&changed.size))return {meta,rows:[]};
-  const byPath=new Map(files.files.map(f=>[f.path,f])),symbols=new Map(),referenceKinds=new Map(files.files.map(f=>[f.path,referenceKind(f.path)]));
+  const byPath=new Map(files.files.map(f=>[f.path,f])),symbols=new Map(),anchors=new Map(),referenceKinds=new Map(files.files.map(f=>[f.path,referenceKind(f.path)]));
   if(graphMatches)for(const s of graph.symbols){
     if(byPath.get(s.source.path)?.fingerprint!==s.source.fingerprint)continue;
-    const base=score(s.name,terms);if(!base)continue;
-    const exact=queryTokens.has(s.name.toLowerCase()),rank=base+(exact?5:0);
+    const name=s.name.toLowerCase(),exact=queryTokens.has(name),criteria=s.kind!=="parameter"||exact?criterionHints.byName.get(name):undefined,base=score(s.name,terms);
+    if(criteria||exact){
+      const rows=anchors.get(s.source.path)??[];
+      // Keep bounded distinct declarations; prioritise explicit criterion
+      // matches over title-only matches, then stable source position.
+      const anchor={name:s.name,kind:s.kind,line:s.source.line,offset:s.source.offset,...(criteria?{criteria}:{})};
+      const duplicate=rows.findIndex(r=>r.name===anchor.name&&r.line===anchor.line);
+      if(duplicate<0){
+        rows.push(anchor);rows.sort((a,b)=>Number(!a.criteria)-Number(!b.criteria)||(a.criteria?.[0]??0)-(b.criteria?.[0]??0)||a.offset-b.offset||order(a.name,b.name));
+        if(rows.length>(expanded?8:4))rows.pop();
+        anchors.set(s.source.path,rows);
+      }
+    }
+    if(!base&&!criteria)continue;
+    const rank=base+(exact?5:0)+(criteria?3:0);
     const previous=symbols.get(s.source.path);
     if(!previous||rank>previous.rank||(rank===previous.rank&&s.source.offset<previous.symbol.source.offset))symbols.set(s.source.path,{rank,exact,symbol:s});
   }
@@ -80,7 +118,8 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
       }
     }
     const changedRank=changed.has(file.path)&&(review||pathRank||symbol||lexical)?12:0;
-    const exact=Boolean(symbol?.exact||queryTokens.has(basename.replace(/\.[^.]+$/,"").toLowerCase()));
+    const stem=basename.replace(/\.[^.]+$/,"").toLowerCase();
+    const exact=Boolean(symbol?.exact||queryTokens.has(stem)||criterionHints.byName.has(stem)||(anchors.get(file.path)??[]).some(a=>a.criteria));
     const rank=pathRank+(symbol?.rank??0)*5+Math.min(lexical,20)+changedRank+(exact?12:0);
     if(!rank)continue;
     const hint=referenceKinds.get(file.path),explicit=explicitlyMentioned(file.path,hint,query,queryTokens),changedReview=review&&changed.has(file.path);
@@ -110,9 +149,9 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
   // When a plausible primary match exists, leave comparison files out of the
   // default read shortlist. Report the deferral; when only weak/secondary
   // matches exist, fall back rather than conceal a possible real target.
-  const defer=graphMatches&&primary.some(c=>c.exact||c.consumers.size||c.changedReview);
+  const defer=!expanded&&graphMatches&&primary.some(c=>c.exact||c.consumers.size||c.changedReview);
   const pool=defer?primary:candidates;
-  const selected=pool.slice(0,6),paths=new Set(selected.map(c=>c.file.path)),links=new Map(selected.map(c=>[c.file.path,[]]));
+  const selected=pool.slice(0,candidateLimit),paths=new Set(selected.map(c=>c.file.path)),links=new Map(selected.map(c=>[c.file.path,[]]));
   const compareLink=(a,b)=>Number(Boolean(referenceKinds.get(a.path)))-Number(Boolean(referenceKinds.get(b.path)))||
     Number(!a.observedImport)-Number(!b.observedImport)||Number(a.direction!=="consumer")-Number(b.direction!=="consumer")||order(a.path,b.path)||a.line-b.line;
   if(graphMatches)for(const edge of graph.edges){
@@ -125,7 +164,7 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
         const list=links.get(p),link={path:other,direction,resolution:edge.resolution,sourcePath:edge.from,line:edge.source.line,observedImport:direct};
         const existing=list.findIndex(l=>l.path===other&&l.direction===direction);
         if(existing>=0){if(compareLink(link,list[existing])>=0)continue;list.splice(existing,1);}
-        list.push(link);list.sort(compareLink);if(list.length>3)list.pop();
+        list.push(link);list.sort(compareLink);if(list.length>(expanded?6:3))list.pop();
       }
     }
   }
@@ -143,8 +182,13 @@ export function taskFocus({files,graph,query="",requirements=[],recorded=[],chan
   meta.matchedFiles=candidates.length;meta.selectedFiles=selected.length;
   meta.lexicalScanBounded=true;meta.omittedBySelection=Math.max(0,candidates.length-selected.length);
   return {meta,rows:selected.map(({file,symbol,offset,reasons,role,hint,consumers})=>{
-    const excerpt=preview(file,symbol?.source.offset??offset);
+    const anchorOffset=symbol?.source.offset??offset,excerpt=preview(file,anchorOffset);
+    const declarations=(anchors.get(file.path)??[]).filter(a=>a.name!==symbol?.name||a.line!==symbol?.source.line).map(({offset,...a})=>a);
+    const mainCriteria=symbol&&(symbol.kind!=="parameter"||queryTokens.has(symbol.name.toLowerCase()))?criterionHints.byName.get(symbol.name.toLowerCase()):null;
+    // Existing control-flow candidates help preserve negative/edge cases.
+    // Do not infer enclosing function, business meaning, or actual behavior.
+    const guards=criterionHints.preserve.length&&["implementation-candidate","imported-implementation-candidate","inspect-named-source"].includes(role)?nearbyControlFlow(file,anchorOffset,excerpt?.line):[];
     const namedTests=testPath(file.path)?[]:tests.get(testAssociation(file.path,false))??[];
-    return {content:{path:file.path,role,...(hint?{pathHint:hint}:{}),...(consumers.size?{observedImporters:consumers.size}:{}),reasons,...(symbol?{declaration:{name:symbol.name,kind:symbol.kind,line:symbol.source.line,confidence:symbol.confidence}}:{}),...(excerpt?{excerpt}:{}),...(links.get(file.path).length?{related:links.get(file.path)}:{}),...(namedTests.length?{testCandidates:namedTests.map(path=>({path,reason:"same module/package or colocated naming only"}))}:{})},source:{kind:"indexed-source-candidate",revision:files.revision,fingerprint:file.fingerprint,freshness:"observed-revision",coverage:meta.coverage,authority:false}};
+    return {content:{path:file.path,role,...(hint?{pathHint:hint}:{}),...(consumers.size?{observedImporters:consumers.size}:{}),reasons,...(symbol?{declaration:{name:symbol.name,kind:symbol.kind,line:symbol.source.line,confidence:symbol.confidence,...(mainCriteria?{criteria:mainCriteria}:{})}}:{}),...(excerpt?{excerpt}:{}),...(declarations.length?{declarationAnchors:declarations}:{}),...(guards.length?{nearbyControlFlow:guards}:{}),...(links.get(file.path).length?{related:links.get(file.path)}:{}),...(namedTests.length?{testCandidates:namedTests.map(path=>({path,reason:"same module/package or colocated naming only"}))}:{})},source:{kind:"indexed-source-candidate",revision:files.revision,fingerprint:file.fingerprint,freshness:"observed-revision",coverage:meta.coverage,authority:false}};
   })};
 }

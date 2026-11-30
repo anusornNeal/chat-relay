@@ -61,10 +61,11 @@ export function createContextService({scope,store,taskRuntime,graph,fileIndex,cl
   function prune(){for(const [key,value] of issued)if(clock()-value.at>=ttlMs)issued.delete(key);while(issued.size>=maxDeliveries)issued.delete(issued.keys().next().value);}
   function check(principal,taskSessionId,consumerId){assert(same(scope,principal)&&id(taskSessionId)&&id(consumerId),"full_unauthorized");}
   const keyOf=(taskSessionId,consumerId)=>JSON.stringify([scope.accountId,scope.agentId,scope.projectId,scope.workspaceId,taskSessionId,consumerId]);
-  async function compose({principal,taskSessionId,consumerId,phase="resume",query="",budgetBytes=24000,requirements=[],learn=[],cursor,refresh=false,focused=false}){
+  async function compose({principal,taskSessionId,consumerId,phase="resume",query="",budgetBytes=24000,requirements=[],learn=[],cursor,refresh=false,focused=false,detail="compact"}){
     check(principal,taskSessionId,consumerId);
     assert(PHASES.has(phase)&&typeof query==="string"&&query.length<=512&&Number.isSafeInteger(budgetBytes)&&budgetBytes>=4096&&budgetBytes<=48000,"full_context_invalid_budget_or_query");
     assert(Array.isArray(requirements)&&requirements.length<=32&&requirements.every(v=>typeof v==="string"&&v.length<=512)&&Array.isArray(learn)&&learn.length<=64&&learn.every(m=>m&&id(m.memoryId)&&typeof m.content==="string"&&m.content.length<=8192&&(m.revision===undefined||typeof m.revision==="string"&&m.revision.length<=128)),"full_context_invalid_input");
+    assert(["compact","expanded"].includes(detail)&& (focused||detail==="compact"),"full_context_invalid_detail");
     const key=keyOf(taskSessionId,consumerId),prior=issued.get(cursor?.deliveryId);
     let stable=false,task,projection,g,files,focus,allRequired,allOptional,signature;
     for(let attempt=0;attempt<2;attempt++){
@@ -77,7 +78,7 @@ export function createContextService({scope,store,taskRuntime,graph,fileIndex,cl
       files=focused&&fileIndex?await fileIndex.capture({principal}):null;
       if(files)assert(same(scope,files.scope),"full_context_index_scope");
       if(!focused)signature=digest([phase,query,taskStamp(task),sourceStamp(g),learn.map(m=>[m.memoryId,m.revision,digest(m.content)]),requirements]);
-      focus=focused?taskFocus({files,graph:g,query,requirements,recorded:task.session.facts.requirements??[],changedFiles:task.session.facts.changedFiles??[],phase}):null;
+      focus=focused?taskFocus({files,graph:g,query,requirements,recorded:task.session.facts.requirements??[],changedFiles:task.session.facts.changedFiles??[],phase,detail}):null;
       allRequired=essentials(task,requirements,focused);
       const contextRows=focus?.rows.map(r=>item("code-candidate",r.content,r.source,false,r.content.path))??[];
       allOptional=[...contextRows,...optional(task,focused?null:g,learn,query,phase)];

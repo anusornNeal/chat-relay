@@ -279,6 +279,14 @@ try{
       await denied(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["../secrets.json"]});
     }
     await denied(reader.token,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext});
+    if(raw.capabilities.includes("full.intelligence.task-context.expand")){
+      const expanded=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext:{...taskContext,detail:"expanded"}});
+      assert.equal(expanded.batchComplete,true);
+      assert.equal(expanded.taskContext.pack.taskFocus.candidateLimit,12);
+      assert.equal(expanded.taskContext.pack.budget.limit,16000);
+      assert.ok(expanded.taskContext.pack.items.some(row=>row.kind==="code-candidate"&&row.content.path==="src.test.ts"));
+      await denied(reader.token,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext:{...taskContext,detail:"expanded"}});
+    }
     console.log("PASS installed task-focused one-shot MCP retrieval, evidence and ACL");
   }
   if(raw.capabilities.includes("full.jobs.wait")){

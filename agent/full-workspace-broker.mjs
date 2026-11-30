@@ -33,6 +33,7 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
   const intelligence=artifact.capabilities.includes("full.intelligence")&&host.operations.includes(INTELLIGENCE_BROKER_OPERATION);
   const intelligenceBatch=intelligence&&artifact.capabilities.includes("full.intelligence.batch");
   const taskContext=intelligence&&artifact.capabilities.includes("full.intelligence.task-context");
+  const taskContextExpand=taskContext&&artifact.capabilities.includes("full.intelligence.task-context.expand");
   const readBatchEnabled=artifact.capabilities.includes("full.workspace.read-batch");
   const isolation=terminalEnabled===true&&artifact.capabilities.includes("full.workspace.isolated")&&host.operations.includes(ISOLATION_BROKER_OPERATION)&&["planOwned","assertOwnedFresh","provisionOwned","inspectOwned"].every(key=>typeof git?.[key]==="function");
   const artifacts=artifact.capabilities.includes("full.workspace.artifacts")&&host.operations.includes(ARTIFACT_BROKER_OPERATION);
@@ -168,6 +169,7 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     const batch=operation==="full.intelligence.refresh"&&(input.queries!==undefined||input.readPaths!==undefined);
     require(!batch||intelligenceBatch,"full_capability_unavailable");
     require(input.taskContext===undefined||taskContext,"full_capability_unavailable");
+    require(input.taskContext?.detail===undefined||taskContextExpand,"full_capability_unavailable");
     require(input.relativePaths===undefined||readBatchEnabled,"full_capability_unavailable");
     const taskSessionId=input.taskSessionId;
     const request=(name,fields={})=>host.request(name,{invocation,...fields},{taskSessionId,timeoutMs:10000});
@@ -246,5 +248,5 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     scopedWriteStarts++;
     try{return await dispatchOperation(invocation,parsed);}finally{scopedWriteStarts--;}
   }
-  return Object.freeze({dispatch,assertSessionIdle:owner=>jobs?.assertSessionIdle(owner),forgetSession:owner=>jobs?.forgetSession(owner),close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(readBatchEnabled?["full.workspace.read-batch"]:[]),...(isolation?["full.workspace.isolated"]:[]),...(artifacts?["full.workspace.artifacts"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence",...(intelligenceBatch?["full.intelligence.batch"]:[]),...(taskContext?["full.intelligence.task-context"]:[])]:[]),...(verification?["full.verification"]:[]),...(jobs?["full.jobs",...(jobs.recoveryEnabled?["full.jobs.recovery"]:[]),...(jobs.waitEnabled?["full.jobs.wait"]:[])]:[])]});
+  return Object.freeze({dispatch,assertSessionIdle:owner=>jobs?.assertSessionIdle(owner),forgetSession:owner=>jobs?.forgetSession(owner),close:()=>jobs?.close()??true,blocksLegacyEffects:()=>scheduler.fullAdmission.recoveryBlocked||scopedWriteStarts>0||!!jobs?.blocksLegacyEffects(),capabilities:["full.workspace.readonly",...(readBatchEnabled?["full.workspace.read-batch"]:[]),...(isolation?["full.workspace.isolated"]:[]),...(artifacts?["full.workspace.artifacts"]:[]),...(scopedEdits?["full.workspace.edit"]:[]),...(intelligence?["full.intelligence",...(intelligenceBatch?["full.intelligence.batch"]:[]),...(taskContext?["full.intelligence.task-context",...(taskContextExpand?["full.intelligence.task-context.expand"]:[])]:[])]:[]),...(verification?["full.verification"]:[]),...(jobs?["full.jobs",...(jobs.recoveryEnabled?["full.jobs.recovery"]:[]),...(jobs.waitEnabled?["full.jobs.wait"]:[])]:[])]});
 }

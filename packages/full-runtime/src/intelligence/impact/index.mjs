@@ -70,6 +70,42 @@ function traverse(graph,roots,{depth,maxNodes,maxEdges}){
   }
   return {consumers,truncated};
 }
+// Compare observed literal import signatures only. Line moves alone are
+// irrelevant; missing edges under partial coverage are not proof of removal.
+// No second parser, filesystem read, or runtime-usage inference.
+function importChanges(beforeGraph,afterGraph,before,after,paths,changesTruncated){
+  const roots=new Set(paths),limit=2048;
+  function capture(graph,manifest){
+    const found=new Map(),edges=graph.edges??[];let truncated=false;
+    for(const edge of edges.slice(0,60000)){
+      if(!roots.has(edge.from)||manifest.entries.get(edge.from)!==edge.source?.fingerprint||
+         !manifest.entries.has(edge.from)||typeof edge.specifier!=="string")continue;
+      const candidates=edge.to?[edge.to]:edge.candidates??[],targetsTruncated=candidates.length>32;
+      const targets=[...new Set(candidates.slice(0,32).filter(p=>manifest.entries.has(p)))].sort();
+      if(targetsTruncated)truncated=true;
+      const row={from:edge.from,specifier:edge.specifier,resolution:edge.resolution,targets,...(targetsTruncated?{targetsTruncated:true}:{})};
+      const key=JSON.stringify(row);
+      if(found.has(key))continue;
+      if(found.size>=limit){truncated=true;continue;}
+      found.set(key,row);
+    }
+    return {found,truncated:truncated||edges.length>60000};
+  }
+  const old=capture(beforeGraph,before),next=capture(afterGraph,after);
+  const rows=[],result={state:"observed-only",added:0,removed:0,changes:rows,truncated:Boolean(changesTruncated)||old.truncated||next.truncated,meaning:"Review changed imports against intended shared contracts; partial graph is not proof of use, removal or correctness."};
+  let bytes=512;
+  for(const [kind,left,right] of [["added",next.found,old.found],["removed-from-observations",old.found,next.found]]){
+    for(const key of [...left.keys()].sort()){
+      if(right.has(key))continue;
+      result[kind==="added"?"added":"removed"]++;
+      const item={kind,...left.get(key)},cost=Buffer.byteLength(JSON.stringify(item))+2;
+      if(rows.length>=16||bytes+cost>4096){result.truncated=true;continue;}
+      rows.push(item);bytes+=cost;
+    }
+  }
+  return result;
+}
+
 /** Trusted adapter supplies authorized binding + immutable index/graph captures.
  * Diff is between observed content fingerprints, not a caller-specified git cwd.
  * No operation executes here; mandatory checks are preserved verbatim.
@@ -126,5 +162,7 @@ export function analyzeImpact({scope,binding,base,current,baseGraph,currentGraph
     if(relevant.has(symbol.source.path)&&["function","class","interface","type","enum","method","object","fun"].includes(symbol.kind))
       contractCandidates.push({origin,name:symbol.name,kind:symbol.kind,source:symbol.source,confidence:"candidate; visibility and signature change not inferred"});
   }
-  return {mode,baseRevision:before.revision,currentRevision:after.revision,attribution:["shared","main"].includes(b.mode)?"workspace-wide":"isolated-workspace",changes:diff.rows,consumers:observed.slice(0,maxNodes),truncated:diff.truncated||old.truncated||next.truncated||observed.length>maxNodes||tests.size>128,contractCandidates,testCandidates:[...tests.values()].slice(0,128),mandatoryChecks:structuredClone(mandatoryChecks),unknownSymbols,coverage:"partial",assessment:observed.length?"observed-consumers":"no-observed-consumers-with-insufficient-coverage",riskReasons:[...new Set(reasons)],limitations:["Observed manifest difference includes dirty/untracked files when covered; removal from a partial manifest is not proof of filesystem deletion.","Test candidates are advisory; no runtime correctness or session ownership inferred."]};
+  const observedImportChanges=mode==="post-change"&&roots.length&&oldGraph&&newGraph?importChanges(baseGraph,currentGraph,before,after,roots,diff.truncated):null;
+  if(observedImportChanges?.truncated)reasons.push("observed import change budget reached");
+  return {mode,...(observedImportChanges?{observedImportChanges}:{}),baseRevision:before.revision,currentRevision:after.revision,attribution:["shared","main"].includes(b.mode)?"workspace-wide":"isolated-workspace",changes:diff.rows,consumers:observed.slice(0,maxNodes),truncated:diff.truncated||old.truncated||next.truncated||observed.length>maxNodes||tests.size>128||Boolean(observedImportChanges?.truncated),contractCandidates,testCandidates:[...tests.values()].slice(0,128),mandatoryChecks:structuredClone(mandatoryChecks),unknownSymbols,coverage:"partial",assessment:observed.length?"observed-consumers":"no-observed-consumers-with-insufficient-coverage",riskReasons:[...new Set(reasons)],limitations:["Observed manifest difference includes dirty/untracked files when covered; removal from a partial manifest is not proof of filesystem deletion.","Test candidates are advisory; no runtime correctness or session ownership inferred."]};
 }

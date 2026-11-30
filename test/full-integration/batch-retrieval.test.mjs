@@ -18,7 +18,7 @@ const source="export function value0(){ return 1; }\n";
 const consumer='import {value0} from "./source.ts";\nexport const value1 = value0();\n';
 const queries=[{kind:"symbols",query:"value0"},{kind:"dependencies",files:["source.ts"],direction:"consumers"}];
 const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
-async function fixture(t,{batch=true,focus=batch}={}){
+async function fixture(t,{batch=true,focus=batch,expand=focus}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-batch-")),root=await fs.realpath(directory),repo=path.join(root,"repo"),outside=path.join(root,"outside");
   let runtime,allowed=[repo],admissions=0,inspections=0,revokeAtAdmission=false;
   t.after(async()=>{await runtime?.dispose();await fs.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
@@ -32,7 +32,7 @@ async function fixture(t,{batch=true,focus=batch}={}){
   const runFull=scheduler.runFull.bind(scheduler),inspectShared=manager.inspectShared.bind(manager);
   scheduler.runFull=(action,work,options)=>{admissions++;return runFull(action,(...args)=>{if(revokeAtAdmission){allowed=[];revokeAtAdmission=false;}return work(...args);},options);};
   manager.inspectShared=async(...args)=>{inspections++;return inspectShared(...args);};
-  const capabilities=["full.host","full.sessions","full.workspace.readonly","full.intelligence",...(batch?["full.intelligence.batch"]:[]),...(focus?["full.intelligence.task-context","full.workspace.read-batch"]:[])];
+  const capabilities=["full.host","full.sessions","full.workspace.readonly","full.intelligence",...(batch?["full.intelligence.batch"]:[]),...(focus?["full.intelligence.task-context","full.workspace.read-batch",...(expand?["full.intelligence.task-context.expand"]:[])]:[])];
   const artifact={artifactId:"c".repeat(64),executablePath:fileURLToPath(new URL("../../packages/full-runtime/src/host/bootstrap.mjs",import.meta.url)),capabilities};
   runtime=await startRemoteFull({agentId,bootstrap:{headless:true,artifact,sessionDirectory:path.join(root,"state"),coreRunnerId:randomUUID()},
     workspaceBroker:{git:manager,roots:()=>allowed,scheduler,files,terminalEnabled:false}});
@@ -150,6 +150,15 @@ test("task-focused refresh delivers one-shot scoped code evidence and exact crit
  assert.ok(Buffer.byteLength(JSON.stringify(pack))<=8000);
  assert.equal(pack.taskFocus.deliveredFiles,pack.items.filter(x=>x.kind==="code-candidate").length);
  assert.equal(JSON.stringify(result).includes(f.root),false);
+ assert.deepEqual(pack.taskFocus.reviewCriteria.preserve,[1]);
+ assert.equal(pack.taskFocus.reviewCriteria.count,1);
+ assert.deepEqual(candidate.content.declaration.criteria,[1]);
+ const expanded=await f.call("full.intelligence.refresh",{taskSessionId,taskContext:{...taskContext,detail:"expanded",budgetBytes:16000}});
+ assert.equal(expanded.batchComplete,true);
+ assert.equal(expanded.taskContext.pack.taskFocus.candidateLimit,12);
+ assert.ok(expanded.taskContext.pack.items.some(r=>r.kind==="code-candidate"&&r.content.path==="legacy/source.ts"&&r.content.role==="comparison-reference"));
+ assert.ok(Buffer.byteLength(JSON.stringify(expanded.taskContext.pack))<=16000);
+ assert.equal((await f.request("full.intelligence.refresh",{taskSessionId,taskContext:{...taskContext,detail:"expanded"}},foreign)).ok,false);
  assert.equal((await f.request("full.intelligence.refresh",{taskSessionId,taskContext},foreign)).ok,false);
  const beforeRead={admissions:f.admissions,inspections:f.inspections};
  const reads=await f.call("full.workspace.read",{taskSessionId,relativePaths:["source.ts","consumer.ts","missing.ts"]});
@@ -171,4 +180,17 @@ test("older providers reject focused retrieval before workspace admission", {tim
  assert.equal(result.error,"full_capability_unavailable");assert.equal(old.admissions,before);
  assert.equal((await old.request("full.workspace.read",{taskSessionId:old.taskSessionId,relativePaths:["source.ts"]})).error,"full_capability_unavailable");
  assert.equal(old.admissions,before);
+});
+
+test("older task-context provider keeps compact retrieval but rejects expansion before admission",{timeout:30000},async t=>{
+ const f=await fixture(t,{focus:true,expand:false}),before=f.admissions;
+ const taskContext={consumerId:"older",query:"value0"};
+ assert.ok(f.runtime.capabilities.includes("full.intelligence.task-context"));
+ assert.ok(!f.runtime.capabilities.includes("full.intelligence.task-context.expand"));
+ const rejected=await f.request("full.intelligence.refresh",{taskSessionId:f.taskSessionId,taskContext:{...taskContext,detail:"expanded"}});
+ assert.equal(rejected.error,"full_capability_unavailable");
+ assert.equal(f.admissions,before);
+ const compact=await f.call("full.intelligence.refresh",{taskSessionId:f.taskSessionId,taskContext});
+ assert.equal(compact.taskContext.ok,true);
+ assert.equal(compact.taskContext.pack.taskFocus.candidateLimit,6);
 });
