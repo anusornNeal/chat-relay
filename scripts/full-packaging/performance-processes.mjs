@@ -89,6 +89,20 @@ export async function measureProcessTreeIdle(rootPid,idleMs=5000){
   const after=await processTreeSnapshot(rootPid);
   return {source:after.source,...compareProcessSnapshots(before,after)};
 }
+// Cleanup observes only identities previously captured from the owned tree.
+// A reused PID is not the old child; an unreadable birth remains unknown.
+export async function remainingProcessIdentities(known){
+  if(!Array.isArray(known)||known.length>128||known.some(row=>!Number.isSafeInteger(row.pid)||row.pid<=0||
+    !(row.birth===null||typeof row.birth==="string"&&row.birth.length>0)))throw new Error("invalid_process_identities");
+  const {source,rows}=await processRows(),current=new Map(rows.map(row=>[row.pid,row]));
+  const remaining=[],unknown=[];
+  for(const prior of known){
+    const row=current.get(prior.pid);if(!row)continue;
+    if(!prior.birth||!row.birth)unknown.push({pid:prior.pid});
+    else if(row.birth===prior.birth)remaining.push({pid:prior.pid,birth:prior.birth});
+  }
+  return {source,remaining,unknown};
+}
 export function distribution(values){
   const sorted=values.filter(Number.isFinite).sort((a,b)=>a-b);
   return {samples:sorted.length,min:sorted[0]??null,median:sorted.length?sorted[Math.ceil(sorted.length*0.5)-1]:null,

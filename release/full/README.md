@@ -15,8 +15,10 @@ node scripts/full-packaging/pack.mjs --output .workspace/full-candidates --versi
 node scripts/full-packaging/smoke.mjs <candidate directory>
 node scripts/full-packaging/remote-smoke.mjs <headless candidate directory>
 node scripts/full-packaging/native-smoke.mjs <built executable>
-node scripts/full-packaging/performance.mjs <headless candidate> --gui <gui candidate> --output <report.json>
+node scripts/full-packaging/performance.mjs <headless candidate> --gui <gui candidate> --runtime-root <short project-owned directory> --output <report.json>
 ```
+
+The performance fixture accepts `--runtime-root` to place disposable state/cache files under a short project-owned path, such as the project `.workspace/builds` directory, when the checkout is deeply nested. It uses the same real CLI and artifacts. Each measured runner must exit cleanly, release its store owner and leave no observed process identity alive; GUI rows additionally require the same named GUI process at readiness and both idle boundaries. Cleanup observations and budget misses/unknowns are reported separately. Default measurement is 5 seconds of idle time and 40 requests per route.
 
 The packer copies tracked runtime/contracts into a private stage, installs the exact parser lockfile without lifecycle scripts, and compiles the Windows helper from that staged source. It refuses source changes during packaging and records the exact source fingerprint and binary digests. The separately built GUI is explicitly marked as requiring source/build evidence; a binary hash does not prove how it was built. Windows uses native Win32 controls without WebView2. macOS uses Tauri/WKWebView and Linux uses Tauri/GTK 3/WebKitGTK 4.1.
 
