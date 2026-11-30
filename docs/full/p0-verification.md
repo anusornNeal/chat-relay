@@ -2,11 +2,181 @@
 
 ## Decision and scope
 
-**Windows x64 candidate.13 is ready for a scoped local demo. The complete cross-platform P0 scope is not yet finished.** Actual installed MCP, native GUI, package/signature/cache and recovery verification are recorded below. Linux x64 native containment has actual provider evidence; other package/native target work remains explicit. Provisional performance targets were measured honestly: 42 of 48 checks met, six missed, none unknown. The report and analysis are complete; those six targets are not waived.
+**Windows x64 candidate.14 is ready for a scoped local demo. The complete cross-platform P0 scope is not yet finished.** Current installed export/delete, native GUI clearing/reopen, package/signature/cache and recovery evidence is recorded first. The current 16-row performance measurement completed with **45/48 provisional targets met, three idle-CPU misses and zero unknowns**. Original thresholds are unchanged; the three misses remain explicit. Linux x64 has actual native-provider proof; remaining packaged/native target gates stay explicit.
 
 The authored REL-42 / REL-43–60 baseline remains unchanged, excluding P1 REL-58. Evidence paths below are relative to .workspace/p0-verification/ in the REL-60 worktree. Failed attempts are retained. No push, merge, publication or deployment was performed.
 
-## Current source and candidates
+## Current candidate.14 — completed session lifecycle
+
+The current runtime source is **9a1c9a57e46590f03547028c7acd08a6192a8e7c**. It adds
+the missing REL-48 description §7 adapter: authenticated, confirmed retained-session
+export and explicit logical deletion. It also closes the resulting GUI data-lifetime
+gap and the shared renderer's physical single-flight refresh race. All known scoped
+implementation and independent static review completed before the batch below.
+
+| Mode | Candidate directory | Archive bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| headless | 1.0.0-candidate.14.headless-win32-x64 | 24,314,368 | 267331b2036a154b0aa28f43211fa43565c82d4bdaa83c77cdd6c5603f8ec032 |
+| gui | 1.0.0-candidate.14.gui-win32-x64 | 24,700,928 | e976b633565dc7b667c86e22fb081865176cbf6eb9048734bbc929184c846501 |
+
+Both modes bind runtime/contracts fingerprint 9007e559a2298038c724965dca466938b03462a7d859ae4b38d426da43297b50,
+Core 1.9.0, SQLite schema 3, Node 24.22.1 and exact TypeScript 5.9.3. Both advertise
+the optional `full.sessions.lifecycle` capability. The original mandatory session
+operation set and old signed-artifact negotiation remain compatible.
+
+The newly built native GUI is **385,536 bytes**, SHA-256
+e41410a477710f5583e3f2d16645c065524bac2bc489abc5aebf7d15a222aa31. Its build ran on the clean current source and all recorded
+source hashes stayed unchanged. This is fresh build provenance; the older
+candidate.13 binary and executions below are retained as history.
+
+### Current actual verification
+
+| Evidence | Actual result | Scope |
+| --- | --- | --- |
+| lifecycle-verification.json | **87/87** tests; zero fail/cancelled/skipped/todo; 37 syntax checks passed; actual test child close 0 | Fourteen affected contract/store/host/Core/distribution/diagnostic/GUI-model test files, clean current source |
+| gui14-build-evidence.json | Nine build/syntax steps, all actual child closes 0 | Frontend build, native release build, script/driver syntax; no UI acceptance inferred from build alone |
+| gui14-native-evidence.json and native-state-candidate14.json | IPC/UIA passed; four dashboard names/patterns; **55 HWND observations / 59 checks**, all true; normal GUI close 0 | Actual current native binary/authenticated IPC with deterministic synthetic provider states; includes ten deletion/stale-response/saved-ID checks |
+| candidate14-package-evidence.json | Six pack/install/Lite/sign steps, all actual closes 0; source, GUI and implementation proof unchanged | Headless/GUI archive closure, verified installation, offline signing/cache and Lite boundary |
+| candidate14-installed-mcp-evidence.json | Actual child close 0; **21 scenario messages**; 50,808.8172 ms; source/archive unchanged | Fresh installed CLI/Core/Full/native helpers through authenticated local Worker and MCP, including export/delete and restart durability |
+| gui-candidate14-recheck-r1-evidence.json | **11 HWND phases / 11 wrapper checks / 17 fixture checks**, all passed; normal cleanup | Actual installed session selection/shared-workspace/output/export/delete and same-Core/host reopen |
+| performance-r3.json and performance-r3-evidence.json | 16 rows complete; 45/48 targets met, three CPU misses, zero unknown; all 12 incremental-RSS, legacy-tool-delta and event-P95 checks met; measurement and cleanup complete | Current paired managed-process-tree matrix; original thresholds and denominator unchanged |
+
+The source batch ran **2026-11-30T07:33:02.623Z–2026-11-30T07:33:31.533Z**, with
+25,576.398 ms TAP duration. Its raw input hashes,
+clean HEAD, historical proof digests and actual child closure matched before/after.
+The installed MCP journey ran **2026-11-30T07:35:30.008Z–2026-11-30T07:36:20.821Z**.
+The installed GUI wrapper closed at **2026-11-30T07:36:31.914Z**.
+These are separate executions and scenario/observation counts, not a combined
+number of `node:test` cases.
+
+### Export and logical deletion outcomes
+
+`full.session.export` requires authenticated read scope and explicit confirmation.
+The contract/host/store cases verified all retained rows beyond the small snapshot
+projection, deterministic order, up to 64 records per page, full UTF-8 JSON responses
+within 49,152 bytes, scope/epoch/content-bound cursor checks and stale cursor rejection.
+Snapshot and export use the same narrow public projection. Private root references,
+launch/recovery data, raw output, file contents, internal deduplication/bindings and
+context deliveries are excluded. Retained/pruned history and omissions are explicit.
+The byte limit is exact; no exact-token-budget claim is made.
+
+`full.session.delete` requires read/write scope, explicit confirmation and the
+current positive revision. It accepts completed/cancelled sessions only after jobs
+settle and claims release. Core refuses in-flight operations, starting/live/held jobs
+and quarantined admission; a session-local delete fence leaves other sessions usable.
+The host refuses active intelligence work, closes the scoped idle cache, then
+rechecks all guards inside the final transaction. An abort before commit leaves
+the session intact. Only COMMIT produces the logical-delete ACK. Unknown settlement
+fails closed and a later retry cannot manufacture an earlier successful ACK.
+
+Actual forked-host/Core/SQLite cases exercised file-edit contention, same-turn
+session fencing and a genuinely retained admission claim. The installed MCP journey
+also exercised missing confirmation, foreign account, read-only deletion, active state,
+stale CAS/cursor and current root authority. It exported **four pages**, deleted the
+session, rejected subsequent detail/export/diagnostic/job-output access and confirmed
+that actual CLI restart did not restore it. Workspace files, successors and unrelated
+sessions remain; this is not file deletion or forensic WAL/free-page/backup erasure.
+
+### Actual GUI deletion and reopen
+
+The installed GUI run first resumed the exact intended ID among duplicate titles,
+kept unassigned activity separate and explicitly saved a shared Git binding. A real
+native job produced retained `GUI_DELETE_OUTPUT`; phase 8 observed it in the actual
+window. Confirmed export produced **four pages**, maximum **2,238 UTF-8 JSON bytes**
+in this fixture, and omitted the output marker and private workspace root.
+
+After the public logical-delete ACK, phase 9 observed two remaining rows, selected
+index **-1**, the empty-detail prompt and no deleted ID/output. The saved selection
+was empty. Phase 10 closed the companion normally; phase 11 reopened a new GUI
+process on the same authenticated Core PID/birth, Full host PID/birth, host epoch and
+connection. Selection remained **-1** and old output did not return. The original
+workspace file and both unrelated duplicate sessions were unchanged. The fixture
+used a path containing Thai text, then closed its owned processes/store owner and
+removed its temporary data.
+
+The native synthetic-state run separately exercised delayed snapshot/output delivery,
+a deletion invalidation during each pending request, saved-ID clearing, form dismissal
+and valid off-page selection. Shared-model regressions used a genuinely single-permit
+fake transport: one event drained the old request and scheduled exactly one current
+snapshot without overlap. Neither synthetic states nor model tests are relabelled
+as actual installed Core fault injection. Fresh UIA checked four stock-control names
+and patterns; historical GUI.11 remains the source of the broader manual
+visual/keyboard/active-job window-lifecycle observations. Screen-reader speech is
+still unverified.
+
+### Current package and proof identities
+
+Lite contains **61 files**, **167,140 compressed bytes**
+and **636,531 unpacked bytes**, including all four preparation modules.
+It contains no private Full runtime, GUI or native binary. The offline signer used
+a disposable local Ed25519 key, verified the real installed artifact and reused
+the verified cache with zero offline source calls. Private key and verification
+cache cleanup succeeded. Native signing and production trust remain unverified.
+
+| File | SHA-256 |
+| --- | --- |
+| lifecycle-verification.json | 3d2f60d8e7703a0800234bd06badf9d3a3e7c82c1946a40b0cc8cf68f60cad70 |
+| lifecycle-verification.log | 30a64227a032bab2851f99e6066e66784b87a842e8b5a0b2b07a6e5810ebbfc0 |
+| candidate14-package-evidence.json | c0f8579ec30ad12c520ec62b9507c15bde7fb91188db834b937c5389f7e54eb3 |
+| candidate14-offline-signer-evidence.json | c5405992e4a8bcb943bc23a2ff20245c75eb22a9b81a55a0421ac92b686e8dec |
+| candidate14-installed-mcp-evidence.json | 436e44985dfaea05476fdfc7c722e9383ca6e83df515ef36ecd45684db217a38 |
+| candidate14-installed-mcp.log | 42af52414c1703e9d1e80d5d9923792322ab37c4a4434e4bd882dd5eec9a2188 |
+| gui14-build-evidence.json | a4bd294ff477dcef9ce2d027b8ae41a12a37fe823c4ee0bff27548d424a1350e |
+| gui14-native-evidence.json | 0f06b94cb0392972c83bed76de6d79ce911c9c9d1e9cff5e99a69279c7c7f2ce |
+| native-state-candidate14.json | f3437dd60646016c788c0e15d3bc9f439ea4d3222e6fcc24a371eb40727dbe08 |
+| gui-candidate14-recheck-r1-evidence.json | c72ae37cd8d90e997651f20632586465443a90a13c42e40bc341f1fc3f54c228 |
+| gui-candidate14-recheck-r1-demo.json | 3469027c6141cf71e252d13a314d13be568d27adb923cde55f8dbad291b5ec3e |
+| gui-candidate14-final-overlay.json | 0eaded267df89e42c1d8326dea0dca0a2ffb1cd2ebec96bcab4ffcae1589d6bd |
+| performance-r3.json | daa484d5cfa41403f10c5ed66a5417bf7b40706ba1d7b433e862fb2bf2daaed4 |
+| performance-r3-evidence.json | 1eae43152876ab03b8869d5cbfcc60688d27c05cd3788382204bdcc3925e4478 |
+| performance-r3.log | 514b39c4235c2cc824c55084e53b6ea70333a25559cd43f0a897b295ef0a4dee |
+
+### Current R3 resource result and remaining findings
+
+Candidate.14 R3 ran **2026-11-30T07:37:59.420Z–2026-11-30T07:43:38.354Z**,
+after all other owned QA stopped. All 16 rows and 48 checks completed:
+**45 met, three missed, zero unknown**. Each of the 12 incremental idle-RSS,
+legacy-tool P95-delta and event-processing checks met its original target.
+Maximum incremental RSS was **116,424,704 B**; maximum absolute Full tree RSS
+was **258,551,808 B**. Maximum added legacy-tool P95 was **4.7837 ms**
+and maximum local event P95 was **0.1735 ms**.
+
+| Missed CPU check | Observed percent of one logical core | Original target |
+| --- | ---: | --- |
+| Headless Normal / initial install | 3.2517942203847814% | Strictly below 1% |
+| Headless Normal / verified cache | 1.3272736695244152% | Strictly below 1% |
+| GUI Profile / verified cache | 2.5082638446350067% | Strictly below 1% |
+
+Recorded counter windows for these rows were 7,207.5594, 7,063.35115 and
+6,852.3493 ms respectively; the procedure requested 5,000 ms of idle time,
+and OS counter collection has its own duration. The saved process ancestry
+reproduced total CPU of 234.375, 93.75 and 171.875 ms. The first row included
+CLI/Core/Full CPU, the second Core/Full, and the third Core/Full/GUI. The raw
+counter evidence identifies owners, not executing functions. Falling Full-host
+RSS during these windows is a correlation and does not prove GC caused a miss.
+The older candidate.13 CPU/GC diagnostic remains separately qualified history.
+
+All 16 CLIs closed with exit 0; all 12 Full store owners released. Every captured
+identity was observed stopped with zero remaining/unknown identities. Worker
+held-handle teardown succeeded and the fixture was removed. The source/artifacts
+and historical R2/diagnostic proofs stayed unchanged. No extra observer,
+profiler or repeat-to-pass run was added. External user workload was not controlled.
+
+The metadata-only raw-counter analysis is `performance-r3-analysis.json`,
+SHA-256 8bc05fb5af14676fe47f418f19a329fda4faee12cc7da5ad4713240cb35b4680. Its exact matrix, process deltas,
+baseline ranges and limits are in [Performance verification](performance-verification.md).
+These observations satisfy the authored measurement/reporting requirement; they
+do not turn the three missed numeric targets into passes, revise thresholds or
+complete unimplemented platform scope.
+
+The authored 17-card/84-case scope is unchanged. The new lifecycle evidence resolves
+the REL-48 description §7 gap before eligibility is restored. REL-43–57 have the
+completed in-scope evidence for technical review; REL-59/60 retain the Linux packaged
+artifact, intended OS/architecture execution and missing macOS provider gates.
+Board state is established only by the separately recorded application/readback;
+an evidence table is not a claim that a transition already happened.
+
+## Historical source and candidates through candidate.13
 
 | Item | Exact commit |
 | --- | --- |
@@ -33,13 +203,13 @@ GUI build provenance separately checks six recorded frontend/native inputs and t
 
 Historical headless.9 and GUI.11 preserve their original functional evidence. Both archives contain an undeclared compiler PDB and do not satisfy the newly enforced strict native archive closure. They are not the current demo packages. Their historical runtime fingerprint was c8c6529bee4b9d8afda4f31f153ecf45d7b0bb55906dc0a9214af0589379f118.
 
-## Current verification ledger
+## Historical verification ledger through candidate.13
 
 | Evidence | Actual result | Scope |
 | --- | --- | --- |
 | performance-fixes-combined-verification.json | 32 distinct satisfied cases: 17 retained named passes + 15/15 targeted follow-up | First cancellation failure and watchdog interruption remain preserved |
 | candidate13-package-evidence.json | Six steps exit 0; source, GUI and verified input hashes unchanged | Fresh candidate.13, installed closure, Lite and offline signature/cache |
-| candidate13-installed-mcp-evidence.json | Exit 0; 19 scenario PASS messages; 46,198.5856 ms; source/archive unchanged | Fresh current candidate through real local authenticated MCP |
+| candidate13-installed-mcp-evidence.json | Exit 0; 19 scenario PASS messages; 46,198.5856 ms; source/archive unchanged | Historical candidate.13 through real local authenticated MCP |
 | gui-candidate13-recheck-r1-evidence.json | Pass: six actual native-control phases, nine fixture flags and eight wrapper checks; normal cleanup | New preparer plus current installed selection/shared flow; same GUI binary |
 | windows-final12-evidence.json | Initial Full: 192 pass, 2 fail, 13 Linux-specific skips / 207; Core Unicode: 13 pass, 4 fail / 17 | Initial failures preserved, then resolved by affected follow-ups |
 | windows-affected-final12r2-evidence.json | 21 native/terminal cases passed; one Desktop case still failed | PowerShell, streaming UTF-8, terminal/native lifecycle |
@@ -143,7 +313,7 @@ Lite now contains **61 files**, **165,894 compressed bytes** and **631,600 unpac
 
 The actual offline signer CLI verified a disposable Ed25519 signature and installed the fresh candidate; offline reuse made zero source calls. The temporary private key and verification cache were removed. Native platform signing and production trust remain unverified. Package evidence SHA-256: `45ce9db839d12dca31a5c48f4f84d0445cc9451c498d3e560e9f42f10594d92c`; signer evidence SHA-256: `7fa21a074ded64561f61934ca62e9f59603ebc1a68ee3516fb58d2b90435c4d5`; combined affected-verification SHA-256: `74383c869b199e14020e681cf86186b119ed0afa2c3ed46265759183cec5ca49`.
 
-| Current artifact | Unsigned manifest SHA-256 | Native helper SHA-256 |
+| Candidate.13 artifact | Unsigned manifest SHA-256 | Native helper SHA-256 |
 |---|---|---|
 | headless | 56f11d1753e144ae5256e1abc0c1623c7323e3d0cac96eb72714f607ba542449 | 5340df9cd0403e3fc562284180e46faa6f3166d9f9e9c9b929d1df98e34ff496 |
 | gui | 813765394d1c3e033dc540de5e2dbeb9d7bd817f534938a2ffa119b3527c2bcf | 8006938c69a661567242eb2e4bfca49ab83b226d4028f870ff509b49b055ebc6 |
@@ -158,7 +328,7 @@ The helper binds a same-CIM-row ancestry/creation observation to held process ha
 
 performance-teardown-verification.json/.log records two actual passing tests on Node 24.22.1, zero skips/failures and exit 0, with 8,127.7608 ms TAP duration. Invalid ownership is rejected before effects. A deliberately wrong birth leaves an owned parent/leaf alive and pingable; the valid held-handle stop then confirms both exits and all handle closures. Source, original evidence and candidate hashes remain unchanged. Normal measured CLI shutdown still follows the existing graceful IPC drain and store-owner checks.
 
-## Paired performance matrix
+## Historical candidate.13 paired performance matrix
 
 The unchanged candidate.13 completed all 16 planned rows and all 48 target checks: **42 met, six missed, none unknown**. Incremental managed-tree idle RSS met the 150 MB provisional target on all 12 Full rows (maximum 123,596,800 B); local event P95 met 1 ms on all 12 (maximum 0.1822 ms). Four CPU observations exceeded 1% of one logical core and two legacy-tool P95 deltas exceeded 5 ms (+5.0236 and +7.9251 ms).
 
@@ -179,7 +349,7 @@ Measurement limits:
 
 ## Flowly reconciliation
 
-The evidence mapping preserves 17 P0 cards and all 84 authored test scenarios; REL-58 remains P1 and the parent REL-42 is not automatically completed. Reporting-case acceptance is independent of the numeric provisional target result. The final mapping resolves 82 scenarios and retains two target-execution scenarios on REL-59 as blocked; it does not rename the six measured target misses as passes.
+The evidence mapping preserves 17 P0 cards and all 84 authored test scenarios; REL-58 remains P1 and the parent REL-42 is not automatically completed. Reporting-case acceptance is independent of the numeric provisional target result. The final mapping resolves 82 scenarios and retains two target-execution scenarios on REL-59 as blocked; it does not rename the three current idle-CPU misses as passes. The six historical R2 misses remain recorded separately.
 
 REL-43–57 are the 15 cards with completed in-scope implementation and verification evidence. REL-59 packaging and REL-60 final integration retain unfinished intended-target scope. A complete REL-60 platform report is compatible with the integration card staying open. Eligible status changes require the actual report review and are recorded in the final reconciliation/application/readback receipts; this evidence classification alone is not a claim of product approval.
 
@@ -197,7 +367,7 @@ The repository AGENTS.md requires explicit permission before push, publish or de
 
 ---
 
-The following historical results retain their original sources and measurement boundaries. Current candidate.13 evidence and remaining gates above take precedence for present status.
+The following historical results retain their original sources and measurement boundaries. Current candidate.14 evidence at the beginning of this report and the remaining platform gates take precedence for present status.
 
 ## Historical automated and installed-path verification
 

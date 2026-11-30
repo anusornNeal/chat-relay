@@ -1,6 +1,6 @@
 # First Full demo — Windows x64
 
-**Ready for a scoped local Windows x64 demo with candidate.13.** This is an installed, authenticated loopback demonstration using disposable test trust. Complete cross-platform P0 and production release remain open; no production connector is activated.
+**Ready for a scoped local Windows x64 demo with candidate.14.** This is an installed, authenticated loopback demonstration using disposable test trust. Complete cross-platform P0 and production release remain open; no production connector is activated.
 
 ## Verified local candidate
 
@@ -13,10 +13,10 @@ $env:Path = (Split-Path $demoNode) + ';' + $env:Path
 
 | Mode | Candidate directory | Archive bytes | SHA-256 |
 | --- | --- | ---: | --- |
-| headless | 1.0.0-candidate.13.headless-win32-x64 | 24,296,448 | f2ee38f487e73e3f3932487a9ebfec2f564dcab752968342805a4460838c8e5f |
-| gui | 1.0.0-candidate.13.gui-win32-x64 | 24,680,448 | 19053c5693f3857dfc4caa3ec63319a0acb93ea50ca90c786788b1f5e9ed1d42 |
+| headless | 1.0.0-candidate.14.headless-win32-x64 | 24,314,368 | 267331b2036a154b0aa28f43211fa43565c82d4bdaa83c77cdd6c5603f8ec032 |
+| gui | 1.0.0-candidate.14.gui-win32-x64 | 24,700,928 | e976b633565dc7b667c86e22fb081865176cbf6eb9048734bbc929184c846501 |
 
-Both artifacts use runtime/contracts fingerprint 67a6efac8c0e735f5bcba63db4cddb99eaccf522a6585c56cf173c5321282a11. Source commit: 7df3a58f6e487199ff41c2104b5266013dcd54fa.
+Both artifacts use runtime/contracts fingerprint 9007e559a2298038c724965dca466938b03462a7d859ae4b38d426da43297b50. Source commit: 9a1c9a57e46590f03547028c7acd08a6192a8e7c.
 
 The candidate root is ../../builds/rel60-candidate-check. Archive/build/source identities are recorded in [P0 verification](p0-verification.md). Keep candidates immutable; a rebuild requires a new version/output directory.
 
@@ -25,7 +25,7 @@ These are local release candidates with disposable test trust. Harnesses create 
 ## Automated installed journey
 
 ~~~powershell
-& $demoNode scripts/full-packaging/remote-smoke.mjs '../../builds/rel60-candidate-check/1.0.0-candidate.13.headless-win32-x64'
+& $demoNode scripts/full-packaging/remote-smoke.mjs '../../builds/rel60-candidate-check/1.0.0-candidate.14.headless-win32-x64'
 ~~~
 
 This executes the real CLI, installed supervised host and native helper through authenticated MCP full_session and the local Worker:
@@ -34,16 +34,17 @@ This executes the real CLI, installed supervised host and native helper through 
 2. Declare checks/input paths, mark implementation/static-review readiness and run real Node assertions. Evidence is bound to durable jobs and relevant revision; pass, fail, stale and unknown remain distinct.
 3. Inspect Normal/Debug/Profile diagnostics and a confirmed redacted export.
 4. Create an owned artifact workspace, generate a document natively, read/edit it and resume metadata context without manufacturing a Git worktree.
-5. Use the real Core DesktopManager for window listing and a bounded safe wait action. An input delivery receipt does not claim application success.
-6. Start duplicate CLI contenders and prove the original Core/host/connection continues. Crash the exact owned Full host through a held process handle, confirm recovery and independent terminal continuity, and verify no automatic effect replay.
-7. Cancel native work, confirm tree stop and durable claim release, restart the CLI and resume persisted sessions/plans/evidence/context/desktop receipts. Shut down the owned fixture.
+5. Explicitly export all retained public metadata from a completed fixture session, inspect bounded pages and omissions, then logically delete it using current revision and confirmation. Wrong account, missing confirmation, active state, stale revision/cursor and read-only deletion fail. Retained output becomes unavailable while workspace files and unrelated sessions remain.
+6. Use the real Core DesktopManager for window listing and a bounded safe wait action. An input delivery receipt does not claim application success.
+7. Start duplicate CLI contenders and prove the original Core/host/connection continues. Crash the exact owned Full host through a held process handle, confirm recovery and independent terminal continuity, and verify no automatic effect replay.
+8. Cancel native work, confirm tree stop and durable claim release, restart the CLI and resume persisted sessions/plans/evidence/context/desktop receipts. Confirm the deleted session stays absent and its workspace file still exists. Shut down the owned fixture.
 
 A nonzero exit is a failed journey. Successful execution is local integration evidence with disposable trust.
 
 ## Interactive GUI demo
 
 ~~~powershell
-& $demoNode scripts/full-packaging/gui-demo.mjs '../../builds/rel60-candidate-check/1.0.0-candidate.13.gui-win32-x64' --runtime-root '../../builds'
+& $demoNode scripts/full-packaging/gui-demo.mjs '../../builds/rel60-candidate-check/1.0.0-candidate.14.gui-win32-x64' --runtime-root '../../builds'
 ~~~
 
 Use the printed repository/artifact paths and command directory. Follow [GUI demo and acceptance](../../scripts/full-packaging/gui-demo.md) for exact actions and finish/abort commands.
@@ -55,16 +56,35 @@ Task selection is explicit. Duplicate titles show distinguishable identifiers an
 The focused installed selection scenario is also available:
 
 ~~~powershell
-& $demoNode scripts/full-packaging/gui-demo.mjs '../../builds/rel60-candidate-check/1.0.0-candidate.13.gui-win32-x64' --scenario selection --runtime-root '../../builds'
+& $demoNode scripts/full-packaging/gui-demo.mjs '../../builds/rel60-candidate-check/1.0.0-candidate.14.gui-win32-x64' --scenario selection --runtime-root '../../builds'
 ~~~
 
-Use seed-selection, inspect/select the expected full ID, then verify-selection. Create the instructed explicit shared Git binding and use verify-shared-gui; finish with only observations actually performed. The retained candidate.13 recheck used actual owned native controls and authenticated Core, not a manual keyboard/visual session. Historical candidate.11 supplies separate lifecycle/visual/keyboard evidence.
+Use seed-selection, inspect/select the expected full ID, then verify-selection. Create the instructed explicit shared Git binding and use verify-shared-gui. The following optional continuation exercises deletion of this disposable fixture session:
+
+1. Submit `prepare-delete-selected` using the emitted commands directory. It runs a bounded native output fixture, completes the session and exports its retained public records.
+2. In the GUI, refresh and open Output; confirm `GUI_DELETE_OUTPUT` is visible.
+3. Submit `delete-selected`. The harness sends authenticated `full.session.delete` with explicit confirmation and the recorded current revision.
+4. Observe that the selected detail/output disappears and the other two duplicate tasks remain. Submit `verify-deleted-selection` to check the saved ID and unchanged Core/host.
+5. Close only the companion window, then submit `reopen-deleted-gui`. Confirm the reopened GUI has no selected deleted task and no old output.
+6. Finish with the six observations actually performed: `ambiguous-selection,shared-workspace,unassigned-isolation,deleted-output,deleted-selection-cleared,deleted-selection-reopened`.
+
+Each command uses the same control entry point:
+
+~~~powershell
+& $demoNode scripts/full-packaging/gui-demo.mjs --control '<emitted-commands-directory>' prepare-delete-selected
+~~~
+
+Replace the action for the subsequent steps. For `finish`, pass the comma-separated observations as the final argument. If the deletion continuation is not performed, use only the three original selection observations. The fixture prints a durable receipt path; inspect a timeout there before retrying a mutation.
+
+The retained candidate.14 run used actual owned native controls and authenticated Core, including this complete deletion/reopen sequence. Historical candidate.11 remains separate lifecycle/visual/keyboard evidence.
 
 ## Acceptance boundary
 
-Candidate.13 passed the actual installed MCP journey (19 scenarios), the native GUI exact-selection/shared-workspace recheck, six package/install/sign steps and the affected preparation/parser verification. Historical GUI lifecycle/keyboard/visual observations retain their exact revisions. Current and historical evidence are separated in [P0 verification](p0-verification.md).
+Candidate.14 passed 87/87 affected source tests, nine frontend/native build steps, 55 native state observations with 59 checks, the actual installed MCP journey (21 scenarios), eleven installed GUI observation phases and six package/install/sign steps. The installed session export used four bounded pages; confirmed deletion preserved files and unrelated sessions, and reopening the GUI kept the deleted selection empty. Historical GUI lifecycle/keyboard/visual observations retain their exact revisions. Current and historical evidence are separated in [P0 verification](p0-verification.md).
 
-The complete 16-row uninstrumented performance matrix met 42 of 48 provisional checks, with six CPU/legacy-latency misses and zero unknowns. All incremental idle RSS and local event-P95 checks met their targets. The [performance report](performance-verification.md) preserves these misses and the follow-up analysis. A useful functional demo is not a claim that every provisional resource target or release requirement is satisfied.
+The complete candidate.14 R3 matrix evaluated all 16 rows and 48 checks: **45 met, three idle-CPU misses, zero unknown**. All 12 incremental-RSS, legacy-tool P95-delta and event-P95 checks met their unchanged targets. The three strict CPU misses were Headless Normal initial/cache and GUI Profile cache.
+
+The [performance report](performance-verification.md) keeps the original thresholds, complete cleanup and historical R2/CPU-GC observations separate. Functional demo readiness does not imply every provisional resource target or release requirement is satisfied.
 
 Linux x64 native containment has actual provider/Core evidence, but a Linux packaged install is still open. Windows arm64, Linux arm64/GUI and macOS native support remain target gates. macOS owned-job containment/recovery is still missing implementation; it is not advertised.
 

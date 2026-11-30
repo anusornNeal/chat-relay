@@ -20,6 +20,49 @@ filesystem-sandboxed: their agent-wide exclusive effect claim serializes Full
 workspace operations and blocks known conflicting legacy effects.
 No change to the existing agent protocol version or cloud connection.
 
+## Session export and explicit logical deletion
+
+The optional `full.sessions.lifecycle` capability adds `full.session.export` and
+`full.session.delete`. It does not extend the original mandatory session operation
+set or imply support from an older signed artifact. Core advertises it only when
+both live host operations are available. Authenticated account/agent scope remains
+server-owned; callers cannot supply a principal, root or authority override.
+
+Export requires read scope and explicit confirmation. It returns all retained
+public session, workspace/revision, job, claim and history records in bounded
+pages: at most 64 items and 49,152 UTF-8 JSON bytes per response. Signed cursors bind
+the authenticated scope, owner epoch, deterministic content fingerprint, section
+and offset. Every page rechecks ownership and content, including job/claim/history
+changes that do not advance the session revision. The export identifies retained
+counts and pruned history. Public snapshot/export projections omit private roots,
+launch/recovery data, internal deduplication keys, raw job output, workspace file
+contents, context deliveries and database/WAL/backups. This is a public metadata
+export, not a database backup or exact-token budget.
+
+Deletion requires read/write scope, explicit confirmation, a current session
+revision and a completed or cancelled session. Terminal permission is not required.
+Core fences new operations for that exact authenticated session and refuses deletion
+while an operation, job start, live/held job or scheduler claim remains active.
+The host refuses active scoped intelligence work, closes only that session's idle
+engines and repeats ownership, revision, terminal-state, settled-job and
+released-claim checks inside the final SQLite transaction. A stale precheck never
+authorizes a later commit. An unconfirmed host settlement fails closed.
+
+Only the committed logical-delete ACK permits Core to forget that session's
+retained output, diagnostics and presentation activity. Other sessions, successor
+history references and workspace files remain intact. The operation does not
+cancel work, steal/release leases or promise forensic erasure of WAL/free pages
+or backups. A lost ACK is not reconstructed as a successful retry.
+
+The companion clears selected detail, retained output, saved selection and
+session-bound form state only after the current authenticated detail lookup reports
+the requested session unavailable. Absence from a paginated list does not imply
+deletion. Snapshot/output generations fence stale responses; physical transport
+permits remain held until actual settlement, with one coalesced snapshot refresh.
+Both the shared model and native renderer preserve this separation. Export/delete
+are public MCP operations; the GUI observes their results through the existing
+authorized presentation channel.
+
 ## Identity and authority
 
 All identifiers are bounded strings (1–128 ASCII identifier characters).

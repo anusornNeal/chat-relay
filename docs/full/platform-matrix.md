@@ -6,13 +6,13 @@ Use native Win32 controls for the Windows Full companion. Keep the Tauri/Svelte 
 
 This is a material child presentation change within the approved optional Full Mod architecture. It does not reduce the authored six-target scope. The historical Windows WebView spike missed the provisional incremental resident-memory target; current whole-tree measurements use the original budget rather than substituting GUI-only memory.
 
-Windows x64 candidate.13 has actual package/dependency closure, authenticated installed MCP (19 scenarios), native GUI selection/shared-workspace and normal cleanup evidence. The complete managed-tree matrix met all 12 incremental idle RSS and 12 event-processing targets, but missed four CPU and two legacy-latency targets. This supports a scoped Windows demo and the current renderer recommendation; it does not establish universal performance, native support on other targets or automatic product approval.
+Windows x64 candidate.14 has actual package/dependency closure, 87/87 affected source tests, authenticated installed MCP (21 scenarios) and fresh native GUI build/state/integration evidence. The installed GUI observed retained output, confirmed session export/logical deletion, empty selected state and independent reopen on the same Core/host, with normal cleanup. Current R3 completed all 16 rows: 45 of 48 numeric checks met, three CPU checks missed and none were unknown. All 12 incremental-RSS, legacy-tool-delta and event-processing checks met the original targets. This supports a scoped Windows demo and the current renderer recommendation; it does not establish universal performance, native support on other targets or automatic product approval.
 
 ## Current evidence matrix
 
 | Target | Companion | Owned native jobs | Open acceptance |
 | --- | --- | --- | --- |
-| Windows x64 | Native controls built; actual IPC/UIA/state and installed GUI evidence | Job Object containment, durable guards, tree-stop/recovery proof actually exercised | Local candidate.13; production trust/native signing/distribution remain separate |
+| Windows x64 | Native controls built; actual IPC/UIA/state and installed GUI evidence | Job Object containment, durable guards, tree-stop/recovery proof actually exercised | Local candidate.14; production trust/native signing/distribution remain separate |
 | Windows arm64 | Windows native source path; target build/UI unverified | Provider implementation exists; native target execution unverified | Actual build/install/lifecycle/dependency evidence |
 | Linux x64 | Tauri source; native GUI build/UI unverified | Namespace/PID 1/pidfd provider implemented; 17 distinct native/Core cases satisfied on actual non-root Linux host | Full release checkout/closure and exact parser asset needed for packaged install; GUI toolchain/evidence still open |
 | Linux arm64 | Tauri source; target build/UI unverified | Provider implementation exists; target execution unverified | Actual GCC/libc/prerequisite probe, build/install/lifecycle and GUI evidence |
@@ -29,9 +29,15 @@ Windows UI Automation checked exact names, roles, focusability and stock Value/T
 
 ## Performance and release boundaries
 
-The unchanged candidate.13 completed all 16 planned rows and all 48 target checks: **42 met, six missed, none unknown**. Incremental managed-tree idle RSS met the 150 MB provisional target on all 12 Full rows (maximum 123,596,800 B); local event P95 met 1 ms on all 12 (maximum 0.1822 ms). Four CPU observations exceeded 1% of one logical core and two legacy-tool P95 deltas exceeded 5 ms (+5.0236 and +7.9251 ms).
+The unchanged candidate.14 completed all 16 planned rows and 48 checks: **45 met, three missed, none unknown**. Incremental managed-tree idle RSS met 150 MB on all 12 Full rows (maximum 116,424,704 B; absolute tree maximum 258,551,808 B). All 12 added legacy-tool P95 checks met 5 ms (maximum 4.7837 ms), and all 12 local event-P95 checks met 1 ms (maximum 0.1735 ms).
 
-All 16 CLIs exited normally, all 12 Full store owners released, all captured identities were observed stopped, the Worker held handles closed and the fixture was removed. The original six misses are preserved. [Performance verification](performance-verification.md) contains the full matrix findings, per-process deltas, bounded diagnostic, confirmed fixes, failed attempts and remediation rationale. Report completion is assessed separately from attaining every provisional target.
+The strict one-logical-core CPU target below 1% was missed by Headless Normal initial install (3.2517942203847814%), Headless Normal verified cache (1.3272736695244152%) and GUI Profile verified cache (2.5082638446350067%). Recorded OS counter windows and per-role deltas are retained; no new sampled-function or GC-cause claim is made. All 16 CLIs exited normally, all 12 Full store owners released, all captured identities were observed stopped, Worker held handles closed and the fixture was removed.
+
+The earlier candidate.13 R2 completed 16 rows with 42/48 checks met, six missed and
+zero unknown. Its raw results and CPU/GC diagnostic remain source-specific history.
+They are not replaced or relabelled by the candidate.14 run. [Performance
+verification](performance-verification.md) records the current matrix, exact
+misses, process-counter deltas, cleanup and limits alongside the earlier findings.
 
 The original provisional targets use incremental managed-tree RSS <=150,000,000 bytes, idle CPU <1% of one logical core, added legacy-tool P95 <=5 ms and event P95 <1 ms. Snapshot sums can double-count shared pages. Local loopback, external user workload, artifact cache state and short sampling windows are disclosed in the verification report. No universal resource or production quota claim is made.
 

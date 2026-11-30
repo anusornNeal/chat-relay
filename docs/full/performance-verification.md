@@ -2,7 +2,82 @@
 
 Evidence paths are relative to `.workspace/p0-verification/` in the REL-60 worktree. The original provisional budget targets remain unchanged. Report completeness and target attainment are assessed separately against the authored criteria. See [P0 verification](p0-verification.md) for source, candidate, functional and platform scope.
 
-## Candidate.13 complete measurement — provisional targets unmet
+## Candidate.14 R3 — complete measurement, three CPU targets unmet
+
+Candidate.14 uses clean source `9a1c9a57e46590f03547028c7acd08a6192a8e7c`. The optional authenticated session export/logical-deletion capability and GUI invalidation changes required new runtime and GUI artifacts. The affected source batch passed 87/87 cases; build, package and installed functional journeys are recorded separately. R3 measures the same benchmark workload on that new revision. It does not replay export/deletion as part of the timed workload or reassign candidate.13 evidence.
+
+The one authorized R3 matrix ran from **2026-11-30T07:37:59.420Z to 07:43:38.354Z**; the outer terminal observed actual exit 0 at 07:43:38.379Z. It completed **16/16 rows and all 48 checks: 45 met, 3 missed, 0 unknown**. `measurementCompleted=true` and `all48BudgetChecksMet=false` are separate results. The three misses are total managed idle CPU; no threshold, warmup, sample count or denominator was changed, and no row was rerun.
+
+| Budget | Met | Missed | Recorded result |
+|---|---:|---:|---|
+| Incremental idle resident memory ≤150,000,000 B | 12 | 0 | Maximum 116,424,704 B; absolute Full-tree maximum 258,551,808 B |
+| Total managed idle CPU <1% of one logical core | 9 | 3 | Misses 1.3273–3.2518% |
+| Added legacy fs.stat P95 ≤5 ms | 12 | 0 | Maximum paired difference +4.7837 ms |
+| Local event-processing P95 <1 ms | 12 | 0 | Maximum 0.1735 ms |
+
+The resident-memory criterion is the incremental difference against the paired Lite observations, not a claim that the whole Full tree fits in 150 MB. The absolute observed Full-tree range is **238,878,720–258,551,808 B**. Memory and latency use the worse of the matching Lite-before and Lite-after comparisons. Added latency is a difference of P95 values, not a P95 of per-request differences.
+
+| Variant / launch | Incremental idle RSS MB | CPU % of one core | Added legacy P95 ms | Local event P95 ms | Result |
+|---|---:|---:|---:|---:|---|
+| Headless Normal / initial | 106.717 | 3.2518 | 1.4276 | 0.0683 | CPU target missed |
+| Headless Normal / verified cache | 104.464 | 1.3273 | 3.5878 | 0.0790 | CPU target missed |
+| Headless Debug / initial | 96.543 | 0.4147 | 1.3543 | 0.1289 | 4/4 met |
+| Headless Debug / verified cache | 108.470 | 0.2086 | 2.0912 | 0.1735 | 4/4 met |
+| Headless Profile / initial | 107.536 | 0.0000 | -1.1209 | 0.1535 | 4/4 met |
+| Headless Profile / verified cache | 108.442 | 0.2125 | 0.1086 | 0.1729 | 4/4 met |
+| GUI Normal / initial | 108.302 | 0.0000 | 4.7837 | 0.0635 | 4/4 met |
+| GUI Normal / verified cache | 108.925 | 0.0000 | 3.2657 | 0.0656 | 4/4 met |
+| GUI Debug / initial | 111.362 | 0.4254 | 0.7405 | 0.1360 | 4/4 met |
+| GUI Debug / verified cache | 116.425 | 0.0000 | 0.3866 | 0.1574 | 4/4 met |
+| GUI Profile / initial | 109.879 | 0.2064 | -0.4823 | 0.1477 | 4/4 met |
+| GUI Profile / verified cache | 114.909 | 2.5083 | 1.3840 | 0.1640 | CPU target missed |
+
+The procedure retains eight variants—Lite before, headless and GUI Normal/Debug/Profile, and Lite after—each with initial installation and verified cache. Every Full row uses five legacy warmups, forty measured legacy calls, forty scoped reads, forty local event-processing observations and the requested 5,000 ms idle delay. All six GUI rows confirmed the same named GUI PID/birth identity at readiness and both idle boundaries. Visual correctness has separate GUI evidence.
+
+This run used Node v24.22.1 on Windows x64, with 12 logical CPUs recorded. It added no stage observer, CPU profiler or forced GC. The loopback Worker and OS collector remain outside the measured CLI tree; their contention can still affect timing. Unrelated user workloads were not stopped or controlled, OS page caches were not flushed, and this is a 64-source-file fixture. Resident sums can double-count shared pages and two OS snapshots do not establish a lifetime memory peak. Usage persistence is disabled equally across fixture variants; default production usage I/O is outside this comparison.
+
+### Current CPU findings and interpretation
+
+The saved before/after PID and process-birth identities match in the three missed windows. Roles below are inferred from the unique parent graph and executable basenames. Summing their CPU-counter deltas reproduces the recorded aggregate percentages.
+
+| CPU miss | Effective counter interval ms | CLI CPU delta ms | Core CPU delta ms | Full-host CPU delta ms | Native GUI CPU delta ms | Total CPU delta ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Headless Normal / initial | 7,207.5594 | 109.375 | 62.500 | 62.500 | — | 234.375 |
+| Headless Normal / verified cache | 7,063.35115 | 0 | 15.625 | 78.125 | — | 93.750 |
+| GUI Profile / verified cache | 6,852.3493 | 0 | 78.125 | 78.125 | 15.625 | 171.875 |
+
+The corresponding role identities are CLI/Core/Full 37764/38744/36264, 27984/384/13748, and 37756/8076/17712 with GUI 39932. Their exact birth timestamps, resident/private counters and ancestry remain in `performance-r3-analysis.json`; these numbers are historical observations, not later process-control authority. Console hosts contributed zero CPU delta in all three missed windows.
+
+The effective intervals retain the original midpoint treatment of collection duration around the requested five-second delay. CPU is the complete managed-tree percentage of **one logical core**, without dividing by the machine's 12 CPUs or subtracting Lite CPU. Lite-before and Lite-after initial rows themselves recorded 2.3018% and 1.5141%; those observations do not waive the Full CPU limit.
+
+In the same three windows, Full-host RSS fell by 16,388,096–19,623,936 B. That is a correlation with reclamation, not identification of a GC cause. R3 contains no CPU profile or GC observer, and the historical candidate.13 diagnostic below cannot identify R3's cause retrospectively. The later idle counters also do not establish causes for earlier tool-request latency.
+
+RAM, latency and local event-processing targets were met for all twelve Full rows in this run. Compared with historical R2, R3 has three rather than six missed checks, but one uncontrolled run on a changed revision is not a causal regression experiment or a general improvement guarantee. The three CPU misses remain explicit findings. The existing native renderer, bounded preparation lifetime and awaited parser termination are retained; these counters alone justify no new runtime patch, engine flag, forced-GC shortcut or budget waiver. Further performance remediation should be tied to a demonstrated hot path and controlled, reproducible evidence. No additional measurement was run to obtain more favorable results.
+
+### Current cleanup, source and evidence
+
+All sixteen CLIs exited 0, all twelve Full SQLite owners released, and every pre-stop identity capture succeeded. Each completed identity check found zero remaining and zero unknown managed processes. All nine captured Worker-tree handles observed exit and closed, with zero unknown/late-unknown identities and no overflow. No managed-runner fallback was needed; the Worker tree used the documented held-handle teardown. The disposable fixture was removed. Source, artifacts, GUI inputs and all protected historical evidence were unchanged. This closure statement covers the owned QA fixtures, not unrelated user processes.
+
+The current headless and GUI artifacts share runtime/contracts fingerprint `9007e559a2298038c724965dca466938b03462a7d859ae4b38d426da43297b50`. The package proof is `candidate14-package-evidence.json`, SHA-256 `c0f8579ec30ad12c520ec62b9507c15bde7fb91188db834b937c5389f7e54eb3`; the source-batch proof is `lifecycle-verification.json`, SHA-256 `3d2f60d8e7703a0800234bd06badf9d3a3e7c82c1946a40b0cc8cf68f60cad70`.
+
+| Artifact | Bytes | SHA-256 |
+|---|---:|---|
+| Candidate.14 headless archive | 24,314,368 | 267331b2036a154b0aa28f43211fa43565c82d4bdaa83c77cdd6c5603f8ec032 |
+| Candidate.14 GUI archive | 24,700,928 | e976b633565dc7b667c86e22fb081865176cbf6eb9048734bbc929184c846501 |
+| Packaged native GUI executable | 385,536 | e41410a477710f5583e3f2d16645c065524bac2bc489abc5aebf7d15a222aa31 |
+
+| Evidence | Bytes | SHA-256 |
+|---|---:|---|
+| performance-r3.json | 142,924 | daa484d5cfa41403f10c5ed66a5417bf7b40706ba1d7b433e862fb2bf2daaed4 |
+| performance-r3-evidence.json | 47,437 | 1eae43152876ab03b8869d5cbfcc60688d27c05cd3788382204bdcc3925e4478 |
+| performance-r3.log | 2,879 | 514b39c4235c2cc824c55084e53b6ea70333a25559cd43f0a897b295ef0a4dee |
+| performance-r3-analysis.json | 169,858 | 8bc05fb5af14676fe47f418f19a329fda4faee12cc7da5ad4713240cb35b4680 |
+
+The analysis derives all sixteen rows, exact budget classifications and per-process deltas from immutable files. It verifies input hashes before and after derivation and runs no workload, observer or profiler. R3 remains Windows x64 fixture evidence, not production-network latency, cloud billing, universal performance, cross-platform qualification or release approval. Zero additional per-tool Durable Object calls is supported by the separate named no-quota regression/source review, not inferred from these latency values.
+
+Historical candidate.13 R2, the instrumented CPU/GC diagnostic, and earlier failures below retain their original observations and source identities.
+
+## Historical candidate.13 complete measurement — provisional targets unmet
 
 The unchanged candidate.13 source `7df3a58f6e487199ff41c2104b5266013dcd54fa` completed the planned 16-row matrix at 2026-11-30T06:15:02.313Z–06:20:16.922Z. All 48 checks were evaluated: **42 met, 6 missed, 0 unknown**. Measurement exit 0 means the procedure and cleanup completed; `all48BudgetChecksMet=false` means six provisional targets remain unmet. It does not make a complete, honest measurement report incomplete. REL-44 and REL-57 require measured results and limits; REL-60 requires analysis/remediation for missed targets, with no silent waiver.
 
