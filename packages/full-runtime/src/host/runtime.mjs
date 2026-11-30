@@ -26,7 +26,7 @@ export function runFullRuntime({operations={},initialize=async()=>{},drain=async
     if(stopping)return;
     stopping=true;ready=false;
     for(const entry of active.values())entry.controller.abort();
-    try{await presentation?.close();await drain({ownerEpoch});}catch{process.exitCode=1;}
+    try{await presentation?.close();await Promise.allSettled([...active.values()].map(entry=>entry.settled));await drain({ownerEpoch});}catch{process.exitCode=1;}
     // The parent bounds this drain and observes actual child exit. No job is
     // declared stopped here merely because cancellation was requested.
     if(process.connected)process.disconnect();
@@ -71,7 +71,9 @@ export function runFullRuntime({operations={},initialize=async()=>{},drain=async
     if(!descriptor){respond(request,false,undefined,"full_capability_unavailable");return;}
     if(active.size>=MAX_ACTIVE){respond(request,false,undefined,"full_control_queue_full");return;}
     const controller=new AbortController();
-    active.set(request.requestId,{controller});
+    let settle;
+    const settled=new Promise(resolve=>{settle=resolve;});
+    active.set(request.requestId,{controller,settled});
     const timer=setTimeout(()=>controller.abort(),request.timeoutMs);
     void (async()=>{
       try {
@@ -80,7 +82,7 @@ export function runFullRuntime({operations={},initialize=async()=>{},drain=async
         if(controller.signal.aborted)respond(request,false,undefined,"full_outcome_unknown");
         else respond(request,true,result);
       }catch(error){respond(request,false,undefined,controller.signal.aborted?"full_outcome_unknown":safeError(error));}
-      finally{clearTimeout(timer);active.delete(request.requestId);}
+      finally{clearTimeout(timer);active.delete(request.requestId);settle();}
     })();
   });
 }

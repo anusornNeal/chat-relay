@@ -43,11 +43,11 @@ function parseWorktrees(output) {
 
 async function runGit(cwd, args, options = {}) {
   try {
-    const result = await execFileAsync("git", ["-C", cwd, ...args], {
+    const result = await execFileAsync("git", ["-C", cwd, ...(options.safe?["-c","core.fsmonitor=false","-c","core.hooksPath="+(process.platform==="win32"?"NUL":"/dev/null")]:[]), ...args], {
       encoding: "utf8",
       maxBuffer: GIT_MAX_BUFFER,
       windowsHide: true,
-      ...(options.safe?{env:{...process.env,GIT_TERMINAL_PROMPT:"0"},timeout:30000}:{}),
+      ...(options.safe?{env:{...Object.fromEntries(Object.entries(process.env).filter(([key])=>["path","systemroot","windir","home","userprofile","temp","tmp","tmpdir","appdata","localappdata","lang","lc_all"].includes(key.toLowerCase()))),GIT_TERMINAL_PROMPT:"0"},timeout:30000}:{}),
     });
     return {
       ok: true,
@@ -208,6 +208,11 @@ export class GitWorktreeManager {
     if(!after.target||!after.stat||after.target.branch!==planned.branch||after.target.head!==after.branchHead)
       throw new Error("full_workspace_reconciliation_required");
     return {state:"ready",rootRef:planned.rootRef,branch:planned.branch,resumed:false};
+  }
+
+  async inspectOwned(binding){
+    if(binding?.state!=="ready")throw new Error("full_workspace_not_ready");
+    return this.provisionOwned(binding);
   }
 
   async inspectShared(binding){

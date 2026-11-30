@@ -110,7 +110,8 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
       const current=await snapshot(principal,taskSessionId);
       if(current.workspace){
         if(current.workspace.mode!==binding.mode||current.workspace.workspaceKind!==binding.workspaceKind||
-          (binding.rootRef&&!samePath(current.workspace.rootRef,binding.rootRef)))throw err("full_workspace_intent_mismatch");
+          (binding.rootRef&&!samePath(current.workspace.rootRef,binding.rootRef))||
+          (binding.mode==="isolated"&&binding.workspaceKind==="git"&&(current.workspace.baseCommit!==binding.baseCommit||current.workspace.branch!==binding.branch)))throw err("full_workspace_intent_mismatch");
         return provision(principal,taskSessionId,current);
       }
       if(binding.mode==="isolated"&&kind==="git")await git.assertOwnedFresh(binding);

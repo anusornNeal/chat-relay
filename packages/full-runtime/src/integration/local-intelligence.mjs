@@ -14,8 +14,9 @@ export async function createLocalIntelligence({store,principal,taskSessionId,adm
   const identity=Object.freeze({accountId:principal.accountId,agentId:principal.agentId,scopes:Object.freeze([...principal.scopes])});
   const taskRuntime=createTaskRuntime({store});
   const initial=taskRuntime.read({principal:identity,taskSessionId});
-  if(!initial.session.projectKey||initial.workspace?.workspaceKind!=="git"||initial.workspace.state!=="ready"||!initial.workspace.rootRef)throw Error("full_integration_ready_git_binding_required");
-  const scope=Object.freeze({...identity,projectId:initial.session.projectKey,workspaceId:initial.workspace.workspaceId});
+  if(initial.workspace?.workspaceKind!=="git"||initial.workspace.state!=="ready"||!initial.workspace.rootRef)throw Error("full_integration_ready_git_binding_required");
+  const projectId=typeof initial.session.projectKey==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(initial.session.projectKey)?initial.session.projectKey:initial.workspace.workspaceId;
+  const scope=Object.freeze({...identity,projectId,workspaceId:initial.workspace.workspaceId});
   const binding=initial.workspace;
   const args={principal:scope,taskSessionId};
   let closed=false;
@@ -25,7 +26,7 @@ export async function createLocalIntelligence({store,principal,taskSessionId,adm
     if(snap.workspace?.workspaceId!==binding.workspaceId||snap.workspace?.state!=="ready"||snap.workspace.rootRef!==binding.rootRef)throw Error("full_integration_binding_changed");
     return snap;
   }
-  const source=await createGitFileSource({root:binding.rootRef,checkTarget});
+  const source=await createGitFileSource({...limits.source,root:binding.rootRef,checkTarget});
   const authority={...args,workspaceId:binding.workspaceId};
   const index=createFileIndex({scope,source,limits:limits.index,checkPressure,
     readRevision:()=>{current();return store.readWorkspaceRevision(authority);},
@@ -56,7 +57,9 @@ export async function createLocalIntelligence({store,principal,taskSessionId,adm
   return Object.freeze({
     refresh,capture,
     markDirty(paths){current();index.markDirty({principal:scope,paths});},
-    lookup(query){current();return graph.lookup({principal:scope,query});},
+    search(input){current();return index.query({...input,principal:scope});},
+    lookup(query){current();return graph.lookup({...(typeof query==="string"?{query}:query),principal:scope});},
+    dependencies(input){current();return graph.traverse({...input,principal:scope});},
     impact(base,options={}){const latest=capture();return analyzeImpact({...options,scope,binding,base:base.files,current:latest.files,baseGraph:base.graph,currentGraph:latest.graph});},
     compose(input){current();return context.compose({...input,...args});},
     acknowledge(input){current();return context.acknowledge({...input,...args});},

@@ -19,8 +19,8 @@ const inside=(root,target)=>{const r=path.relative(root,target);return r===""||(
 const stampOf=s=>[s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].map(String).join(":");
 const digest=bytes=>"sha256:"+createHash("sha256").update(bytes).digest("hex");
 const missing=e=>e?.code==="ENOENT"||e?.code==="ENOTDIR";
-async function git(root,args){
-  const {stdout}=await exec("git",["-C",root,"--literal-pathspecs",...args],{encoding:"utf8",windowsHide:true,timeout:15000,maxBuffer:8*1024*1024,env:{...process.env,GIT_TERMINAL_PROMPT:"0"}});
+async function git(root,args,timeoutMs){
+  const {stdout}=await exec("git",["-C",root,"--literal-pathspecs","--no-optional-locks","-c","core.fsmonitor=false","-c",`core.hooksPath=${process.platform==="win32"?"NUL":"/dev/null"}`,...args],{encoding:"utf8",windowsHide:true,timeout:timeoutMs,maxBuffer:8*1024*1024,env:{...process.env,GIT_TERMINAL_PROMPT:"0"}});
   return stdout;
 }
 /**
@@ -28,21 +28,22 @@ async function git(root,args){
  * worktree. The trusted broker supplies canonical scope/authorization.
  * Never follow symlinks/junctions; ignore and secret policy are independent.
  */
-export async function createGitFileSource({root,checkTarget,maxPaths=20000,maxFileBytes=256*1024}={}){
+export async function createGitFileSource({root,checkTarget,maxPaths=20000,maxFileBytes=256*1024,gitTimeoutMs=15000}={}){
   if(typeof root!=="string"||!path.isAbsolute(root)||typeof checkTarget!=="function")throw new Error("full_file_source_scope_required");
   if(!Number.isSafeInteger(maxPaths)||maxPaths<1||maxPaths>100000||!Number.isSafeInteger(maxFileBytes)||maxFileBytes<1||maxFileBytes>1024*1024)throw new Error("full_file_source_limit");
+  if(!Number.isSafeInteger(gitTimeoutMs)||gitTimeoutMs<1000||gitTimeoutMs>15000)throw new Error("full_file_source_limit");
   root=await fs.realpath(root);
   if(await checkTarget(root)!==true)throw new Error("full_unauthorized");
-  const top=(await git(root,["rev-parse","--show-toplevel"])).trim();
+  const top=(await git(root,["rev-parse","--show-toplevel"],gitTimeoutMs)).trim();
   if(!samePath(await fs.realpath(top),root))throw new Error("full_file_source_worktree_root_required");
   async function head(){
-    try{return (await git(root,["rev-parse","--verify","--quiet","HEAD"])).trim();}
+    try{return (await git(root,["rev-parse","--verify","--quiet","HEAD"],gitTimeoutMs)).trim();}
     catch(error){if(error.code===1)return null;throw error;}
   }
   async function list({paths}={}){
     if(await checkTarget(root)!==true)throw new Error("full_unauthorized");
     if(paths!==undefined&&(!Array.isArray(paths)||paths.length>256||paths.some(p=>!eligiblePath(p))))throw new Error("full_invalid_file_hints");
-    const raw=await git(root,["ls-files","-z","--cached","--others","--exclude-standard",...(paths?["--",...paths]:[])]);
+    const raw=await git(root,["ls-files","-z","--cached","--others","--exclude-standard",...(paths?["--",...paths]:[])],gitTimeoutMs);
     const unique=new Map();
     let aliases=0;
     for(const name of raw.split("\0")){

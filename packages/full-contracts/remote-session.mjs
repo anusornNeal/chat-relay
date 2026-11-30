@@ -16,20 +16,31 @@ const descriptors={
   "full.task.phase":{fields:["taskSessionId","expectedRevision","phase"],session:true,write:true},
   "full.task.narrative":{fields:["taskSessionId","expectedRevision","stepId","state","note"],session:true,write:true},
   "full.task.status":{fields:["taskSessionId","expectedRevision","status"],session:true,write:true},
-  "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath"],session:true,write:true},
-  "full.workspace.read":{fields:["taskSessionId","relativePath"],session:true}
+  "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath","baseRef"],session:true,write:true},
+  "full.workspace.read":{fields:["taskSessionId","relativePath"],session:true},
+  "full.intelligence.refresh":{fields:["taskSessionId"],session:true,write:true},
+  "full.intelligence.search":{fields:["taskSessionId","query","limit","cursor"],session:true},
+  "full.intelligence.symbols":{fields:["taskSessionId","query","limit","cursor"],session:true},
+  "full.intelligence.dependencies":{fields:["taskSessionId","files","direction","depth"],session:true},
+  "full.intelligence.impact":{fields:["taskSessionId","baseGeneration","proposedPaths","proposedSymbolIds","mandatoryChecks"],session:true},
+  "full.intelligence.context":{fields:["taskSessionId","consumerId","phase","query","budgetBytes","requirements","learn","cursor","refresh"],session:true},
+  "full.intelligence.acknowledge":{fields:["taskSessionId","consumerId","deliveryId"],session:true}
 };
 export const REMOTE_FULL_OPERATIONS=Object.freeze(Object.keys(descriptors));
-export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>!op.startsWith("full.workspace.")));
+export const REMOTE_SESSION_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.session.")||op.startsWith("full.task.")));
 export const REMOTE_WORKSPACE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.workspace.")));
+export const REMOTE_INTELLIGENCE_OPERATIONS=Object.freeze(REMOTE_FULL_OPERATIONS.filter(op=>op.startsWith("full.intelligence.")));
+export const INTELLIGENCE_BROKER_OPERATION="full.internal.intelligence.run";
 export const WORKSPACE_BROKER_OPERATIONS=Object.freeze(["full.internal.workspace.snapshot","full.internal.workspace.set"]);
-export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly"]);
+export const ISOLATION_BROKER_OPERATION="full.internal.workspace.set-isolated";
+export const REMOTE_FULL_CAPABILITIES=Object.freeze(["full.host","full.sessions","full.workspace.readonly","full.workspace.isolated","full.intelligence"]);
 
 /** Public request contains data only. It cannot choose an authority, a job,
  * an evidence producer, an arbitrary absolute read target or host capability. */
 export function parseRemoteFullRequest(value){
   require(exact(value,["operation","input"])&&typeof value.operation==="string"&&Object.hasOwn(descriptors,value.operation),"full_capability_unavailable");
-  const {operation,input}=value,descriptor=descriptors[operation];
+  const {operation}=value,descriptor=descriptors[operation];
+  const input=record(value.input)?{...value.input}:value.input;
   require(exact(input,descriptor.fields),"full_invalid_remote_input");
   if(descriptor.session||Object.hasOwn(input,"taskSessionId"))require(id(input.taskSessionId),"full_invalid_session_id");
   if(operation==="full.session.ensure"){
@@ -46,18 +57,37 @@ export function parseRemoteFullRequest(value){
     require(["git","research","desktop","read-only"].includes(input.kind),"full_invalid_workspace_kind");
     const has=key=>Object.hasOwn(input,key);
     if(input.kind==="git"){
-      require(["main","shared"].includes(input.mode),"full_explicit_workspace_required");
+      input.mode=input.mode===undefined?"isolated":input.mode;
+      require(["isolated","main","shared"].includes(input.mode),"full_invalid_workspace_mode");
+      require(!has("baseRef")||(input.mode==="isolated"&&typeof input.baseRef==="string"&&input.baseRef.length>0&&input.baseRef.length<=256&&!/[\u0000\r\n]/.test(input.baseRef)),"full_invalid_workspace_base");
       const boundedPath=value=>typeof value==="string"&&value.length>0&&value.length<=512&&!value.includes("\u0000");
       require(boundedPath(input.repoPath),"full_invalid_resource_path");
       require(input.mode==="shared"?boundedPath(input.sharedPath):!has("sharedPath"),"full_invalid_resource_path");
-    }else require(!has("repoPath")&&!has("sharedPath")&&(!has("mode")||input.mode==="none"),"full_invalid_workspace_mode");
+    }else require(!has("repoPath")&&!has("sharedPath")&&!has("baseRef")&&(!has("mode")||input.mode==="none"),"full_invalid_workspace_mode");
   }
   if(operation==="full.workspace.read"){
-    require(typeof input.relativePath==="string"&&input.relativePath.length>0&&input.relativePath.length<=512&&input.relativePath.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&part.toLowerCase()!==".git"&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)),"full_invalid_resource_path");
+    require(typeof input.relativePath==="string"&&input.relativePath.length>0&&input.relativePath.length<=512&&input.relativePath.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&![".git",".workspace"].includes(part.toLowerCase())&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)),"full_invalid_resource_path");
   }
+  if(operation==="full.intelligence.search"||operation==="full.intelligence.symbols"){
+    require(typeof input.query==="string"&&input.query.trim().length>0&&input.query.length<=(operation.endsWith("symbols")?128:256),"full_invalid_index_query");
+    require(input.limit===undefined||Number.isSafeInteger(input.limit)&&input.limit>=1&&input.limit<=10,"full_invalid_page");
+  }
+  if(operation==="full.intelligence.dependencies"){
+    require(Array.isArray(input.files)&&input.files.length>=1&&input.files.length<=8&&input.files.every(p=>typeof p==="string"&&p.length>0&&p.length<=512&&!p.startsWith("/")&&!/[\\:\u0000-\u001f]/.test(p)&&p.split("/").every(x=>x&&x!=="."&&x!=="..")),"full_invalid_graph_roots");
+    require(input.direction===undefined||["consumers","dependencies"].includes(input.direction),"full_invalid_graph_direction");
+    require(input.depth===undefined||Number.isSafeInteger(input.depth)&&input.depth>=1&&input.depth<=4,"full_invalid_graph_depth");
+  }
+  if(operation==="full.intelligence.impact"){
+    require(input.baseGeneration===undefined||Number.isSafeInteger(input.baseGeneration)&&input.baseGeneration>=1,"full_invalid_revision");
+    for(const key of ["proposedPaths","proposedSymbolIds","mandatoryChecks"])
+      require(input[key]===undefined||Array.isArray(input[key])&&input[key].length<=32&&input[key].every(v=>typeof v==="string"&&v.length>0&&v.length<=512),"full_invalid_impact_input");
+  }
+  if(operation==="full.intelligence.context"||operation==="full.intelligence.acknowledge")require(id(input.consumerId),"full_invalid_identifier");
+  if(operation==="full.intelligence.context")require(input.budgetBytes===undefined||Number.isSafeInteger(input.budgetBytes)&&input.budgetBytes>=4096&&input.budgetBytes<=32000,"full_context_invalid_budget_or_query");
+  if(operation==="full.intelligence.acknowledge")require(id(input.deliveryId),"full_invalid_identifier");
   let encoded;try{encoded=JSON.stringify(input);}catch{throw new FullContractError("full_invalid_remote_input");}
   require(typeof encoded==="string"&&new TextEncoder().encode(encoded).byteLength<=FULL_LIMITS.frameBytes-4096,"full_frame_too_large");
-  return {operation,input:JSON.parse(encoded),requiredScopes:descriptor.write?["read","write"]:["read"]};
+  return {operation,input:JSON.parse(encoded),requiredScopes:operation==="full.workspace.ensure"&&input.mode==="isolated"?["read","write","terminal"]:descriptor.write?["read","write"]:["read"]};
 }
 /** Trusted Worker only, AFTER selecting an explicit agent and checking all
  * required ACL scopes. The public /relay route never accepts full.invoke. */

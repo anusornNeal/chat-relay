@@ -6,8 +6,10 @@ loaded only after explicit opt-in. Manifest validation is separate from trusted
 distribution, digest verification, archive extraction and schema migration.
 Do not advertise any capability until its live provider is ready. In this
 integrated candidate, `remote --full --headless` supports explicitly configured
-verified artifacts and authenticated session/task metadata. Unimplemented scoped
-effects and GUI activation still fail closed; REL-60 owns trusted effect adapters.
+verified artifacts, authenticated session/task metadata, isolated Git provisioning,
+read-only workspace access and observed code intelligence/context. Unimplemented
+scoped file mutations, terminal/job effects and GUI activation still fail closed;
+REL-60 owns trusted effect adapters.
 No change to the existing agent protocol version or cloud connection.
 
 ## Identity and authority

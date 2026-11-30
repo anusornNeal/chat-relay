@@ -140,11 +140,12 @@ const heartbeatAckWatchdog = new HeartbeatAckWatchdog({
 });
 
 function currentWorkSummary() {
-  return summarizeAgentWork({
+  const work=summarizeAgentWork({
     terminal: terminals.observability(),
     scheduler: scheduler.snapshot(),
     desktop: desktop.getConfig(),
   });
+  return fullRuntime?{...work,activeFullRequests:fullRuntime.pending}:work;
 }
 
 const lifecycle = new AgentLifecycle({ workSummary: currentWorkSummary });
@@ -175,6 +176,8 @@ async function handlePayload(payload) {
   const action = String(payload.action ?? "");
   if (action === "full.invoke") {
     if (stopping || reauthorizationRequired || !fullRuntime?.available) return fullUnavailable();
+    const gate=lifecycle.guard(action);
+    if(gate)return gate;
     return fullRuntime.dispatch(payload);
   }
   if (hasFullSessionRequest(payload) || action.startsWith("full.")) return fullUnavailable();
@@ -579,7 +582,8 @@ function connect() {
     try {
       const schedulingAction = (action === "terminal.read" || action === "terminal.read.compact") && Number(message.payload?.waitMs) > 0
         ? "terminal.read.wait" : action;
-      const result = await scheduler.run(schedulingAction, async (meta = {}) => {
+      const run=action==="full.invoke"?work=>work({lane:"fullBroker"}):work=>scheduler.run(schedulingAction,work);
+      const result = await run(async (meta = {}) => {
         scheduleMeta = { ...scheduleMeta, ...meta };
         const handlerStartedAt = Date.now();
         try {
@@ -766,7 +770,7 @@ if(fullBootstrap){
   process.on("message",message=>{if(message?.type==="chat-relay-runner"&&message.command==="shutdown")shutdown("runner_shutdown");});
   process.once("disconnect",()=>shutdown("runner_disconnected"));
   try {
-    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),scheduler},onUnavailable:()=>{
+    fullStarting=startRemoteFull({bootstrap:fullBootstrap,agentId,workspaceBroker:{git:gitWorktrees,roots:()=>files.getRoots(),scheduler,terminalEnabled},onUnavailable:()=>{
       if(!fullRuntime||stopping||reauthorizationRequired)return;
       plainError("Full host became unavailable; scoped calls fail closed. No implicit Lite fallback.");
       shutdown("full_host_unavailable");

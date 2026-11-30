@@ -124,7 +124,7 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     await fs.writeFile(path.join(root,"release-metadata.json"),JSON.stringify(metadata,null,2)+"\n");
     await checkInstalledClosure(root);
     const archive=encodeArchive(await collect(root));
-    // Advertise only integrated session metadata and read-only workspace
+    // Advertise integrated session, workspace and intelligence
     // providers. All other module implementations remain private.
     const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:[...REMOTE_FULL_CAPABILITIES],entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
     parseManifest(raw);

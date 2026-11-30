@@ -1,7 +1,8 @@
 import {FullContractError,FULL_API_VERSION} from "../../../full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,WORKSPACE_BROKER_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,ISOLATION_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION} from "../../../full-contracts/remote-session.mjs";
 import {openSessionStore} from "../session/store.mjs";
 import {createTaskRuntime} from "../tasks/runtime.mjs";
+import {createRemoteIntelligenceProvider} from "./intelligence-provider.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const ack=saved=>({acknowledged:saved.acknowledged,revision:saved.revision,taskSessionId:saved.session.taskSessionId,status:saved.session.status});
@@ -12,7 +13,7 @@ function projectSnapshot(snapshot){
   return {...snapshot,workspace:workspace?{workspaceId:workspace.workspaceId,taskSessionId:workspace.taskSessionId,mode:workspace.mode,workspaceKind:workspace.workspaceKind,state:workspace.state,branch:workspace.branch,baseCommit:workspace.baseCommit}:null};
 }
 export function createSessionProvider(){
-  let store=null,runtime=null,agentId=null,epoch=null;
+  let store=null,runtime=null,intelligence=null,agentId=null,epoch=null;
   const available=()=>!!store;
   function initialize({ownerEpoch,configuration,allowedCapabilities}){
     if(configuration?.sessionDirectory===undefined)return;
@@ -21,8 +22,9 @@ export function createSessionProvider(){
     agentId=configuration.agentId;epoch=ownerEpoch;
     store=openSessionStore({directory:configuration.sessionDirectory,ownerEpoch});
     runtime=createTaskRuntime({store});
+    if(allowedCapabilities.includes("full.intelligence"))intelligence=createRemoteIntelligenceProvider({store,taskRuntime:runtime});
   }
-  function close(){const previous=store;store=null;runtime=null;previous?.close();}
+  async function close(){const previous=store,provider=intelligence;store=null;runtime=null;intelligence=null;try{await provider?.close();}finally{previous?.close();}}
   const operations=Object.fromEntries(REMOTE_SESSION_OPERATIONS.map(operation=>[operation,{capability:"full.sessions",available,handler:async(payload,context)=>{
     require(available(),"full_unavailable");
     const call=parseAuthorizedFullInvocation(payload,agentId);
@@ -44,11 +46,11 @@ export function createSessionProvider(){
   }}]));
   // Private inherited-IPC surface. Only Core can supply the binding; public
   // request parsing deliberately excludes these operation names.
-  for(const operation of WORKSPACE_BROKER_OPERATIONS)operations[operation]={
-    capability:"full.workspace.readonly",available,handler:async(payload,context)=>{
+  for(const operation of [...WORKSPACE_BROKER_OPERATIONS,ISOLATION_BROKER_OPERATION])operations[operation]={
+    capability:operation===ISOLATION_BROKER_OPERATION?"full.workspace.isolated":"full.workspace.readonly",available,handler:async(payload,context)=>{
       require(available(),"full_unavailable");
       const call=parseAuthorizedFullInvocation(payload?.invocation,agentId);
-      require(REMOTE_WORKSPACE_OPERATIONS.includes(call.operation)&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
+      require((REMOTE_WORKSPACE_OPERATIONS.includes(call.operation)||REMOTE_INTELLIGENCE_OPERATIONS.includes(call.operation))&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
       require(!context.signal.aborted,"full_cancelled_before_start");
       const args={principal:call.principal,taskSessionId:call.input.taskSessionId};
       if(operation==="full.internal.workspace.snapshot"){
@@ -57,8 +59,17 @@ export function createSessionProvider(){
       }
       require(call.operation==="full.workspace.ensure","full_unauthorized");
       const binding=payload.binding;
+      require((binding?.mode==="isolated")===(operation===ISOLATION_BROKER_OPERATION),"full_capability_unavailable");
       require(binding?.taskSessionId===args.taskSessionId&&binding.workspaceKind===call.input.kind&&binding.mode===(call.input.mode??"none"),"full_invalid_workspace_binding");
       return store.setWorkspace({...args,expectedRevision:payload.expectedRevision,binding});
+    }
+  };
+  operations[INTELLIGENCE_BROKER_OPERATION]={
+    capability:"full.intelligence",available:()=>!!intelligence,handler:async(payload,context)=>{
+      require(!!intelligence,"full_capability_unavailable");
+      const call=parseAuthorizedFullInvocation(payload?.invocation,agentId);
+      require(REMOTE_INTELLIGENCE_OPERATIONS.includes(call.operation)&&call.input.taskSessionId===context.taskSessionId,"full_unauthorized");
+      return intelligence.run(call,{workspaceId:payload.workspaceId,verifiedRoot:payload.verifiedRoot,signal:context.signal});
     }
   };
   return Object.freeze({initialize,close,available,operations,

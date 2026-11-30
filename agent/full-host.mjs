@@ -51,7 +51,7 @@ export async function startFullHost({optIn=false,artifact,coreRunnerId,headless=
     state.available=false;state.failed=true;
     rejectReady(err(reason));
     const unresolved=[...pending.entries()].map(([requestId,value])=>({requestId,operation:value.operation,taskSessionId:value.taskSessionId}));
-    for(const [requestId,value] of pending){pending.delete(requestId);value.finish(err("full_outcome_unknown"));}
+    for(const [requestId,value] of pending){pending.delete(requestId);value.finish(err(value.waitForSettlement&&!state.exited?"full_settlement_unknown":"full_outcome_unknown"));}
     if(wasAvailable||unresolved.length||state.exited)notify(onUnavailable,{ownerEpoch,reason,unresolved,confirmedChildExit:state.exited});
   }
   function finishExit(code,signal) {
@@ -87,18 +87,21 @@ export async function startFullHost({optIn=false,artifact,coreRunnerId,headless=
     try{validateControlFrame(frame);}catch(error){return Promise.reject(error);}
     if(options.signal?.aborted)return Promise.reject(err("full_cancelled_before_send"));
     return new Promise((resolve,reject)=>{
-      let timer;
+      let timer,cancelling=false;
       function cleanup(){clearTimeout(timer);options.signal?.removeEventListener("abort",cancel);pending.delete(requestId);}
       function finish(error,result){cleanup();if(error)reject(error);else resolve(result);}
       function cancel(){
         // Cancellation is a request; not authoritative process completion.
+        if(cancelling)return;
+        cancelling=true;
         send({apiVersion:FULL_API_VERSION,ownerEpoch,kind:"cancel",requestId:randomUUID(),targetRequestId:requestId});
-        finish(err("full_outcome_unknown"));
+        if(options.waitForSettlement===true){clearTimeout(timer);timer=setTimeout(()=>finish(err("full_settlement_unknown")),5000);}
+        else finish(err("full_outcome_unknown"));
       }
-      pending.set(requestId,{finish,operation,taskSessionId:options.taskSessionId});
+      pending.set(requestId,{finish,operation,taskSessionId:options.taskSessionId,waitForSettlement:options.waitForSettlement===true});
       timer=setTimeout(cancel,timeoutMs);
       options.signal?.addEventListener("abort",cancel,{once:true});
-      send(frame,error=>{if(error&&pending.has(requestId))finish(err("full_outcome_unknown"));});
+      send(frame,error=>{if(error&&pending.has(requestId))finish(err(options.waitForSettlement===true?"full_settlement_unknown":"full_outcome_unknown"));});
     });
   }
   const api=Object.freeze({mode:"full",ownerEpoch,coreRunnerId,artifactId:artifact.artifactId,headless,

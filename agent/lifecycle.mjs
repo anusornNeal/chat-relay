@@ -87,6 +87,7 @@ function normalizeWork(value = {}) {
     activeDesktopControls: count("activeDesktopControls"),
     queuedDesktopControls: count("queuedDesktopControls"),
     ...("activeFullReservations" in value?{activeFullReservations:count("activeFullReservations"),queuedFullReservations:count("queuedFullReservations"),fullRecoveryBlocked:count("fullRecoveryBlocked")}:{}),
+    ...("activeFullRequests" in value?{activeFullRequests:count("activeFullRequests")}:{}),
   };
   work.total = Object.values(work).reduce((sum, item) => sum + item, 0);
   return work;

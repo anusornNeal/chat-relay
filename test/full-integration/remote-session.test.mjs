@@ -19,8 +19,12 @@ test("public Full contract rejects authority, unsupported effects and observed e
     {operation:"full.invoke",input:{}},
     {operation:"fs.write",input:{}},
     {operation:"full.internal.workspace.set",input:{}},
-    {operation:"full.workspace.ensure",input:{taskSessionId:"task",kind:"git",repoPath:"/repo"}},
-    {operation:"full.workspace.ensure",input:{taskSessionId:"task",kind:"git",mode:"isolated",repoPath:"/repo"}},
+    {operation:"full.workspace.ensure",input:{taskSessionId:"task",kind:"git",mode:"unknown",repoPath:"/repo"}},
+    {operation:"full.workspace.ensure",input:{taskSessionId:"task",kind:"git",mode:"main",repoPath:"/repo",baseRef:"HEAD"}},
+    {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:".workspace/worktrees/other/src.ts"}},
+    {operation:"full.internal.intelligence.run",input:{}},
+    {operation:"full.intelligence.refresh",input:{taskSessionId:"task",root:"/other"}},
+    {operation:"full.intelligence.search",input:{taskSessionId:"task",query:"abc",limit:100}},
     {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:"../file"}},
     {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:".git/config"}},
     {operation:"full.workspace.read",input:{taskSessionId:"task",relativePath:"C:/file"}},
@@ -30,6 +34,11 @@ test("public Full contract rejects authority, unsupported effects and observed e
     {operation:"full.task.checkpoint",input:{taskSessionId:"task",expectedRevision:1,facts:{evidence:[]}}},
     {operation:"full.task.plan",input:{taskSessionId:"task",expectedRevision:1,steps:[{stepId:"one",title:"test",outcomeKind:"observed-job"}]}},
   ]) assert.throws(()=>parseRemoteFullRequest(request));
+  const isolated=make("full.workspace.ensure",{taskSessionId:"task",kind:"git",repoPath:"/repo"});
+  assert.equal(isolated.input.mode,"isolated");
+  assert.deepEqual(isolated.principal.scopes,["read","write","terminal"]);
+  assert.deepEqual(make("full.intelligence.refresh",{taskSessionId:"task"}).principal.scopes,["read","write"]);
+  assert.deepEqual(make("full.intelligence.search",{taskSessionId:"task",query:"abc"}).principal.scopes,["read"]);
   const request=make("full.session.ensure",{intent:"create",idempotencyKey:"new"});
   assert.deepEqual(request.principal.scopes,["read","write"]);
   assert.throws(()=>parseAuthorizedFullInvocation({...request,principal:{...request.principal,scopes:["read"]}},agentId));
