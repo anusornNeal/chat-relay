@@ -31,3 +31,7 @@ Auxiliary budgets: Candidate 20 added Legacy tool P95 misses +28.43 ms serial / 
 - Raw evidence: `.workspace/p0-verification/instant20-regression.log`, `instant20-regression-r2.log`, `instant21-regression.log`, `instant20-installed-mcp.log`, `instant21-installed-mcp.log`, `instant20-mcp-performance.json`, `instant21-mcp-performance.json`.
 - Reproduce with performance.mjs `--task-context-workflow --transport mcp --trials 5 --samples 20 --idle-ms 2000`; add `--reverse-full` for reverse order.
 - Durable project Learn: `full-instant-first-task-workflow`. Keep REL-60 in-progress until remaining release/model-workload gates are verified.
+
+## Candidate 23 — adaptive detail and review evidence
+
+When negotiated `full.intelligence.task-context.expand` is available, caller may select `detail: "compact" | "expanded"` (candidate cap 6/12, related edge cap 3/6, default byte budget 12000/16000). Model-agnostic, optional; raw search/symbols/dependencies and regular context remain unchanged. Criterion anchors and nearby lexical control-flow hints are advisory, not verified requirement coverage. Post-change impact may report bounded `observedImportChanges` from matching revisions; absence is not proof of no change. Preserve constraints and validate actual callers before editing. See [recovery quality and runtime measurements](task-success.md#candidate-23--adaptive-criterion-review-and-recovery-2026-11-30). Native model-level non-regression remains unverified.
