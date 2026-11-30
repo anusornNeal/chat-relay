@@ -349,11 +349,32 @@ Measurement limits:
 
 ## Flowly reconciliation
 
-The evidence mapping preserves 17 P0 cards and all 84 authored test scenarios; REL-58 remains P1 and the parent REL-42 is not automatically completed. Reporting-case acceptance is independent of the numeric provisional target result. The final mapping resolves 82 scenarios and retains two target-execution scenarios on REL-59 as blocked; it does not rename the three current idle-CPU misses as passes. The six historical R2 misses remain recorded separately.
+**Applied and read back: REL-43–57 are Done (15 cards); REL-59/60 remain open.** All 84 original authored scenarios are preserved: 82 pass and two REL-59 target-execution scenarios remain blocked. The three current idle-CPU target misses and the six historical R2 misses remain explicit; reporting-case acceptance does not turn them into numeric passes.
 
-REL-43–57 are the 15 cards with completed in-scope implementation and verification evidence. REL-59 packaging and REL-60 final integration retain unfinished intended-target scope. A complete REL-60 platform report is compatible with the integration card staying open. Eligible status changes require the actual report review and are recorded in the final reconciliation/application/readback receipts; this evidence classification alone is not a claim of product approval.
+The applied sequence recorded 84 testcase outcomes, 17 implementation reports, eight existing checklist changes and 17 aggregate test states, followed by 15 actual root technical reviews and 15 Done transitions. Report contents were compared field-by-field with the reviewed payload before closure. REL-43–57 and REL-59 have implementation report revision 2; REL-60 has revision 6. No authored requirement, case definition or checklist text was rewritten.
 
-All board evidence and implementation reports are revision-bound. Previous failure attempts, unavailable runners, unsupported macOS containment, native signing and release limitations remain attached. No authored acceptance text, P1 scope or production release authorization is changed.
+The final readback made 34 actual task/case queries and found zero differences, with actual process exit 0 at 2026-11-30T08:08:13.397Z (15:08:13 Asia/Bangkok). REL-59 remains ready-for-review with testsPassed=false and reviewApproved=false; REL-60 remains in-progress with its six authored reporting/scenario cases passed but reviewApproved=false. Its Linux packaged-artifact, intended OS/architecture and missing macOS provider implementation gates still prevent completion. Parent REL-42 and P1 REL-58 were not included in any closure operation.
+
+These are scoped implementation reviews. Product QA, native signing/notarization, production trust/distribution and release authorization are not created by the board transitions. Historical failures, unavailable runners and all source-specific limitations remain attached.
+
+### Applied reconciliation evidence
+
+All paths below are relative to `.workspace/p0-verification/`. The six-document review remains bound to documentation commit `7f2a5c34ce6baf9b8913dfa7e771fa179e8d68bb`; this later board-state addendum does not reassign that review or rerun product verification.
+
+| Record | SHA-256 | Scope |
+| --- | --- | --- |
+| flowly-final-reconciliation-candidate14-reviewed-reports-r3-draft.json | dc88ae5c592890871b3e2c164509eb63dfa68065be53d36a0ac3925d03d7245d | Exact reviewed payload; original definitions and historical sources preserved |
+| flowly-candidate14-payload-review-r3.json | 0665a504f6a775fb2d6c14c709a59170ae60b5a0e512a6fb8fa36f7357fbced5 | Actual root and scoped independent payload review |
+| flowly-candidate14-apply-r3-cases-completed.json | 5e8a35f82ee7024c9dbff527323ed14852dbcce6cbd4f0187706726c417be79f | Two actual batches, 84 scenario outcomes |
+| flowly-candidate14-apply-r3-reports-completed.json | 1d29efed5c1d0883e40d59c0c484483c2bc7feb951a4437b070b66ace761a973 | Seventeen actual report writes, one revision increment each |
+| flowly-candidate14-applied-reports-review.json | adcc0b07ea1603bc2a28b63db9e3e562c12f48287980a8c5c2ff3aa4d354653d | Applied report contents and revisions match reviewed input |
+| flowly-candidate14-apply-r3-checklists-tests-completed.json | 76f7359ec163daf2664107e0d382dd70ba490040ecde91076b828ff958a71f7b | Eight checklist changes and seventeen aggregate states |
+| flowly-candidate14-technical-decisions.json | 0d045a0f387e87e8b15057106b0bca9ca8a9ba8c55017b747532efc5da6e672d | Fifteen actual card-specific root technical verdicts |
+| flowly-candidate14-close-reviews-completed.json | 9110c2f73b8f0b31cf0d661d6755e42fd5285fa5491d6855eaaf63450c263694 | Fifteen approved review records; returned state verified |
+| flowly-candidate14-close-done-completed.json | c0d94fb405b38026ae7d3be7a7a79551b7252adaea90efff18627e699f96e563 | Fifteen Done transitions; exact reports/tests/checklists verified |
+| flowly-p0-final-candidate14-complete-r3.json | 678e97e4434fc862e482eb5e37e6e8301cee47936aab105b7f6807c7e98564ef | Final 34 read-only queries; 15 Done, two open, 82 pass/two blocked, zero differences |
+
+The draft's R2 correction separates installed GUI clearing/reopen from forced late-response evidence in native/model fixtures. Its R3 normalization removes one trailing newline from 43 case-evidence strings to match the existing API contract; all 17 report payloads, authored fields, outcomes, sources and gates are unchanged. Earlier drafts, failed metadata preparation attempts and proof files remain preserved. All actual application phases exited 0; no replay, forceDone or out-of-scope transition was used.
 
 ## Remaining platform and release gates
 

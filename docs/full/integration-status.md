@@ -43,11 +43,15 @@ The earlier broader Windows batch initially had failures. Those attempts are pre
 
 ## Flowly reconciliation
 
-The evidence mapping preserves 17 P0 cards and all 84 authored test scenarios; REL-58 remains P1 and the parent REL-42 is not automatically completed. Reporting-case acceptance is independent of the numeric provisional target result. The final mapping resolves 82 scenarios and retains two target-execution scenarios on REL-59 as blocked; it does not rename measured resource-target misses as passes.
+**Applied and read back: REL-43–57 are Done (15 cards); REL-59/60 remain open.** All 84 original authored scenarios are preserved: 82 pass and two REL-59 target-execution scenarios remain blocked. The three current idle-CPU target misses and the six historical R2 misses remain explicit; reporting-case acceptance does not turn them into numeric passes.
 
-REL-43–57 are the 15 cards with completed in-scope implementation and verification evidence, including the newly completed REL-48 description §7 export/delete policy. REL-59 packaging and REL-60 final integration retain unfinished intended-target scope. A complete REL-60 platform report is compatible with the integration card staying open. Eligible status changes require the actual report review and are recorded in the final reconciliation/application/readback receipts; this evidence classification alone is not a claim of product approval.
+The applied sequence recorded 84 testcase outcomes, 17 implementation reports, eight existing checklist changes and 17 aggregate test states, followed by 15 actual root technical reviews and 15 Done transitions. Report contents were compared field-by-field with the reviewed payload before closure. REL-43–57 and REL-59 have implementation report revision 2; REL-60 has revision 6. No authored requirement, case definition or checklist text was rewritten.
 
-All board evidence and implementation reports are revision-bound. Previous failure attempts, unavailable runners, unsupported macOS containment, native signing and release limitations remain attached. No authored acceptance text, P1 scope or production release authorization is changed.
+The final readback made 34 actual task/case queries and found zero differences, with actual process exit 0 at 2026-11-30T08:08:13.397Z (15:08:13 Asia/Bangkok). REL-59 remains ready-for-review with testsPassed=false and reviewApproved=false; REL-60 remains in-progress with its six authored reporting/scenario cases passed but reviewApproved=false. Its Linux packaged-artifact, intended OS/architecture and missing macOS provider implementation gates still prevent completion. Parent REL-42 and P1 REL-58 were not included in any closure operation.
+
+These are scoped implementation reviews. Product QA, native signing/notarization, production trust/distribution and release authorization are not created by the board transitions. Historical failures, unavailable runners and all source-specific limitations remain attached.
+
+Readback: `.workspace/p0-verification/flowly-p0-final-candidate14-complete-r3.json`, SHA-256 `678e97e4434fc862e482eb5e37e6e8301cee47936aab105b7f6807c7e98564ef`. The [P0 verification](p0-verification.md) ledger records the immutable reviewed draft and application receipts. The runtime candidate remains source `9a1c9a57e46590f03547028c7acd08a6192a8e7c`; this status update changes documentation only.
 
 ## Remaining gates
 
