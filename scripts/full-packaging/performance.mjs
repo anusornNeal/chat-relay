@@ -172,6 +172,7 @@ try{
     ]:[...["normal","debug","profile"].map(mode=>({kind:"headless",mode,label:"headless-"+mode})),
       ...(gui?["normal","debug","profile"].map(mode=>({kind:"gui",mode,label:"gui-"+mode})):[])]),
     {kind:"lite",mode:"normal",label:"lite-after"}];
+  if(codingWorkflow&&args.includes("--reverse-full"))[specs[1],specs[2]]=[specs[2],specs[1]];
   for(const spec of specs){
     const home=path.join(root,"home-"+spec.label);await fs.mkdir(home);
     const suffix=randomUUID().slice(0,8),agentId="perf-"+suffix;
@@ -344,7 +345,7 @@ try{
     source:{head:gitOutput("rev-parse","HEAD"),dirty:gitOutput("status","--porcelain").length>0},
     environment:{node:process.version,platform:process.platform,arch:process.arch,osRelease:os.release(),logicalCpus:os.cpus().length,totalMemoryBytes:os.totalmem()},
     artifacts:{headless:{version:headless.raw.version,sha256:headless.archiveSha256},gui:gui?{version:gui.raw.version,sha256:gui.archiveSha256}:null,ephemeralTestTrust:true},
-    procedure:{idleMs,samples,trials,transport,fixtureSourceFiles:codingWorkflow?65:64,workflow:codingWorkflow?"identical 64-source chain: retrieve symbol/consumer/source, exact edit, actual node --test, assert exit/output, restore bytes between trials; serial Full polls status every25ms; optimized Full fuses retrieval and waits up to8s; Lite grep is lexical rather than semantic graph":null,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
+    procedure:{idleMs,samples,trials,transport,variantOrder:rows.filter(row=>row.launch==="initial-install").map(row=>row.variant),fixtureSourceFiles:codingWorkflow?65:64,workflow:codingWorkflow?"identical 64-source chain: retrieve symbol/consumer/source, exact edit, actual node --test, assert exit/output, restore bytes between trials; serial Full polls status every25ms; optimized Full fuses retrieval and waits up to8s; Lite grep is lexical rather than semantic graph":null,memoryUnit:"decimal bytes; 150 MB = 150000000 bytes",cpuDenominator:"one logical core for the complete CLI process tree",
       startup:"Core capabilities ready; GUI variants additionally require observed named GUI process; initial-install vs verified-cache; OS page cache is not flushed; identical fixture-only CLI IPC lifecycle entry adapter",legacyToolComparison:"difference of P95s, bounded by Lite observations before and after variants"},
     rows,budgets,limitations:[
       "This is an authenticated loopback "+transport+" -> Worker -> actual CLI/Core -> installed Full host scripted workflow; it excludes production WAN and model planning/tool-selection time.",
