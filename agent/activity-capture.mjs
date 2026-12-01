@@ -112,7 +112,7 @@ export function recordActivityEdit(index,requestedPath,before,after,kind,canonic
 // Exact bounded line edit script from the recorded pair. Retain newline
 // characters in the comparison so final-newline and CRLF changes are real.
 function splitLines(value){return value.match(/[^\n]*\n|[^\n]+$/g)??[];}
-export function historicalDiff(pair,{includeText=true}={}){
+export function historicalDiff(pair,{includeText=true,maxCells=Infinity}={}){
   if(!pair)return {state:"unavailable",reason:"No captured text for this call",additions:null,deletions:null,text:""};
   const a=splitLines(pair.before),b=splitLines(pair.after);
   if(a.length>MAX_LINES||b.length>MAX_LINES)return {state:"unavailable",reason:"Change exceeds capture limit",additions:null,deletions:null,text:""};
@@ -121,7 +121,9 @@ export function historicalDiff(pair,{includeText=true}={}){
   let start=0,ae=a.length,be=b.length;
   while(start<ae&&start<be&&a[start]===b[start])start++;
   while(ae>start&&be>start&&a[ae-1]===b[be-1]){ae--;be--;}
-  const width=be-start+1,dp=new Uint16Array((ae-start+1)*width);
+  const width=be-start+1,cells=(ae-start+1)*width;
+  if(cells>maxCells)return {state:"unavailable",reason:"Summary budget exceeded",additions:null,deletions:null,text:""};
+  const dp=new Uint16Array(cells);
   const cell=(i,j)=>(i-start)*width+j-start;
   for(let i=ae-1;i>=start;i--)for(let j=be-1;j>=start;j--)dp[cell(i,j)]=a[i]===b[j]?1+dp[cell(i+1,j+1)]:Math.max(dp[cell(i+1,j)],dp[cell(i,j+1)]);
   const lines=includeText?a.slice(0,start).map(line=>[" ",line]):[];
@@ -185,11 +187,32 @@ export function finishActivityCapture(capture,payload,result){
   const details={files,omitted,...search,exitCode:Number.isInteger(output?.exitCode)?output.exitCode:null,resultCount:safeInteger(output?.totalResults??output?.total),error:safeError(result?.error)};
   return files.length||omitted||details.query||details.searchScope||(details.exitCode!==null&&details.exitCode!==0)||details.resultCount!==null?details:null;
 }
+const summaryCache=new WeakMap();
+function changeStats(pair,maxCells=Infinity){
+  if(!pair)return historicalDiff(null,{includeText:false});
+  const cached=summaryCache.get(pair);
+  if(cached)return cached;
+  const stats=historicalDiff(pair,{includeText:false,maxCells});
+  if(stats.state==="ready")summaryCache.set(pair,stats);
+  return stats;
+}
+// Calculate small exact summaries only once; larger rewrites remain lazy.
+export function activityChangeTotals(details){
+  if(!details?.files?.length||details.omitted)return null;
+  let additions=0,deletions=0;
+  for(const file of details.files){
+    if(!["added","modified","deleted","written"].includes(file.kind)||file.outcome!=="completed")return null;
+    const stats=changeStats(file.pair,4096);
+    if(stats.state!=="ready")return null;
+    additions+=stats.additions;deletions+=stats.deletions;
+  }
+  return {additions,deletions};
+}
 export function projectActivityDetails(details){
   if(!details)return {files:[],available:false};
   return {available:true,omitted:details.omitted??0,query:details.query??"",searchScope:details.searchScope??"",exitCode:details.exitCode,resultCount:details.resultCount,error:details.error,
     files:details.files.map(({pair,...file})=>{
-      const stats=historicalDiff(pair,{includeText:false});
+      const stats=changeStats(pair);
       return {...file,diffAvailable:stats.state==="ready",additions:stats.additions,deletions:stats.deletions};
     })};
 }

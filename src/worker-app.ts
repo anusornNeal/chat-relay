@@ -26,6 +26,7 @@ import type { AuthUser, Env } from "./env";
 import packageMetadata from "../package.json";
 import { fullUnavailable, hasFullSessionRequest } from "../packages/full-contracts/index.mjs";
 import { automaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
+import { learnMonitorMetadata, monitorAccountId, monitorActivityId } from "../packages/full-contracts/monitor-metadata.mjs";
 import { REMOTE_FULL_OPERATIONS, parseRemoteFullRequest, createAuthorizedFullInvocation } from "../packages/full-contracts/remote-session.mjs";
 
 const SERVICE_VERSION = String(packageMetadata.version || "0.0.0");
@@ -510,7 +511,7 @@ async function publishLearnToolActivity(
   user: AuthUser,
   tool: LearnActivityTool,
   args: unknown,
-  result: { ok: boolean; durationMs: number; learnChange?: LearnChange | null },
+  result: { ok: boolean; durationMs: number; learnChange?: LearnChange | null; monitorMetadata?: ReturnType<typeof learnMonitorMetadata> },
   executionCtx?: ExecutionContext,
 ) {
   const input = args && typeof args === "object" ? args as any : {};
@@ -525,6 +526,8 @@ async function publishLearnToolActivity(
     ? input.value
     : null;
   const change = compactLearnChange(result.learnChange);
+  const context = toolActivityContexts.get(user);
+  const conversation = context?.reliableIdentity ? monitorActivityId(context.activityId) : null;
   try {
     const delivery = env.RELAY.get(env.RELAY.idFromName(agentId)).fetch(new Request("https://relay.internal/control", {
       method: "POST",
@@ -534,6 +537,9 @@ async function publishLearnToolActivity(
         activity: {
           eventId: "learn-call-" + crypto.randomUUID(),
           tool,
+          accountId: user.id,
+          ...(conversation ? { activityId: conversation } : {}),
+          ...(result.monitorMetadata ? { metadata: result.monitorMetadata } : {}),
           ok: result.ok,
           durationMs: Math.max(0, Math.round(result.durationMs)),
           at: new Date().toISOString(),
@@ -828,14 +834,13 @@ async function instrumentTool<T>(
     }
     outcome = await run();
 
+    let learnBody: any = null;
+    if (outcome.ok && (tool === "learn_prepare" || tool === "learn_get" || tool === "learn_usage_report")) {
+      try { learnBody = JSON.parse((outcome.value as any)?.content?.find((item: any) => item.type === "text")?.text || "{}"); } catch {}
+    }
     if (tool === "learn_prepare" && outcome.ok && activityId) {
       learnPreflightGuard.markPrepared(user.id, activityId);
-      const prepared = outcome.value as any;
-      let projectKey: string | null = null;
-      try {
-        const body = JSON.parse(prepared.content?.find((item: any) => item.type === "text")?.text || "{}");
-        projectKey = body.routingContext?.projectKey || null;
-      } catch {}
+      const projectKey: string | null = learnBody?.routingContext?.projectKey || null;
       const scopes = preflightPreparationScopes(args, projectKey);
       learnGateCache.markPrepared(user.id, activityId, scopes);
       if (activity?.reliableIdentity) {
@@ -857,6 +862,7 @@ async function instrumentTool<T>(
         ok: outcome.ok,
         durationMs: Date.now() - startedAtMs,
         learnChange: outcome.learnChange,
+        monitorMetadata: learnMonitorMetadata(tool, learnBody),
       }, executionCtx);
     }
 
@@ -974,12 +980,12 @@ async function authenticateUser(request: Request, env: Env): Promise<AuthUser | 
   return (await authenticateUserResult(request, env)).user;
 }
 
-async function authenticateAgent(request: Request, env: Env, agentId: string): Promise<boolean> {
+async function authenticateAgent(request: Request, env: Env, agentId: string): Promise<{ownerUserId: string | null} | null> {
   const token = bearerToken(request);
-  if (!token) return false;
+  if (!token) return null;
   const tokenHash = await hashToken(token);
-  const { response } = await registryJson(env, "/auth/agent", { tokenHash, agentId });
-  return response.ok;
+  const { response, data } = await registryJson<{agent?: {ownerUserId?: string | null}}>(env, "/auth/agent", { tokenHash, agentId });
+  return response.ok ? {ownerUserId: monitorAccountId(data?.agent?.ownerUserId)} : null;
 }
 
 async function resolveAgent(
@@ -2551,10 +2557,14 @@ export default {
       if (request.method !== "GET") return error(405, "method_not_allowed");
       const agentId = url.searchParams.get("agentId");
       if (!agentId) return error(400, "agent_id_required");
-      if (!(await authenticateAgent(request, env, agentId))) return error(401, "unauthorized");
-
+      const authorizedAgent = await authenticateAgent(request, env, agentId);
+      if (!authorizedAgent) return error(401, "unauthorized");
+      // Only authenticated registry ownership crosses this internal boundary.
+      const headers = new Headers(request.headers);
+      headers.delete("x-relay-agent-owner");
+      if (authorizedAgent.ownerUserId) headers.set("x-relay-agent-owner", authorizedAgent.ownerUserId);
       const stub = env.RELAY.get(env.RELAY.idFromName(agentId));
-      return stub.fetch(request);
+      return stub.fetch(new Request(request, {headers}));
     }
 
     if (path === "/mcp") {

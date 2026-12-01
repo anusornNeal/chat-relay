@@ -63,6 +63,7 @@ fn open(quit: bool) {
             let _ = slint::invoke_from_event_loop(|| with_app(|a| a.drop_closed()));
             CloseRequestResponse::HideWindow
         });
+        app.restore_layout(&w);
         w.set_confirm_quit(quit);
         if w.show().is_err() {
             return;

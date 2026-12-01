@@ -1,6 +1,6 @@
 use crate::{transport, RelayWindow, Row};
 use serde_json::{json, Value};
-use slint::{Color, Model, ModelRc, SharedString, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -71,7 +71,9 @@ fn job_label(job: &Value) -> &str {
 }
 fn tone(status: &str) -> Color {
     let (r, g, b) = match status {
-        "active" | "running" | "connected" | "completed" | "passed" | "pass" => (131, 198, 163),
+        "working" | "running" => (155, 179, 237),
+        "connected" | "completed" | "passed" | "pass" => (131, 198, 163),
+        "issue" => (233, 156, 165),
         "failed" | "fail" | "outcome-unknown" | "denied" => (233, 156, 165),
         "blocked" | "connecting" | "disconnected" | "cancel-requested" => (223, 187, 141),
         _ => (138, 146, 161),
@@ -229,15 +231,130 @@ fn activity_metrics(event: &Value, elapsed: u64) -> String {
     if event["status"] == "running" {
         return event["elapsedMs"]
             .as_u64()
-            .map(|ms| {
-                format!(
-                    "{} · Running",
-                    duration_label(&json!(ms.saturating_add(elapsed).min(86400000)))
-                )
-            })
+            .map(|ms| duration_label(&json!(ms.saturating_add(elapsed).min(86400000))))
             .unwrap_or_else(|| "Running…".into());
     }
     duration_label(&event["durationMs"])
+}
+// Group only adjacent, successful output reads of the same known job and
+// conversation. Keep failures, cancelled calls and calls with detail separate.
+fn poll_key(event: &Value) -> Option<&str> {
+    let key = text(event, "pollKey");
+    (!key.is_empty()
+        && matches!(
+            text(event, "action"),
+            "terminal.read" | "terminal.read.compact" | "full.job.read"
+        )
+        && event["ok"] == true
+        && !matches!(text(event, "status"), "running" | "cancelled" | "failed")
+        && text(event, "error").is_empty()
+        && event["hasDetails"] != true)
+        .then_some(key)
+}
+fn activity_runs(events: &[Value]) -> Vec<(usize, usize)> {
+    let mut end = events.len();
+    let floor = end.saturating_sub(100);
+    let mut runs = Vec::new();
+    while end > floor {
+        let mut start = end - 1;
+        let newest = &events[start];
+        if let Some(key) = poll_key(newest) {
+            while start > floor {
+                let previous = &events[start - 1];
+                if poll_key(previous) != Some(key)
+                    || previous["taskSessionId"] != newest["taskSessionId"]
+                    || previous["project"] != newest["project"]
+                {
+                    break;
+                }
+                start -= 1;
+            }
+        }
+        runs.push((start, end));
+        end = start;
+    }
+    runs
+}
+fn poll_group_id(event: &Value, index: usize) -> String {
+    format!("poll-group:{}", activity_id(event, index))
+}
+fn row_height(row: &Row) -> f32 {
+    match row.kind.as_str() {
+        "activity" => {
+            if row.subtitle.is_empty() && row.added.is_empty() && row.removed.is_empty() {
+                32.0
+            } else {
+                44.0
+            }
+        }
+        "meta" => 28.0,
+        "file" | "session" => 42.0,
+        "advanced" => 30.0,
+        "diff-add" | "diff-del" | "diff-context" | "diff-hunk" => 23.0,
+        _ => {
+            if row.icon.is_empty() {
+                56.0
+            } else {
+                47.0
+            }
+        }
+    }
+}
+// Anchor the first visible retained row instead of trusting an absolute
+// offset after inserting new calls at the beginning of a live list.
+fn anchored_scroll(old: &ModelRc<Row>, new: &[Row], scroll_y: f32) -> f32 {
+    if !scroll_y.is_finite() || scroll_y > -8.0 {
+        return 0.0;
+    }
+    let top = -scroll_y;
+    let mut offset = 0.0;
+    for row in old.iter() {
+        let height = row_height(&row);
+        if offset + height > top {
+            if let Some(index) = new.iter().position(|item| item.id == row.id) {
+                let prefix: f32 = new[..index].iter().map(row_height).sum();
+                let intra = (top - offset).max(0.0).min(row_height(&new[index]) - 1.0);
+                return -(prefix + intra);
+            }
+        }
+        offset += height;
+    }
+    0.0
+}
+fn session_display(s: &Value) -> Row {
+    let name = text(s, "title");
+    let project = text(s, "project");
+    let live = text(s, "liveStatus");
+    let status = text(s, "status");
+    let (caption, color) = if live == "working" {
+        ("Working", "working")
+    } else if matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "blocked" | "ready-for-review"
+    ) {
+        (label(status), status)
+    } else {
+        match live {
+            "issue" => ("Issue", "issue"),
+            "idle" => ("Idle", "idle"),
+            _ => ("No activity", "idle"),
+        }
+    };
+    let title = if !project.is_empty() {
+        project
+    } else if !name.is_empty() {
+        name
+    } else {
+        "Untitled session"
+    };
+    let subtitle = if !name.is_empty() && name != title {
+        name.to_owned()
+    } else {
+        text(s, "lastActivityTime").to_owned()
+    };
+    let mut item = row(text(s, "taskSessionId"), title, &subtitle, caption, color);
+    item.kind = "session".into();
+    item
 }
 fn activity_status(event: &Value) -> &str {
     if event["status"] == "cancelled" {
@@ -527,6 +644,9 @@ pub struct App {
     diff_path: Option<String>,
     pending_diff: Option<String>,
     inspector_id: Option<String>,
+    poll_group: Option<String>,
+    scroll_scope: RefCell<String>,
+    saved_layout: Option<(slint::PhysicalSize, f32)>,
     inline_data: Value,
     inline_file: Option<String>,
     inline_diff: Value,
@@ -572,6 +692,9 @@ impl App {
             diff_path: None,
             pending_diff: None,
             inspector_id: None,
+            poll_group: None,
+            scroll_scope: RefCell::new(String::new()),
+            saved_layout: None,
             inline_data: Value::Null,
             inline_file: None,
             inline_diff: Value::Null,
@@ -642,6 +765,8 @@ impl App {
         jobs
     }
     fn clear_content(&mut self) {
+        self.poll_group = None;
+        self.scroll_scope.get_mut().clear();
         self.changes = Value::Null;
         self.diff.clear();
         self.diff_path = None;
@@ -705,7 +830,16 @@ impl App {
                 .map(|id| (self.scope.clone(), id.clone(), self.tab));
         }
     }
+    pub fn restore_layout(&self, window: &RelayWindow) {
+        if let Some((size, ratio)) = self.saved_layout {
+            window.window().set_size(size);
+            window.set_split_ratio(ratio);
+        }
+    }
     pub fn close(&mut self) {
+        if let Some(w) = &self.window {
+            self.saved_layout = Some((w.window().size(), w.get_split_ratio()));
+        }
         self.remember();
         self.closed = true;
         self.cancel();
@@ -826,6 +960,7 @@ impl App {
         }
         self.cancel();
         self.tab = tab;
+        self.poll_group = None;
         self.clear_editor();
         self.clear_details();
         self.diff_path = None;
@@ -1036,6 +1171,19 @@ impl App {
                     }
                 }
             }
+        } else if self.tab == 0 && id.starts_with("poll-group:") {
+            let exists = activity_runs(self.events())
+                .into_iter()
+                .any(|(start, end)| {
+                    end - start > 1 && poll_group_id(&self.events()[start], start) == id
+                });
+            if exists {
+                self.poll_group = if self.poll_group.as_deref() == Some(id) {
+                    None
+                } else {
+                    Some(id.into())
+                };
+            }
         } else if self.tab == 0 && id.starts_with("inline-file:") {
             let file_id = &id["inline-file:".len()..];
             if array(&self.inline_data["files"])
@@ -1214,7 +1362,12 @@ impl App {
                         }
                         .into();
                         self.notice = if authorized {
-                            String::new()
+                            match self.connection.as_str() {
+                                "Relay offline" | "Reconnecting" => {
+                                    "Showing local activity while the relay reconnects.".into()
+                                }
+                                _ => String::new(),
+                            }
                         } else {
                             "Session access unavailable. Displayed data was cleared.".into()
                         };
@@ -1339,6 +1492,39 @@ impl App {
         }
     }
     fn append_inline_activity(&self, event: &Value, rows: &mut Vec<Row>, _elapsed: u64) {
+        if let Some(learn) = self.inline_data.get("learn") {
+            let items = array(&learn["items"]);
+            for (index, item) in items.iter().take(8).enumerate() {
+                let name = text(item, "key");
+                let scope = match text(item, "scope") {
+                    "global" => "Global",
+                    "project" => "Project",
+                    "agent" => "Agent",
+                    _ => continue,
+                };
+                rows.push(passive(
+                    &format!("learn-item:{index}"),
+                    name,
+                    scope,
+                    "",
+                    "meta",
+                ));
+            }
+            let omitted = learn["retrieved"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(items.len() as u64);
+            if omitted > 0 {
+                rows.push(passive(
+                    "learn-omitted",
+                    &format!("{omitted} more memories"),
+                    "",
+                    "",
+                    "meta",
+                ));
+            }
+            return;
+        }
         let status = activity_status(event);
         let files = array(&self.inline_data["files"]);
         let mut summary = label(status).to_owned();
@@ -1508,11 +1694,12 @@ impl App {
                 .unwrap_or("");
             ("Call diff", path, self.inline_diff.clone())
         } else {
-            (
-                "Session changes",
-                id,
-                json!({"state":"ready","text":self.diff}),
-            )
+            ("Session changes", id, {
+                let file = array(&self.changes["files"])
+                    .iter()
+                    .find(|f| f["path"] == id);
+                json!({"state":"ready","text":self.diff,"additions":file.and_then(|f| f["additions"].as_u64()),"deletions":file.and_then(|f| f["deletions"].as_u64())})
+            })
         };
         let file_data = if self.tab == 0 {
             &self.editor_files
@@ -1532,7 +1719,11 @@ impl App {
         }
         *cache = Some((identity, path.to_owned(), body.clone(), file_data.clone()));
         w.set_editor_title(path.into());
-        w.set_editor_source(source.into());
+        let stats = match (body["additions"].as_u64(), body["deletions"].as_u64()) {
+            (Some(a), Some(d)) => format!("{source} · +{a} −{d}"),
+            _ => source.to_owned(),
+        };
+        w.set_editor_source(stats.into());
         w.set_editor_selected(id.into());
         let files = array(file_data);
         let rows = files
@@ -1585,6 +1776,80 @@ impl App {
             self.row(id);
         }
     }
+    fn timeline_row(&self, event: &Value, index: usize, elapsed: u64) -> Row {
+        let base_title = activity_title(event);
+        let status = activity_status(event);
+        let title = if status == "failed" && !base_title.to_lowercase().contains("failed") {
+            format!("{base_title} failed")
+        } else {
+            base_title.to_owned()
+        };
+        let id = activity_id(event, index);
+        let mut item = row(
+            &id,
+            &title,
+            &activity_detail(event),
+            text(event, "time"),
+            status,
+        );
+        item.kind = "activity".into();
+        item.icon = activity_icon(event).into();
+        item.metrics = activity_metrics(event, elapsed).into();
+        item.expandable = can_expand(event);
+        item.interactive = item.expandable;
+        item.expanded = item.expandable && self.inspector_id.as_deref() == Some(&id);
+        if let (Some(add), Some(remove)) =
+            (event["additions"].as_u64(), event["deletions"].as_u64())
+        {
+            item.added = format!("+{add}").into();
+            item.removed = format!("−{remove}").into();
+        }
+        item
+    }
+    fn timeline_rows(&self, elapsed: u64) -> Vec<Row> {
+        let events = self.events();
+        let mut rows = Vec::new();
+        for (start, end) in activity_runs(events) {
+            let event = &events[end - 1];
+            if self.issues_only && event["ok"] != false {
+                continue;
+            }
+            if end - start > 1 {
+                let id = poll_group_id(&events[start], start);
+                let mut item = self.timeline_row(event, end - 1, elapsed);
+                item.id = id.as_str().into();
+                item.title = format!("{} ×{}", activity_title(event), end - start).into();
+                item.metrics = events[start..end]
+                    .iter()
+                    .try_fold(0u64, |sum, e| {
+                        e["durationMs"].as_u64().map(|n| sum.saturating_add(n))
+                    })
+                    .map(|ms| duration_label(&json!(ms)))
+                    .unwrap_or_default()
+                    .into();
+                item.interactive = true;
+                item.expandable = true;
+                item.expanded = self.poll_group.as_deref() == Some(id.as_str());
+                let expanded = item.expanded;
+                rows.push(item);
+                if expanded {
+                    for index in (start..end).rev() {
+                        let mut item = self.timeline_row(&events[index], index, elapsed);
+                        item.depth = 1;
+                        rows.push(item);
+                    }
+                }
+            } else {
+                let item = self.timeline_row(event, end - 1, elapsed);
+                let expanded = item.expanded;
+                rows.push(item);
+                if expanded {
+                    self.append_inline_activity(event, &mut rows, elapsed);
+                }
+            }
+        }
+        rows
+    }
     pub fn render(&self) {
         if !self.visible() {
             return;
@@ -1598,18 +1863,20 @@ impl App {
             .find(|s| s["taskSessionId"] == selected)
             .unwrap_or(d);
         let s = if d.is_null() { session } else { d };
-        let heading = if selected.is_empty() {
-            "Overview"
-        } else if text(s, "title").is_empty() {
-            "Loading session…"
+        let session_view = session_display(if session.is_null() { s } else { session });
+        w.set_heading(if selected.is_empty() {
+            "Overview".into()
+        } else if s.is_null() {
+            "Loading session…".into()
         } else {
-            text(s, "title")
-        };
-        w.set_heading(heading.into());
+            session_view.title.clone()
+        });
         w.set_metadata(if selected.is_empty() {
             text(&self.snapshot["monitor"], "agentName").into()
+        } else if session_view.subtitle.is_empty() {
+            session_view.trailing.clone()
         } else {
-            format!("{} · {}", text(s, "project"), label(text(s, "status"))).into()
+            format!("{} · {}", session_view.subtitle, session_view.trailing).into()
         });
         w.set_selected_id(selected.into());
         w.set_selected_row(
@@ -1624,6 +1891,30 @@ impl App {
         w.set_calls(metric(monitor, "calls").into());
         w.set_active_calls(metric(monitor, "active").into());
         w.set_errors(metric(monitor, "errors").into());
+        let mut running = self
+            .events()
+            .iter()
+            .rev()
+            .filter(|e| e["status"] == "running");
+        if let Some(event) = running.next() {
+            let more = running.count();
+            let title = if more > 0 {
+                format!("{} · {} active", activity_title(event), more + 1)
+            } else {
+                activity_title(event).to_owned()
+            };
+            w.set_running_title(title.into());
+            let elapsed = self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            w.set_running_metrics(activity_metrics(event, elapsed).into());
+        } else {
+            let active = monitor["active"].as_u64().unwrap_or(0);
+            w.set_running_title(if selected.is_empty() && active > 0 {
+                format!("{active} active calls").into()
+            } else {
+                SharedString::default()
+            });
+            w.set_running_metrics(SharedString::default());
+        }
         w.set_tab(self.tab);
         w.set_issues_only(self.issues_only);
         w.set_connection(self.connection.as_str().into());
@@ -1644,19 +1935,7 @@ impl App {
             .iter()
             .take(100)
             .filter(|s| transport::valid_id(text(s, "taskSessionId")))
-            .map(|s| {
-                row(
-                    text(s, "taskSessionId"),
-                    if text(s, "title").is_empty() {
-                        "Untitled session"
-                    } else {
-                        text(s, "title")
-                    },
-                    text(s, "project"),
-                    label(text(s, "status")),
-                    text(s, "status"),
-                )
-            })
+            .map(session_display)
             .collect::<Vec<_>>();
         if !update_rows(&w.get_sessions(), &sessions) {
             w.set_sessions(model(sessions));
@@ -1664,33 +1943,8 @@ impl App {
         let mut rows = vec![];
         let mut caption = String::new();
         if self.tab == 0 {
-            for (index, e) in self.events().iter().enumerate().rev().take(100) {
-                let base_title = activity_title(e);
-                let status = activity_status(e);
-                let title = if status == "failed" && !base_title.to_lowercase().contains("failed") {
-                    format!("{base_title} failed")
-                } else {
-                    base_title.to_owned()
-                };
-                let detail = activity_detail(e);
-                if !self.issues_only || e["ok"] == false {
-                    let id = activity_id(e, index);
-                    let mut item = row(&id, &title, &detail, text(e, "time"), status);
-                    item.kind = "activity".into();
-                    item.icon = activity_icon(e).into();
-                    let elapsed =
-                        self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                    item.metrics = activity_metrics(e, elapsed).into();
-                    item.expandable = can_expand(e);
-                    item.interactive = item.expandable;
-                    item.expanded = item.expandable && self.inspector_id.as_deref() == Some(&id);
-                    let expanded = item.expanded;
-                    rows.push(item);
-                    if expanded {
-                        self.append_inline_activity(e, &mut rows, elapsed);
-                    }
-                }
-            }
+            let elapsed = self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            rows = self.timeline_rows(elapsed);
             if rows.is_empty() {
                 caption = if self.busy {
                     "Loading activity…"
@@ -1781,9 +2035,23 @@ impl App {
             }
             caption.push_str("Some details are not shown");
         }
-        if !update_rows(&w.get_rows(), &rows) {
+        let view = format!("{}:{}:{}", selected, self.tab, self.issues_only);
+        let mut previous_view = self.scroll_scope.borrow_mut();
+        let old = w.get_rows();
+        let changed = !same_rows(&old, &rows);
+        let reset = *previous_view != view;
+        let y = if reset || self.tab != 0 {
+            0.0
+        } else {
+            anchored_scroll(&old, &rows, w.get_activity_y())
+        };
+        if changed && !update_rows(&old, &rows) {
             w.set_rows(model(rows));
         }
+        if reset || (changed && self.tab == 0) {
+            w.set_activity_y(y);
+        }
+        *previous_view = view;
         w.set_panel_caption(caption.into());
         self.render_editor(w);
         w.set_content(if self.tab == 2 {
@@ -1830,6 +2098,68 @@ mod tests {
         assert!(a.inspector_id.is_none());
     }
     #[test]
+    fn polling_groups_only_adjacent_successful_calls_of_the_same_job() {
+        let mut a = app();
+        a.snapshot = json!({"monitor":{"activity":[
+            {"requestId":"a","action":"terminal.read","pollKey":"job-a","ok":true,"durationMs":20},
+            {"requestId":"b","action":"terminal.read.compact","pollKey":"job-a","ok":true,"durationMs":30},
+            {"requestId":"c","action":"terminal.read","pollKey":"job-a","ok":false,"status":"failed"},
+            {"requestId":"d","action":"terminal.read","pollKey":"job-a","ok":true,"durationMs":40},
+            {"requestId":"e","action":"terminal.read","pollKey":"job-b","ok":true,"durationMs":50}
+        ]}});
+        let rows = a.timeline_rows(0);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3].id.as_str(), "poll-group:a");
+        assert_eq!(rows[3].metrics.as_str(), "50 ms");
+        assert!(rows[2].failed);
+        a.row("poll-group:a");
+        let rows = a.timeline_rows(0);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[4].id.as_str(), "b");
+        assert_eq!(rows[5].id.as_str(), "a");
+        a.issues_only = true;
+        assert_eq!(a.timeline_rows(0).len(), 1);
+    }
+    #[test]
+    fn scroll_anchor_tracks_retained_row_and_offset() {
+        let mut one = row("one", "one", "", "", "");
+        one.kind = "activity".into();
+        let mut two = one.clone();
+        two.id = "two".into();
+        let mut three = one.clone();
+        three.id = "three".into();
+        let old = model(vec![one.clone(), two.clone()]);
+        let new = vec![three, one, two];
+        assert_eq!(anchored_scroll(&old, &new, -37.0), -69.0);
+        assert_eq!(anchored_scroll(&old, &new, 0.0), 0.0);
+    }
+    #[test]
+    fn session_status_uses_observed_activity_without_inventing_completion() {
+        let idle = session_display(
+            &json!({"taskSessionId":"s","title":"Chat deadbeef","project":"relay","status":"active","liveStatus":"idle"}),
+        );
+        assert_eq!(idle.title.as_str(), "relay");
+        assert_eq!(idle.trailing.as_str(), "Idle");
+        let running = session_display(
+            &json!({"taskSessionId":"s","title":"Chat deadbeef","status":"active","liveStatus":"working"}),
+        );
+        assert_eq!(running.trailing.as_str(), "Working");
+        let unknown = session_display(
+            &json!({"taskSessionId":"s","title":"Chat deadbeef","status":"active"}),
+        );
+        assert_eq!(unknown.trailing.as_str(), "No activity");
+    }
+    #[test]
+    fn learn_inline_details_display_only_bounded_metadata() {
+        let mut a = app();
+        a.inline_data = json!({"learn":{"retrieved":3,"items":[{"key":"coding-style","scope":"global","kind":"coding_style"}]}});
+        let mut rows = vec![];
+        a.append_inline_activity(&json!({"ok":true,"hasDetails":true}), &mut rows, 0);
+        assert_eq!(rows[0].title.as_str(), "coding-style");
+        assert_eq!(rows[0].trailing.as_str(), "Global");
+        assert_eq!(rows[1].title.as_str(), "2 more memories");
+    }
+    #[test]
     fn changes_click_queues_during_refresh_and_same_click_collapses() {
         let mut a = app();
         a.selected = Some("s".into());
@@ -1867,7 +2197,7 @@ mod tests {
         assert_eq!(activity_metrics(&e, 0), "42 ms");
         assert_eq!(
             activity_metrics(&json!({"status":"running","elapsedMs":1000}), 500),
-            "1.5 s · Running"
+            "1.5 s"
         );
         assert_eq!(activity_detail(&e), "sample · full workspace unavailable");
         assert_eq!(activity_metrics(&json!({}), 0), "");

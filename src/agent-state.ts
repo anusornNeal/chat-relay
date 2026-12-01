@@ -1,4 +1,5 @@
 export type AgentSocketAttachment = {
+  ownerUserId?: string;
   connectionGeneration?: number;
   connectedAt?: number;
   lastSeenAt?: number;

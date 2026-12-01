@@ -1,4 +1,5 @@
 import WebSocket from "ws";
+import {createHash} from "node:crypto";
 import { DesktopManager, createDesktopPlatformAdapter } from "./desktop-manager.mjs";
 import { FileManager } from "./file-manager.mjs";
 import { LocalUsageHistory, usageFileForAgent } from "./local-usage.mjs";
@@ -581,7 +582,12 @@ function connect() {
     if (message?.control === "learn_activity") {
       const activity = message.activity && typeof message.activity === "object" ? message.activity : null;
       const change = message.change && typeof message.change === "object" ? message.change : null;
+      if(monitorEnabled&&activity?.accountId&&activity.accountId!==monitorAccountId)return;
+      const learnContext=monitorEnabled&&activity?.accountId===monitorAccountId&&activity.activityId?{accountId:activity.accountId,activityId:activity.activityId}:null;
+      const learnSessionId=learnContext?automaticSessions?.lookup(learnContext):null;
       emitUi("learn", {
+        ...(learnContext?{monitorConversationId:learnContext.activityId}:{}),
+        ...(learnSessionId?{monitorTaskSessionId:learnSessionId}:{}),
         ...(activity ? { activity } : {}),
         ...(change ? { change } : {}),
       });
@@ -608,16 +614,23 @@ function connect() {
     const ownedFull=action==="full.invoke"&&monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId&&message.payload?.principal?.agentId===agentId;
     const autoContext=automaticSessions&&action!=="full.invoke"&&message.autoSession&&(!monitorEnabled||message.autoSession.accountId===monitorAccountId)?message.autoSession:null;
     const autoSessionId=autoContext?automaticSessions.lookup(autoContext):null;
+    const pollTarget=ownedFull&&message.payload.operation==="full.job.read"?message.payload.input?.jobId:action==="terminal.read"||action==="terminal.read.compact"?message.payload.sessionId:null;
+    const pollOwner=ownedFull?[message.payload.principal.accountId,message.payload.input?.taskSessionId]:autoContext?[autoContext.accountId,autoContext.activityId]:null;
+    const monitorPollKey=monitorEnabled&&pollOwner&&typeof pollTarget==="string"&&pollTarget.length>0&&pollTarget.length<=256?createHash("sha256").update(JSON.stringify([pollOwner,pollTarget])).digest("hex").slice(0,24):null;
     const capture=monitorEnabled&&(action!=="full.invoke"||ownedFull)?captureActivityFor(message.payload):null;
     const captured=result=>{try{return finishActivityCapture(capture,message.payload,result);}catch{return null;}};
     emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes,
+      ...(monitorPollKey?{monitorPollKey}:{}),
       ...(monitorEnabled&&(action!=="full.invoke"||ownedFull)?describeLocalSearch(message.payload):{}),
       ...(ownedFull?{monitorAction:message.payload.operation,monitorOperation:describeFullMonitorActivity(message.payload.operation,message.payload.input),monitorTaskSessionId:message.payload.input?.taskSessionId}:autoSessionId?{monitorTaskSessionId:autoSessionId}:{}) });
     // Automatic attribution never changes the legacy command, its authority,
     // or its workspace. One local ensure is shared by concurrent first calls.
     if(autoContext&&!autoSessionId){
       void automaticSessions.resolve(autoContext).then(id=>{
-        if(id&&monitorActivity?.bindSession(message.requestId,id))fullRuntime?.monitorChanged();
+        if(!id||!monitorActivity)return;
+        const callBound=monitorActivity.bindSession(message.requestId,id);
+        const learnBound=monitorActivity.bindConversation(autoContext.activityId,id);
+        if(callBound||learnBound)fullRuntime?.monitorChanged();
       }).catch(()=>{});
     }
     fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);

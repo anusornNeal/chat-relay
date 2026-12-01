@@ -57,3 +57,41 @@ test("export activity names the safe file instead of a missing path placeholder"
   for(const [requestId,detail] of [["a","captures/emulator.png"],["b",""],["c",".env"]])monitor.accept("tool:start",{requestId,action:"fs.artifact",detail});
   assert.deepEqual(monitor.snapshot().activity.map(row=>row.operation),["Export emulator.png","Export file","Export file"]);
 });
+
+import {learnMonitorMetadata,normalizeLearnMonitorMetadata} from "../../packages/full-contracts/monitor-metadata.mjs";
+test("Learn projection retains bounded names and scope, never memory content or receipt",()=>{
+  const items=Array.from({length:12},(_,i)=>({key:"rule-"+i,scope:"global",kind:"workflow",content:"private memory content",id:"private-id"}));
+  items[2].key="ghp_fake_secret";
+  const projected=learnMonitorMetadata("learn_prepare",{preparedContext:{items},usageReceiptId:"private-receipt"});
+  assert.equal(projected.retrieved,12);
+  assert.equal(projected.items.length,7);
+  assert.ok(!JSON.stringify(projected).includes("private"));
+  assert.ok(!JSON.stringify(projected).includes("ghp_"));
+  assert.deepEqual(learnMonitorMetadata("learn_usage_report",{evaluated:3,applied:2,verified:1}),{evaluated:3,applied:2,verified:1});
+  assert.equal(normalizeLearnMonitorMetadata({evaluated:1,applied:2,verified:0}),null);
+});
+test("Learn rows bind only to the matching reliable conversation and expire with the FIFO",()=>{
+  const monitor=createMonitorActivity();
+  const a="act_"+"a".repeat(20),b="act_"+"b".repeat(20);
+  for(const conversation of [a,b])monitor.accept("learn",{monitorConversationId:conversation,activity:{tool:"learn_prepare",ok:true,metadata:{retrieved:1,items:[{key:"rule",scope:"global",kind:"workflow",content:"do not retain"}]}}});
+  assert.equal(monitor.bindConversation(a,"task-a"),true);
+  assert.equal(monitor.bindConversation(a,"task-b"),false);
+  const rows=monitor.snapshot().activity;
+  assert.equal(rows[0].taskSessionId,"task-a");assert.equal(rows[1].taskSessionId,null);
+  assert.equal(rows[0].operation,"Load 1 Learn memory");
+  assert.ok(!JSON.stringify(rows).includes(a));
+  const detail=monitor.detail(rows[0].requestId);
+  assert.deepEqual(detail.learn.items,[{key:"rule",scope:"global",kind:"workflow"}]);
+  for(let i=0;i<100;i++){monitor.accept("tool:start",{requestId:"e"+i,action:"ping"});monitor.accept("tool:end",{requestId:"e"+i,ok:true});}
+  assert.equal(monitor.detail(rows[0].requestId).available,false);
+});
+test("exact inexpensive change totals and failed command outcome are projected",()=>{
+  const monitor=createMonitorActivity();
+  monitor.accept("tool:start",{requestId:"edit",action:"fs.write"});
+  monitor.accept("tool:end",{requestId:"edit",ok:true,activityDetails:{files:[{kind:"modified",outcome:"completed",pair:{before:"old\n",after:"new\nmore\n"}}],omitted:0}});
+  monitor.accept("tool:start",{requestId:"poll",action:"terminal.read",monitorPollKey:"a".repeat(24)});
+  monitor.accept("tool:end",{requestId:"poll",ok:true,activityDetails:{files:[],omitted:0,exitCode:1}});
+  const {activity,errors}=monitor.snapshot();
+  assert.deepEqual([activity[0].additions,activity[0].deletions],[2,1]);
+  assert.equal(activity[1].ok,false);assert.equal(activity[1].status,"failed");assert.equal(errors,1);
+});

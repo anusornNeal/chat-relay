@@ -10,7 +10,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 // Cloudflare deployment, account credentials or external MCP catalog sync.
 const bundle = await build({
   stdin: {
-    contents: 'export { createMcpServer } from "./src/worker-app"; export { Learning } from "./src/learning";',
+    contents: 'export { createMcpServer, default as worker } from "./src/worker-app"; export { Learning, Relay } from "./src/index";',
     resolveDir: process.cwd(),
     sourcefile: "learn-usage-mcp-entry.ts",
   },
@@ -27,11 +27,11 @@ const bundle = await build({
 });
 const directory = mkdtempSync(join(process.cwd(), ".learn-usage-mcp-test-"));
 let createMcpServer;
-let Learning;
+let Learning, Relay, worker;
 try {
   const entrypoint = join(directory, "bundle.mjs");
   writeFileSync(entrypoint, bundle.outputFiles[0].text);
-  ({ createMcpServer, Learning } = await import(pathToFileURL(entrypoint).href));
+  ({ createMcpServer, Learning, Relay, worker } = await import(pathToFileURL(entrypoint).href));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
@@ -78,6 +78,50 @@ const env = {
   USAGE_RECORD_DAILY_BUDGET: 0,
 };
 const user = { id: "user-learn-test", email: "test@example.com", admin: false };
+// Exercise the real Worker/Relay control path with a fake, account-bound
+// agent socket. No desktop process or production credentials are involved.
+const monitorEvents = [];
+const socket = {
+  deserializeAttachment: () => ({ connectionGeneration: 1, ownerUserId: user.id }),
+  send: raw => monitorEvents.push(JSON.parse(raw)),
+};
+const relay = new Relay({ storage: { sql: { exec() {} } }, getWebSockets: () => [socket] }, env);
+let forwardedOwner, registryOwner = user.id;
+env.RELAY = {
+  idFromName: name => name,
+  get: () => ({
+    fetch: request => {
+      if (new URL(request.url).pathname === "/agent") {
+        forwardedOwner = request.headers.get("x-relay-agent-owner");
+        return Promise.resolve(Response.json({ ok: true }));
+      }
+      return relay.fetch(request);
+    },
+  }),
+};
+env.REGISTRY = {
+  idFromName: name => name,
+  get: () => ({
+    fetch: request => {
+      assert.equal(new URL(request.url).pathname, "/auth/agent");
+      return Promise.resolve(Response.json({ ok: true, agent: { id: "fixture-agent", ownerUserId: registryOwner } }));
+    },
+  }),
+};
+const agentRequest = () => new Request("https://fixture.invalid/agent?agentId=fixture-agent", {
+  headers: { authorization: "Bearer fixture-agent-token", upgrade: "websocket", "x-relay-agent-owner": "spoofed-owner" },
+});
+assert.equal((await worker.fetch(agentRequest(), env, { waitUntil() {} })).status, 200);
+assert.equal(forwardedOwner, user.id, "authenticated registry owner replaces caller header");
+registryOwner = null;
+assert.equal((await worker.fetch(agentRequest(), env, { waitUntil() {} })).status, 200);
+assert.equal(forwardedOwner, null, "ownerless agent cannot supply its own owner");
+const control = activity => relay.fetch(new Request("https://relay.internal/control", {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ control: "learn_activity", activity }),
+}));
+assert.equal((await (await control({ tool: "learn_get", accountId: "another-account", ok: true, metadata: { retrieved: 1, items: [{ key: "other", scope: "global", kind: "workflow" }] } })).json()).delivered, false);
+assert.equal(monitorEvents.length, 0);
 const post = async (path, body) => {
   const response = await learning.fetch(new Request("https://learning.internal" + path, {
     method: "POST",
@@ -127,11 +171,17 @@ try {
 
   const prepared = parseTool(await client.callTool({
     name: "learn_prepare",
-    arguments: { query: "Verify machine paths before using them", limit: 8 },
+    arguments: { query: "Verify machine paths before using them", limit: 8, agentId: "fixture-agent" },
   }));
   assert.ok(prepared.usageReceiptId, "prepare returns a reportable receipt");
   assert.ok(prepared.preparedContext.items.some((item) => item.id === memory.id));
   assert.match(prepared.guidance, /learn_usage_report/);
+  const preparation = monitorEvents.find(e => e.activity?.tool === "learn_prepare");
+  assert.deepEqual(preparation?.activity.metadata, { retrieved: 1, items: [{ key: memory.key, scope: "global", kind: "workflow" }] });
+  assert.equal(preparation.activity.accountId, user.id);
+  assert.ok(!JSON.stringify(preparation).includes(memory.content));
+  assert.ok(!JSON.stringify(preparation).includes(memory.id));
+  assert.ok(!JSON.stringify(preparation).includes(prepared.usageReceiptId));
   assert.equal((await post("/profile", { limit: 10 })).items[0].usage.status, "unrated");
 
   const result = parseTool(await client.callTool({
@@ -144,6 +194,7 @@ try {
   }));
   assert.deepEqual([result.changed, result.evaluated, result.applied, result.verified],
     [true, 1, 1, 1]);
+  assert.deepEqual(monitorEvents.find(e => e.activity?.tool === "learn_usage_report")?.activity.metadata, { evaluated: 1, applied: 1, verified: 1 });
   const profile = (await post("/profile", { limit: 10 })).items[0].usage;
   assert.deepEqual([profile.retrieved, profile.evaluated, profile.applied, profile.verified],
     [1, 1, 1, 1]);

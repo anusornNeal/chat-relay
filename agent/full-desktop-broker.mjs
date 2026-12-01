@@ -98,7 +98,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,
       durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null,elapsedMs:Number.isFinite(row.elapsedMs)?Math.max(0,row.elapsedMs):null,
       requestBytes:Number.isSafeInteger(row.requestBytes)&&row.requestBytes>=0?row.requestBytes:null,responseBytes:Number.isSafeInteger(row.responseBytes)&&row.responseBytes>=0?row.responseBytes:null,
-      error:text(row.error,96),detail:redactPresentationText(row.detail,160),query:redactPresentationText(row.query,180),searchScope:redactPresentationText(row.searchScope,180)
+      error:text(row.error,96),detail:redactPresentationText(row.detail,160),query:redactPresentationText(row.query,180),searchScope:redactPresentationText(row.searchScope,180),
+      ...(typeof row.pollKey==="string"&&/^[a-f0-9]{24}$/.test(row.pollKey)?{pollKey:row.pollKey}:{}),
+      ...(Number.isSafeInteger(row.additions)&&row.additions>=0&&Number.isSafeInteger(row.deletions)&&row.deletions>=0?{additions:row.additions,deletions:row.deletions}:{})
     }))}:null;
     try{require(!signal?.aborted,"full_cancelled_before_start");if(!localMonitor)await refreshAuthority(false,signal);}
     catch(error){
@@ -114,10 +116,11 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const sessions=listed.items.map(safeSession);
     // Use only already available local display metadata, not another query.
     for(const session of sessions){
-      if(!session.project&&session.title.startsWith("Chat ")){
-        const recent=monitor?.activity?.findLast(row=>row.taskSessionId===session.taskSessionId&&row.project);
-        if(recent)session.project=recent.project;
-      }
+      const recent=monitor?.activity?.filter(row=>row.taskSessionId===session.taskSessionId)??[];
+      const last=recent.at(-1),project=recent.findLast(row=>row.project)?.project;
+      if(!session.project&&project)session.project=project;
+      session.lastActivityTime=last?.time??"";
+      session.liveStatus=recent.some(row=>row.status==="running")?"working":last?.ok===false?"issue":last?"idle":"unobserved";
     }
     let detail=null,selectedUnavailable=false;
     if(input.selectedId){

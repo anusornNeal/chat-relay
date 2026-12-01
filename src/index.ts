@@ -7,6 +7,7 @@ import { Learning } from "./learning";
 import { AGENT_PROTOCOL_VERSION, agentConnectionGeneration, agentLiveness, appendAgentConnectionEvent, emptyAgentDiagnostics, isAuthoritativeAgentSocket, nextAgentConnectionGeneration, normalizeAgentHealth, normalizeAgentHello, normalizeAgentLifecycle, normalizeAgentText, readAgentAttachment, recordAgentProcessEpoch, selectLatestAgentSocket, writeAgentAttachment, type AgentConnectionEventType, type AgentDiagnostics, type AgentSocketAttachment } from "./agent-state";
 import workerApp, { publishDashboard } from "./worker-app";
 import { MAX_BYTES, error, hasPayload } from "./http-utils";
+import { monitorAccountId, monitorActivityId, normalizeLearnMonitorMetadata } from "../packages/full-contracts/monitor-metadata.mjs";
 import { validAutomaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { relayResultHeaders } from "./relay-result";
 import type { Env } from "./env";
@@ -140,13 +141,19 @@ export class Relay extends DurableObject {
       }
 
       const agent = this.resolveAgent();
-      if (!agent) return Response.json({ ok: true, delivered: false });
+      const accountId = monitorAccountId(activity.accountId);
+      if (!agent || !accountId || readAgentAttachment(agent).ownerUserId !== accountId) return Response.json({ ok: true, delivered: false });
+      const metadata = normalizeLearnMonitorMetadata(activity.metadata);
+      const conversation = monitorActivityId(activity.activityId);
       try {
         agent.send(JSON.stringify({
           control: "learn_activity",
           activity: {
             eventId: normalizeAgentText(activity.eventId, 160) || "learn-call-" + crypto.randomUUID(),
             tool,
+            accountId,
+            ...(conversation ? {activityId: conversation} : {}),
+            ...(metadata ? { metadata } : {}),
             ok: activity.ok,
             durationMs,
             at: normalizeAgentText(activity.at, 64) || new Date().toISOString(),
@@ -174,7 +181,8 @@ export class Relay extends DurableObject {
     if (!type || !memoryId || !key || !summary) return error(400, "invalid_learn_activity");
 
     const agent = this.resolveAgent();
-    if (!agent) return Response.json({ ok: true, delivered: false });
+    const accountId = monitorAccountId(body.accountId);
+    if (!agent || !accountId || readAgentAttachment(agent).ownerUserId !== accountId) return Response.json({ ok: true, delivered: false });
     try {
       agent.send(JSON.stringify({
         control: "learn_activity",
@@ -459,7 +467,8 @@ export class Relay extends DurableObject {
 
     this.ctx.acceptWebSocket(server);
     const connectedAt = Date.now();
-    writeAgentAttachment(server, { connectionGeneration, connectedAt, lastSeenAt: connectedAt, heartbeatEnabled: false });
+    const ownerUserId = monitorAccountId(request.headers.get("x-relay-agent-owner"));
+    writeAgentAttachment(server, { connectionGeneration, connectedAt, lastSeenAt: connectedAt, heartbeatEnabled: false, ...(ownerUserId ? {ownerUserId} : {}) });
     this.agent = server;
     if (existingAgent) {
       try { existingAgent.close(1000, "replaced"); } catch {}

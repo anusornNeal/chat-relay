@@ -52,7 +52,8 @@ try{
  child=spawn(binary,[],{stdio:"ignore",windowsHide:false,env:{...process.env,RELAY_FULL_PRESENTATION_ENDPOINT:endpoint.bootstrap.endpoint,RELAY_FULL_PRESENTATION_TOKEN:endpoint.bootstrap.token,RELAY_FULL_PRESENTATION_EPOCH:epoch}});
  child.once("exit",()=>closed=true);child.once("error",()=>closed=true);
  await until(()=>report.snapshots>0,"authenticated snapshot");
- const initial=await until(async()=>{const v=await drive();return has(v,title)?v:null},"Thai UI automation title");
+ const sessionLabel="buddy-android · "+title;
+ const initial=await until(async()=>{const v=await drive();return has(v,sessionLabel)?v:null},"Thai UI automation title");
  report.checks.nativeWindow=true;report.checks.thaiTitle=true;report.memory.open=initial.privateBytes;
  assert.ok(!initial.elements.some(e=>e.kind==="ControlType.Edit"),"Overview has no search inputs");
  report.checks.noOverviewSearch=true;
@@ -77,7 +78,7 @@ try{
    await until(async()=>{const v=await drive();return !has(v,"Close")&&has(v,"Live refresh fixture");},"close editor preserves overview");
    report.checks.splitCallDiff=true;
    report.checks.splitLiveUpdate=true;
-   await drive("click",title);await until(()=>selected===id,"selected session");
+   await drive("click",sessionLabel);await until(()=>selected===id,"selected session");
    await until(async()=>has(await drive(),"Changes"),"tabs ready");
    await drive("click","Changes");await until(()=>report.commands.some(c=>c.action==="changes.list"),"changes list");
    await until(async()=>has(await drive(),"src/ภาษาไทย.kt"),"diff file");
@@ -90,10 +91,10 @@ try{
    const hiddenCount=report.snapshots;publish();await delay(900);assert.equal(report.snapshots,hiddenCount,"hidden view must not read");
    const hidden=await drive();report.memory.hidden=hidden.privateBytes;report.checks.noHiddenPolling=true;
    endpoint.publish({type:"activity.progress",requestId:randomUUID(),at:new Date().toISOString(),action:"presentation.open"});
-   await until(async()=>has(await drive(),title),"reopen via event");report.checks.reopen=true;
-   denied=true;publish();await until(async()=>{const v=await drive();return has(v,"Access unavailable")&&!has(v,title)},"authorization denial clears visible title");
+   await until(async()=>has(await drive(),sessionLabel),"reopen via event");report.checks.reopen=true;
+   denied=true;publish();await until(async()=>{const v=await drive();return has(v,"Access unavailable")&&!has(v,sessionLabel)},"authorization denial clears visible title");
    report.checks.deniedClears=true;
-   await drive("click","Quit");await until(async()=>has(await drive(),"Quit agent"),"quit confirmation");
+   await drive("click","More");await until(async()=>has(await drive(),"Quit"),"overflow menu");await drive("click","Quit");await until(async()=>has(await drive(),"Quit agent"),"quit confirmation");
    await drive("click","Quit agent");const untilExit=Date.now()+10000;while(!closed&&Date.now()<untilExit)await delay(100);
    assert.equal(closed,true);assert.ok(report.commands.some(c=>c.action==="agent.quit"));report.checks.confirmedQuit=true;
  }

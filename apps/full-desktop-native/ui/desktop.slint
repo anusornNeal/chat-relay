@@ -21,21 +21,23 @@ component Entry inherits Rectangle {
     in property <Row> entry;
     in property <bool> selected;
     private property <bool> timeline: root.entry.kind == "activity";
+    private property <bool> session-row: root.entry.kind == "session";
+    private property <bool> has-subtitle: root.entry.subtitle != "" || (root.timeline && (root.entry.added != "" || root.entry.removed != ""));
     callback clicked();
-    height: root.entry.kind == "file" ? 43px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
-    accessible-role: button; accessible-label: root.entry.title; accessible-enabled: root.entry.interactive;
+    height: root.timeline ? (root.has-subtitle ? 44px : 32px) : root.entry.kind == "file" || root.session-row ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
+    accessible-role: button; accessible-label: root.session-row && root.entry.subtitle != "" ? root.entry.title + " · " + root.entry.subtitle : root.entry.title; accessible-enabled: root.entry.interactive;
     accessible-action-default => { if root.entry.interactive { root.clicked(); } }
     focus := FocusScope { width: 0px; enabled: root.entry.interactive; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
     background: selected || root.entry.expanded ? #222837 : touch.has-hover && root.entry.interactive ? #20232b : root.entry.depth > 0 ? #191c23 : transparent;
     border-width: selected || focus.has-focus ? 1px : 0px; border-color: focus.has-focus ? #b2c2f4 : #343e54;
     HorizontalLayout {
-        padding-left: 10px + root.entry.depth * 18px; padding-right: 10px; spacing: 9px;
-        if root.timeline: Text { width: 58px; text: root.entry.trailing; color: #969ead; font-size: 11px; vertical-alignment: center; overflow: elide; }
+        padding-left: 8px + root.entry.depth * 14px; padding-right: 8px; spacing: 6px;
+        if root.timeline: Text { width: 54px; text: root.entry.trailing; color: #969ead; font-size: 11px; vertical-alignment: center; overflow: elide; }
         Rectangle {
-            width: root.entry.icon != "" ? 24px : 7px;
-            if root.entry.icon == "" && root.entry.kind == "": Rectangle { width: 5px; height: 5px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; border-radius: 3px; background: root.entry.tone; }
+            width: root.entry.icon != "" ? 18px : 7px;
+            if root.entry.icon == "" && (root.entry.kind == "" || root.session-row): Rectangle { width: 5px; height: 5px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; border-radius: 3px; background: root.entry.tone; }
             if root.entry.icon != "": Image {
-                width: 17px; height: 17px; x: 1px; y: (parent.height - self.height)/2;
+                width: 16px; height: 16px; x: 1px; y: (parent.height - self.height)/2;
                 colorize: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #969ead;
                 source: root.entry.icon == "read" ? @image-url("read.svg") :
                         root.entry.icon == "write" ? @image-url("write.svg") :
@@ -50,16 +52,22 @@ component Entry inherits Rectangle {
         }
         Rectangle {
             horizontal-stretch: 1;
-            Text { x: 0px; width: parent.width; height: 19px; y: root.entry.subtitle == "" ? (parent.height - self.height)/2 : (parent.height - 34px)/2; text: root.entry.title; color: root.entry.failed ? #e99ca5 : #e9ebf0; font-size: 13px; overflow: elide; vertical-alignment: center; }
-            if root.entry.subtitle != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 34px)/2 + 19px; text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; vertical-alignment: center; }
+            Text { x: 0px; width: parent.width; height: 19px; y: !root.has-subtitle ? (parent.height - self.height)/2 : (parent.height - 34px)/2; text: root.entry.title; color: root.entry.failed ? #e99ca5 : #e9ebf0; font-size: 13px; overflow: elide; vertical-alignment: center; }
+            if root.has-subtitle: HorizontalLayout {
+                x: 0px; width: parent.width; height: 15px; y: (parent.height - 34px)/2 + 19px; spacing: 6px;
+                if root.entry.subtitle != "": Text { text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                if root.timeline && root.entry.added != "": Text { text: root.entry.added; color: #87c6a3; font-size: 11px; vertical-alignment: center; }
+                if root.timeline && root.entry.removed != "": Text { text: root.entry.removed; color: #e99ca5; font-size: 11px; vertical-alignment: center; }
+                if root.entry.subtitle == "": Rectangle { horizontal-stretch: 1; }
+            }
         }
         Rectangle {
-            width: root.timeline ? 86px : root.entry.kind == "file" ? (root.entry.trailing == "" ? 0px : 65px) : root.entry.icon != "" ? 86px : 78px;
+            width: root.timeline ? 68px : root.session-row ? 72px : root.entry.kind == "file" ? (root.entry.trailing == "" ? 0px : 65px) : root.entry.icon != "" ? 86px : 78px;
             if root.timeline: Text { width: parent.width; height: parent.height; text: root.entry.metrics; color: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #929baa; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
-            if !root.timeline: Text { x: 0px; width: parent.width; height: 17px; y: root.entry.metrics == "" ? (parent.height - self.height)/2 : (parent.height - 32px)/2; text: root.entry.trailing; color: #a0acc2; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            if !root.timeline: Text { x: 0px; width: parent.width; height: 17px; y: root.entry.metrics == "" ? (parent.height - self.height)/2 : (parent.height - 32px)/2; text: root.entry.trailing; color: root.session-row ? root.entry.tone : #a0acc2; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
             if !root.timeline && root.entry.metrics != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 32px)/2 + 17px; text: root.entry.metrics; color: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #929baa; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
         }
-        if root.entry.added != "" || root.entry.removed != "": HorizontalLayout {
+        if !root.timeline && (root.entry.added != "" || root.entry.removed != ""): HorizontalLayout {
             spacing: 6px;
             Text { text: root.entry.added; color: #87c6a3; font-size: 11px; vertical-alignment: center; }
             Text { text: root.entry.removed; color: #e99ca5; font-size: 11px; vertical-alignment: center; }
@@ -75,7 +83,7 @@ component InlineItem inherits Rectangle {
     in property <Row> entry;
     in property <bool> selected;
     callback clicked();
-    height: root.entry.kind == "meta" ? 29px : root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk" ? 23px : root.entry.kind == "file" ? 43px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px;
+    height: root.entry.kind == "meta" ? 28px : root.entry.kind == "activity" ? (root.entry.subtitle != "" || root.entry.added != "" || root.entry.removed != "" ? 44px : 32px) : root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk" ? 23px : root.entry.kind == "file" ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px;
     if root.entry.kind == "meta": Rectangle {
         x: 26px; width: parent.width - 26px; height: parent.height; background: #191c23;
         HorizontalLayout {
@@ -111,6 +119,7 @@ export component RelayWindow inherits Window {
     background: #16171b; default-font-family: "LINE Seed Sans TH"; default-font-size: 13px;
     init => { Palette.color-scheme = ColorScheme.dark; }
     private property <bool> show-about: false;
+    private property <bool> show-menu: false;
     in property <[Row]> sessions;
     in property <[Row]> rows;
     in property <bool> editor-open;
@@ -120,7 +129,10 @@ export component RelayWindow inherits Window {
     in property <[Row]> editor-files;
     in property <[Row]> editor-lines;
     in property <int> editor-width: 400;
-    private property <float> split-ratio: 0.5;
+    in-out property <float> split-ratio: 0.5;
+    in-out property <length> activity-y: 0px;
+    in property <string> running-title;
+    in property <string> running-metrics;
     callback editor-file(string); callback close-editor();
     in property <[string]> jobs;
     in property <int> job-index;
@@ -153,30 +165,27 @@ export component RelayWindow inherits Window {
         x: 0px; y: 0px; width: root.width; height: root.height;
         spacing: 0;
         Rectangle {
-            height: 49px; background: #131418;
+            height: 44px; background: #131418;
             HorizontalLayout {
-                padding-left: 18px; padding-right: 16px; padding-top: 9px; padding-bottom: 10px; spacing: 12px;
+                padding-left: 16px; padding-right: 12px; padding-top: 7px; padding-bottom: 7px; spacing: 10px;
                 Text { text: "Chat Relay"; height: 30px; font-weight: 700; font-size: 15px; color: #e9ebf0; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
                 Rectangle { width: 6px; height: 30px; background: transparent; Rectangle { width: 6px; height: 6px; y: (parent.height - self.height)/2; border-radius: 3px; background: root.connection-color; } }
                 Text { text: root.connection; height: 30px; color: #acb5c5; font-size: 12px; vertical-alignment: center; }
-                SmallButton { label: "Refresh"; clicked => { root.refresh(); } }
-                SmallButton { label: "Details"; clicked => { root.show-details(); } }
-                SmallButton { label: "About"; clicked => { root.show-about = true; } }
-                SmallButton { label: "Quit"; enabled: root.can-quit; clicked => { root.confirm-quit = true; } }
+                SmallButton { label: "More"; active: root.show-menu; clicked => { root.show-menu = !root.show-menu; } }
             }
         }
         Rectangle { height: 1px; background: #292c34; }
         HorizontalLayout {
             spacing: 0;
             if !root.editor-open || root.width >= 1200px: Rectangle {
-                width: 234px; background: #121317;
+                width: 218px; background: #121317;
                 VerticalLayout {
-                    padding: 12px; spacing: 8px;
+                    padding: 10px; spacing: 7px;
                     SmallButton { label: "Overview"; active: root.selected-id == ""; clicked => { root.overview(); } }
                     Rectangle { height: 1px; background: #292c34; }
                     Text { text: "Sessions"; color: #969ead; font-size: 12px; }
-                    if root.sessions.length == 0: Text { text: "No sessions"; color: #969ead; font-size: 12px; }
+                    if root.sessions.length == 0: Text { text: "No sessions yet"; color: #969ead; font-size: 12px; }
                     ListView {
                         vertical-stretch: 1;
                         for session in root.sessions: Entry { entry: session; selected: root.selected-id == session.id; clicked => { root.select-session(session.id); } }
@@ -191,24 +200,33 @@ export component RelayWindow inherits Window {
             if !root.editor-open || root.width >= 1200px: Rectangle { width: 1px; background: #292c34; }
             workspace := Rectangle {
                 horizontal-stretch: 1;
-                private property <length> left-width: root.editor-open ? (self.width - 7px) * root.split-ratio : self.width;
+                private property <length> min-pane: min(320px, (self.width - 7px)/2);
+                private property <length> left-width: root.editor-open ? clamp((self.width - 7px) * root.split-ratio, self.min-pane, self.width - 7px - self.min-pane) : self.width;
                 Rectangle {
                 x: 0px; y: 0px; width: workspace.left-width; height: parent.height; clip: true;
                 VerticalLayout {
-                    padding: root.editor-open ? 14px : 24px; spacing: 10px;
+                    padding: root.editor-open ? 12px : 18px; spacing: 8px;
                     Text { text: root.heading; color: #e9ebf0; font-size: 24px; font-weight: 700; overflow: elide; }
                     Text { text: root.metadata; color: #969ead; font-size: 12px; overflow: elide; }
                     if root.selected-id == "": HorizontalLayout {
-                        spacing: 12px;
+                        spacing: 14px;
                         for metric[index] in [root.calls, root.active-calls, root.errors]: Rectangle {
-                            height: 72px; background: #1b1e25; border-color: #292c34; border-width: 1px; border-radius: 5px;
-                            VerticalLayout { padding: 10px; spacing: 4px;
+                            height: 50px; horizontal-stretch: 1;
+                            VerticalLayout { padding-top: 3px; spacing: 2px;
                                 Text { text: ["Calls", "Active", "Errors"][index]; color: #969ead; font-size: 12px; }
-                                Text { text: metric; color: #e9ebf0; font-size: 22px; font-weight: 700; }
+                                Text { text: metric; color: index == 1 && metric != "0" && metric != "—" ? #9bb3ed : index == 2 && metric != "0" && metric != "—" ? #e99ca5 : #e9ebf0; font-size: 22px; font-weight: 700; }
                             }
                         }
                     }
-                    if root.selected-id == "": Text { text: "Live activity"; font-weight: 700; color: #e9ebf0; font-size: 14px; }
+                    if root.tab == 0 && root.running-title != "": Rectangle {
+                        height: 32px; background: #1c2330; border-radius: 4px;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; spacing: 8px;
+                            Rectangle { width: 6px; Rectangle { width: 6px; height: 6px; y: (parent.height - self.height)/2; border-radius: 3px; background: #9bb3ed; } }
+                            Text { text: root.running-title; color: #d4e0f9; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; font-size: 12px; }
+                            Text { text: root.running-metrics; color: #9bb3ed; font-size: 11px; vertical-alignment: center; }
+                        }
+                    }
                     if root.selected-id != "": HorizontalLayout {
                         spacing: 14px;
                         for label[index] in ["Activity", "Changes", "Output", "Evidence"]: SmallButton {
@@ -220,9 +238,11 @@ export component RelayWindow inherits Window {
                     Rectangle { height: 1px; background: #292c34; }
                     if root.notice != "": Text { text: root.notice; color: #dfbb8d; wrap: word-wrap; font-size: 12px; }
                     if root.tab == 0: HorizontalLayout {
+                        if root.selected-id == "": Text { text: "Activity"; font-weight: 700; font-size: 14px; color: #e9ebf0; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.activity-y < -8px: SmallButton { label: "Latest"; clicked => { root.activity-y = 0px; } }
                         SmallButton { label: "All"; active: !root.issues-only; clicked => { root.issues-only = false; root.filter-issues(false); } }
                         SmallButton { label: "Issues"; active: root.issues-only; clicked => { root.issues-only = true; root.filter-issues(true); } }
-                        Rectangle { horizontal-stretch: 1; }
                     }
                     if root.tab == 2: HorizontalLayout {
                         ComboBox { model: root.jobs; current-index: root.job-index; enabled: root.jobs.length > 0 && !root.busy; selected(value) => { root.select-job(self.current-index); } }
@@ -232,8 +252,10 @@ export component RelayWindow inherits Window {
                     if root.panel-caption != "": Text { text: root.panel-caption; color: #969ead; font-size: 12px; }
                     if root.tab != 2: ListView {
                         vertical-stretch: 1;
+                        content-y <=> root.activity-y;
                         for row in root.rows: InlineItem { entry: row; selected: root.selected-row == row.id; clicked => { root.row-clicked(row.id); } }
                     }
+                    if root.tab == 0: Text { text: "Latest 100 calls"; color: #707783; font-size: 11px; }
                     if root.tab == 2: Rectangle {
                         background: #13161c; border-width: 1px; border-color: #292c34; border-radius: 5px; vertical-stretch: 2;
                         TextEdit { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.content; read-only: true; font-family: "LINE Seed Sans TH"; font-size: 12px; }
@@ -254,7 +276,7 @@ export component RelayWindow inherits Window {
                     VerticalLayout {
                         spacing: 0;
                         Rectangle {
-                            height: 42px; background: #20232a;
+                            height: 36px; background: #17191f;
                             HorizontalLayout {
                                 padding: 6px; spacing: 5px;
                                 Text { text: "Changes"; font-weight: 700; color: #e9ebf0; vertical-alignment: center; }
@@ -263,7 +285,7 @@ export component RelayWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            height: 53px; background: #191c23;
+                            height: 46px; background: #191c23;
                             VerticalLayout {
                                 padding: 8px; spacing: 3px;
                                 Text { text: root.editor-title; color: #e9ebf0; font-size: 13px; overflow: elide; }
@@ -284,7 +306,7 @@ export component RelayWindow inherits Window {
                         }
                         Rectangle { height: 1px; background: #292c34; }
                         if root.editor-files.length > 0: Rectangle {
-                            height: min(185px, 32px + root.editor-files.length * 43px); background: #191c23;
+                            height: min(170px, 28px + root.editor-files.length * 42px); background: #191c23;
                             VerticalLayout {
                                 spacing: 0;
                                 Text { height: 28px; text: "Changed files"; color: #969ead; font-size: 12px; vertical-alignment: center; }
@@ -304,6 +326,21 @@ export component RelayWindow inherits Window {
                     HorizontalLayout { Text { text: "Details"; color: #969ead; vertical-alignment: center; } SmallButton { label: "Close"; clicked => { root.clear-details(); } } }
                     TextEdit { text: root.inspector; read-only: true; font-family: "LINE Seed Sans TH"; vertical-stretch: 1; font-size: 12px; }
                 }
+            }
+        }
+    }
+    if root.show-menu: Rectangle {
+        width: parent.width; height: parent.height; background: transparent;
+        TouchArea { clicked => { root.show-menu = false; } }
+        Rectangle {
+            width: 132px; height: 137px; x: parent.width - self.width - 12px; y: 42px;
+            background: #20232a; border-color: #343943; border-width: 1px; border-radius: 5px;
+            VerticalLayout {
+                padding: 6px; spacing: 1px;
+                SmallButton { label: "Refresh"; clicked => { root.show-menu = false; root.refresh(); } }
+                SmallButton { label: "Details"; clicked => { root.show-menu = false; root.show-details(); } }
+                SmallButton { label: "About"; clicked => { root.show-menu = false; root.show-about = true; } }
+                SmallButton { label: "Quit"; enabled: root.can-quit; clicked => { root.show-menu = false; root.confirm-quit = true; } }
             }
         }
     }

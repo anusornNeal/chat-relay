@@ -1620,7 +1620,7 @@ export class Registry extends DurableObject {
     if (!agent?.enabled) return json({ error: "unauthorized" }, 401);
     // Agent authentication must remain read-only so an existing credential can
     // reconnect even when the Durable Objects rows_written budget is exhausted.
-    return json({ ok: true, agent: { id: agent.id, name: agent.name } });
+    return json({ ok: true, agent: { id: agent.id, name: agent.name, ownerUserId: agent.ownerUserId ?? null } });
   }
 
   private async agentAccess(body: any): Promise<Response> {
