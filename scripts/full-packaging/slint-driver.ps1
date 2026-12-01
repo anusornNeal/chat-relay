@@ -19,7 +19,12 @@ $hwnd=$proc.MainWindowHandle
 if($hwnd -eq 0 -or $proc.MainWindowTitle -ne "Chat Relay" -or -not [RelayNativeWindow]::IsWindowVisible($hwnd)){ [pscustomobject]@{visible=$false;pid=$GuiPid;privateBytes=$proc.PrivateMemorySize64;workingSetBytes=$proc.WorkingSet64}|ConvertTo-Json -Compress;exit 0}
 $root=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
 $children=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
-$rows=@(foreach($item in $children){try{[pscustomobject]@{name=$item.Current.Name;kind=$item.Current.ControlType.ProgrammaticName;enabled=$item.Current.IsEnabled}}catch{}})
+# Offscreen/virtualized UIA elements can have Rect.Empty (infinite coordinates).
+function Safe-Bound([double]$value) {
+ if([double]::IsNaN($value) -or [double]::IsInfinity($value)){return $null}
+ return $value
+}
+$rows=@(foreach($item in $children){try{$bounds=$item.Current.BoundingRectangle;[pscustomobject]@{name=$item.Current.Name;kind=$item.Current.ControlType.ProgrammaticName;enabled=$item.Current.IsEnabled;x=(Safe-Bound $bounds.X);y=(Safe-Bound $bounds.Y);width=(Safe-Bound $bounds.Width);height=(Safe-Bound $bounds.Height)}}catch{}})
 if($Operation -eq 'click'){
  $match=$children|Where-Object {$_.Current.Name -ceq $Name -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button}|Select-Object -First 1
  if(-not $match){throw ('Button not found: '+$Name)}

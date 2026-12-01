@@ -22,7 +22,7 @@ import {
 } from "./lifecycle.mjs";
 import { humanizeToolCall } from "./toolcall-summary.mjs";
 import { describeToolActivity } from "./toolcall-context.mjs";
-import { createMonitorActivity, describeFullMonitorActivity } from "./monitor-activity.mjs";
+import { createMonitorActivity, describeFullMonitorActivity, observedTerminalResult } from "./monitor-activity.mjs";
 import {captureActivityFor,runActivityCapture,finishActivityCapture,describeLocalSearch} from "./activity-capture.mjs";
 import { toolErrorGuidance } from "./tool-error-guidance.mjs";
 import {
@@ -680,8 +680,12 @@ function connect() {
       };
       const responseBytes = Buffer.byteLength(serializeResponse(message.requestId, result, responseMeta), "utf8");
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, result); } catch {}
-      const activityDetails=captured(result);
-      const partialFailure=activityDetails?.files.some(file=>file.outcome==="failed")||ownedFull&&result?.result?.ok===false;
+      let activityDetails=captured(result);
+      if(monitorEnabled&&autoContext?.accountId===monitorAccountId&&fullBootstrap.localPrincipal.scopes.includes("terminal")){
+        const terminal=observedTerminalResult(action,result);
+        if(terminal)activityDetails={...(activityDetails??{files:[],omitted:0}),terminal};
+      }
+      const partialFailure=activityDetails?.files?.some(file=>file.outcome==="failed")||ownedFull&&result?.result?.ok===false;
       emitUi("tool:end", {
         requestId: message.requestId,
         action,

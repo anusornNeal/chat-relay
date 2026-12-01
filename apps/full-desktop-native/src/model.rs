@@ -320,7 +320,8 @@ fn row_height(row: &Row) -> f32 {
         }
         "meta" => 28.0,
         "learn-summary" => 88.0,
-        "file" | "session" => 42.0,
+        "file" => 42.0,
+        "session" => 54.0,
         "advanced" => 30.0,
         "diff-add" | "diff-del" | "diff-context" | "diff-hunk" => 23.0,
         _ => {
@@ -483,7 +484,8 @@ fn diff_rows(value: &Value) -> Vec<Row> {
         } else {
             "diff-context"
         };
-        let mut item = passive(&format!("call-diff-{i}"), line, "", "", kind);
+        let mut item = passive(&format!("call-diff-{i}"), "", "", "", kind);
+        item.title = bounded(line, 12000).into();
         if kind == "diff-add" {
             item.trailing = new.to_string().into();
             new += 1;
@@ -496,7 +498,7 @@ fn diff_rows(value: &Value) -> Vec<Row> {
             old += 1;
             new += 1;
         }
-        if line.chars().count() > 1024 {
+        if line.chars().count() > 12000 {
             clipped = true;
         }
         rows.push(item);
@@ -793,6 +795,23 @@ impl App {
         } else {
             array(&self.snapshot["monitor"]["activity"])
         }
+    }
+    fn recorded_change_keys(&self) -> Vec<(&str, bool)> {
+        self.events()
+            .iter()
+            .filter(|e| {
+                e["hasDetails"] == true
+                    && matches!(
+                        text(e, "action"),
+                        "fs.edit"
+                            | "fs.editMany"
+                            | "fs.write"
+                            | "fs.delete"
+                            | "full.workspace.edit"
+                    )
+            })
+            .map(|e| (text(e, "requestId"), true))
+            .collect()
     }
     fn job_list(&self) -> Vec<&Value> {
         let d = self.detail();
@@ -1262,9 +1281,10 @@ impl App {
         }
         if self.tab == 1 {
             if self.selected.is_some()
-                && array(&self.changes["files"])
-                    .iter()
-                    .any(|f| f["path"] == id)
+                && array(&self.changes["files"]).iter().any(|f| {
+                    f["path"] == id
+                        && (self.changes["source"] != "recorded" || f["diffAvailable"] == true)
+                })
             {
                 if self.diff_path.as_deref() == Some(id) {
                     self.diff_path = None;
@@ -1457,8 +1477,32 @@ impl App {
                             self.tab = 0;
                             self.clear_content();
                         }
+                        let previous_edits =
+                            if self.tab == 1 && self.changes["source"] == "recorded" {
+                                self.recorded_change_keys()
+                                    .into_iter()
+                                    .map(|(id, ready)| (id.to_owned(), ready))
+                                    .collect::<Vec<_>>()
+                            } else {
+                                Vec::new()
+                            };
                         self.snapshot = value;
                         self.snapshot_at = Instant::now();
+                        if !self.output_job.is_empty() {
+                            let position = self
+                                .job_list()
+                                .iter()
+                                .position(|job| job["jobId"] == self.output_job);
+                            if let Some(index) = position {
+                                self.job_index = index as i32;
+                            } else {
+                                self.job_index = 0;
+                                self.output_job.clear();
+                                self.output.clear();
+                                self.output_notice.clear();
+                                self.next_seq = 0;
+                            }
+                        }
                         self.connection = if !authorized {
                             "Access unavailable"
                         } else {
@@ -1486,6 +1530,22 @@ impl App {
                             if selected != self.selected || follow {
                                 self.refresh();
                                 return;
+                            }
+                        }
+                        if self.tab == 1
+                            && self.changes["source"] == "recorded"
+                            && !self.detail().is_null()
+                            && self
+                                .recorded_change_keys()
+                                .into_iter()
+                                .map(|(id, ready)| (id.to_owned(), ready))
+                                .ne(previous_edits.into_iter())
+                        {
+                            if let Some(id) = self.selected.clone() {
+                                self.command("changes.list", json!({"taskSessionId":id}));
+                                if self.busy {
+                                    return;
+                                }
                             }
                         }
                         if !self.detail().is_null()
@@ -1523,6 +1583,16 @@ impl App {
                             && matches!(text(&value, "state"), "ready" | "unavailable") =>
                     {
                         self.changes = value;
+                        if self.changes["source"] == "recorded"
+                            && self.diff_path.as_ref().is_some_and(|id| {
+                                !array(&self.changes["files"])
+                                    .iter()
+                                    .any(|file| file["path"] == *id)
+                            })
+                        {
+                            self.diff_path = None;
+                            self.pending_diff = None;
+                        }
                         if self.diff_path.is_none() {
                             self.diff.clear();
                         }
@@ -1553,14 +1623,19 @@ impl App {
                                 12000,
                             );
                             self.next_seq = value["nextSeq"].as_u64().unwrap_or(self.next_seq);
-                            self.output_notice = if value["hasMore"] == true {
-                                "More output available"
-                            } else if value["truncated"] == true {
-                                "Output truncated"
-                            } else {
-                                ""
-                            }
-                            .into();
+                            self.output_notice =
+                                if value["source"] == "recorded" && value["truncated"] == true {
+                                    "Recorded output · partial"
+                                } else if value["source"] == "recorded" {
+                                    "Recorded output"
+                                } else if value["hasMore"] == true {
+                                    "More output available"
+                                } else if value["truncated"] == true {
+                                    "Output truncated"
+                                } else {
+                                    ""
+                                }
+                                .into();
                         } else {
                             self.output.clear();
                             self.output_notice = "Output unavailable".into();
@@ -1608,13 +1683,21 @@ impl App {
                 rows.push(passive(
                     "learn-change",
                     text(change, "key"),
-                    text(change, "scope"),
+                    &format!("{} · {}", text(change, "kind"), text(change, "scope")),
                     "",
                     "meta",
                 ));
                 let summary = text(change, "summary");
                 if !summary.is_empty() {
                     rows.push(passive("learn-summary", summary, "", "", "learn-summary"));
+                } else {
+                    rows.push(passive(
+                        "learn-summary-unavailable",
+                        "Content preview unavailable from this Learn event",
+                        "",
+                        "",
+                        "meta",
+                    ));
                 }
                 return;
             }
@@ -1782,13 +1865,11 @@ impl App {
     }
     fn append_inline_evidence(&self, event: &Value, rows: &mut Vec<Row>) {
         let status = text(event, "outcome");
-        rows.push(passive(
-            "evidence-summary",
-            verification(status),
-            "",
-            status,
-            "meta",
-        ));
+        let outcome = event["exitCode"]
+            .as_i64()
+            .map(|code| format!("Exit code: {code}"))
+            .unwrap_or_else(|| verification(status).to_owned());
+        rows.push(passive("evidence-summary", &outcome, "", status, "meta"));
         for (id, key, title) in [
             ("evidence-kind", "kind", "Kind"),
             ("evidence-time", "observedAt", "Observed"),
@@ -1826,12 +1907,23 @@ impl App {
                 .unwrap_or("");
             ("Call diff", path, self.inline_diff.clone())
         } else {
-            ("Session changes", id, {
-                let file = array(&self.changes["files"])
-                    .iter()
-                    .find(|f| f["path"] == id);
-                json!({"state":"ready","text":self.diff,"additions":file.and_then(|f| f["additions"].as_u64()),"deletions":file.and_then(|f| f["deletions"].as_u64())})
-            })
+            let file = array(&self.changes["files"])
+                .iter()
+                .find(|f| f["path"] == id);
+            let recorded = self.changes["source"] == "recorded";
+            let display = file
+                .map(|f| text(f, "displayPath"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            (
+                if recorded {
+                    "Recorded edit"
+                } else {
+                    "Session changes"
+                },
+                display,
+                json!({"state":"ready","text":self.diff,"additions":file.and_then(|f| f["additions"].as_u64()),"deletions":file.and_then(|f| f["deletions"].as_u64())}),
+            )
         };
         let file_data = if self.tab == 0 {
             &self.editor_files
@@ -1869,11 +1961,20 @@ impl App {
                 } else {
                     path
                 };
-                let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                let display = if text(f, "displayPath").is_empty() {
+                    path
+                } else {
+                    text(f, "displayPath")
+                };
+                let (parent, name) = display.rsplit_once('/').unwrap_or(("", display));
                 let mut item = row(file_id, name, parent, "", text(f, "outcome"));
                 item.kind = "file".into();
                 item.icon = "file".into();
-                item.interactive = self.tab == 1 || f["diffAvailable"] == true;
+                item.interactive = if self.tab == 1 && self.changes["source"] != "recorded" {
+                    true
+                } else {
+                    f["diffAvailable"] == true
+                };
                 if let Some(n) = f["additions"].as_u64() {
                     item.added = format!("+{n}").into();
                 }
@@ -1889,12 +1990,25 @@ impl App {
         let lines = diff_rows(&body);
         let width = lines
             .iter()
-            .map(|r| r.title.chars().count())
+            .map(|r| {
+                r.title
+                    .chars()
+                    .map(|c| {
+                        if c == '\t' {
+                            4
+                        } else if c.is_ascii() {
+                            1
+                        } else {
+                            2
+                        }
+                    })
+                    .sum::<usize>()
+            })
             .max()
             .unwrap_or(0)
-            .min(1024)
+            .min(48000)
             * 9
-            + 96;
+            + 110;
         w.set_editor_width(width as i32);
         if !update_rows(&w.get_editor_lines(), &lines) {
             w.set_editor_lines(model(lines));
@@ -2082,10 +2196,21 @@ impl App {
                         .unwrap_or("-".into())
                 );
                 let path = text(f, "path");
-                rows.push(row(
+                let display = text(f, "displayPath");
+                let recorded = self.changes["source"] == "recorded";
+                let subtitle = if recorded {
+                    format!(
+                        "{} · {}",
+                        file_kind(text(f, "status")),
+                        text(f, "sourceTime")
+                    )
+                } else {
+                    text(f, "status").to_owned()
+                };
+                let mut item = row(
                     path,
-                    path,
-                    text(f, "status"),
+                    if display.is_empty() { path } else { display },
+                    &subtitle,
                     &stats,
                     if f["status"] == "deleted" {
                         "failed"
@@ -2094,18 +2219,31 @@ impl App {
                     } else {
                         ""
                     },
-                ));
+                );
+                item.icon = "file".into();
+                item.interactive = !recorded || f["diffAvailable"] == true;
+                item.expandable = item.interactive;
+                rows.push(item);
             }
             caption = if self.changes["state"] == "unavailable" {
                 format!("Changes unavailable: {}", text(&self.changes, "reason"))
             } else if self.busy && rows.is_empty() {
                 "Loading changes…".into()
             } else if rows.is_empty() {
-                "No file changes".into()
+                if self.changes["source"] == "recorded" {
+                    "No recorded file edits".into()
+                } else {
+                    "No file changes".into()
+                }
             } else {
                 format!(
-                    "{} files{}",
+                    "{} {}{}",
                     rows.len(),
+                    if self.changes["source"] == "recorded" {
+                        "recorded file edits"
+                    } else {
+                        "files"
+                    },
                     if self.changes["truncated"] == true {
                         " · partial"
                     } else {
@@ -2116,11 +2254,15 @@ impl App {
         } else if self.tab == 3 {
             for e in array(&d["evidence"]).iter().take(16) {
                 let id = text(e, "evidenceId");
+                let outcome = e["exitCode"]
+                    .as_i64()
+                    .map(|code| format!("Exit {code}"))
+                    .unwrap_or_else(|| verification(text(e, "outcome")).to_owned());
                 let mut item = row(
                     id,
                     text(e, "checkId"),
                     text(e, "kind"),
-                    verification(text(e, "outcome")),
+                    &outcome,
                     text(e, "outcome"),
                 );
                 item.icon = "activity".into();
@@ -2137,7 +2279,7 @@ impl App {
             }
         } else {
             caption = if self.job_list().is_empty() {
-                "No job output".into()
+                "No recorded terminal output".into()
             } else if self.busy {
                 "Reading output…".into()
             } else {
@@ -2178,7 +2320,13 @@ impl App {
             .job_list()
             .iter()
             .enumerate()
-            .map(|(i, j)| SharedString::from(format!("Job {} · {}", i + 1, job_label(j))))
+            .map(|(i, j)| {
+                SharedString::from(if j["state"] == "recorded" {
+                    format!("{} · {}", text(j, "time"), text(j, "label"))
+                } else {
+                    format!("Job {} · {}", i + 1, job_label(j))
+                })
+            })
             .collect::<Vec<_>>();
         if w.get_jobs().iter().ne(jobs.iter().cloned()) {
             w.set_jobs(model(jobs));
@@ -2193,6 +2341,15 @@ mod tests {
         let (tx, _) = watch::channel(None);
         let (quit_tx, _) = mpsc::channel(1);
         App::new(tx, quit_tx)
+    }
+    #[test]
+    fn long_diff_lines_are_preserved_for_horizontal_scrolling() {
+        let long = format!("+{}", "a".repeat(3500));
+        let rows =
+            diff_rows(&json!({"state":"ready","text":format!("@@ -1,1 +1,1 @@\n-old\n{long}")}));
+        assert_eq!(rows[2].title.as_str(), long);
+        assert_eq!(rows[2].trailing.as_str(), "1");
+        assert_eq!(rows.len(), 3);
     }
     #[test]
     fn uptime_uses_agent_lifetime_and_advances_during_idle() {

@@ -16,6 +16,8 @@ const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const text=(v,n=512)=>typeof v==="string"?v.slice(0,n).toWellFormed():"";
 import {redactPresentationText} from "./presentation-redaction.mjs";
 export {redactPresentationText};
+const recordedJobPrefix="recorded-";
+const recordedChange=/^recorded:(monitor-[0-9]+):([0-9]|1[0-9])$/;
 const jobView=job=>job?{jobId:job.jobId,state:job.state,exitCode:job.exitCode??null,signal:job.signal??null}:null;
 const safeSession=s=>({taskSessionId:s.taskSessionId,title:redactPresentationText(s.title,200),project:redactPresentationText(s.projectKey,200),status:s.status,revision:s.revision,
   createdAt:text(s.createdAt,40),updatedAt:text(s.updatedAt,40),activity:[],changes:[]});
@@ -57,12 +59,14 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     require(result?.ok===true,result?.error??"full_presentation_failed");
     return result.result;
   }
+  const localTerminal=localMonitor&&allowTerminal&&localScopes.includes("terminal")&&typeof monitorDetails==="function";
+  const localChanges=localMonitor&&typeof monitorDetails==="function";
   function commandAvailability(){
-    const terminal=allowTerminal&&currentScopes.includes("terminal");
+    const terminal=localTerminal||allowTerminal&&currentScopes.includes("terminal");
     return {
       "job.output":{available:terminal,reason:terminal?null:"Local terminal permission unavailable"},
-      "changes.list":{available:viewScopes().includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
-      "changes.diff":{available:viewScopes().includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
+      "changes.list":{available:viewScopes().includes("read")&&(localChanges||typeof readChanges==="function"),reason:localChanges||typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
+      "changes.diff":{available:viewScopes().includes("read")&&(localChanges||typeof readChanges==="function"),reason:localChanges||typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
       ...(typeof monitorDetails==="function"?{"activity.detail":{available:viewScopes().includes("read")},"activity.diff":{available:viewScopes().includes("read")}}:{}),
       "agent.quit":{available:typeof requestQuit==="function",reason:typeof requestQuit==="function"?null:"Local agent lifecycle unavailable"}
     };
@@ -87,6 +91,33 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     if(owner?.accountId!==principal.accountId||owner.agentId!==principal.agentId||!id(owner.taskSessionId))return false;
     activities.delete(owner.taskSessionId);lastObservedJobs.delete(owner.taskSessionId);return true;
   }
+  function recordedRows(taskSessionId,raw=monitorSnapshot()){
+    return (Array.isArray(raw?.activity)?raw.activity:[]).filter(row=>row.taskSessionId===taskSessionId&&/^monitor-[0-9]+$/.test(row.requestId)).slice(-MAX_MONITOR_ROWS).reverse();
+  }
+  function recordedFiles(taskSessionId){
+    const files=[];let truncated=false,used=0;
+    for(const row of recordedRows(taskSessionId)){
+      if(!row.hasDetails||!["fs.edit","fs.editMany","fs.write","fs.delete","full.workspace.edit"].includes(row.action))continue;
+      const detail=monitorDetails(row.requestId);
+      if(detail?.omitted)truncated=true;
+      for(const file of detail?.files??[]){
+        if(file.outcome!=="completed"||file.kind==="read")continue;
+        const entry={path:"recorded:"+row.requestId+":"+file.fileId,displayPath:file.path,status:file.kind,kind:file.kind,sourceTime:row.time,additions:file.additions,deletions:file.deletions,diffAvailable:file.diffAvailable===true};
+        const size=Buffer.byteLength(JSON.stringify(entry))+1;
+        if(files.length>=100||used+size>40000)return {taskSessionId,state:"ready",source:"recorded",files,truncated:true};
+        used+=size;files.push(entry);
+      }
+    }
+    return {taskSessionId,state:"ready",source:"recorded",files,truncated};
+  }
+  function recordedDiff(taskSessionId,relativePath){
+    const match=relativePath.match(recordedChange);
+    const row=match&&recordedRows(taskSessionId).find(row=>row.requestId===match[1]&&row.hasDetails);
+    const file=row&&monitorDetails(match[1])?.files?.find(file=>file.fileId===match[2]&&file.outcome==="completed"&&file.kind!=="read");
+    if(!file)return {taskSessionId,relativePath,state:"unavailable",reason:"Recorded change unavailable"};
+    const diff=monitorDetails(match[1],match[2]);
+    return {taskSessionId,relativePath,state:diff?.state??"unavailable",reason:diff?.reason,text:diff?.text??"",truncated:diff?.truncated===true};
+  }
   async function snapshot({consumerId,cursor,input={},signal}){
     require(exact(input,["selectedId","after"])&&(input.selectedId===undefined||input.selectedId===null||id(input.selectedId))&&(input.after===undefined||input.after===""||id(input.after)),"full_invalid_presentation_input");
     const rawMonitor=monitorSnapshot();
@@ -100,6 +131,8 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null,elapsedMs:Number.isFinite(row.elapsedMs)?Math.max(0,row.elapsedMs):null,
       requestBytes:Number.isSafeInteger(row.requestBytes)&&row.requestBytes>=0?row.requestBytes:null,responseBytes:Number.isSafeInteger(row.responseBytes)&&row.responseBytes>=0?row.responseBytes:null,
       error:text(row.error,96),detail:redactPresentationText(row.detail,160),query:redactPresentationText(row.query,180),searchScope:redactPresentationText(row.searchScope,180),
+      ...(localTerminal&&row.hasOutput===true?{hasOutput:true}:{}),
+      ...(Number.isSafeInteger(row.exitCode)?{exitCode:row.exitCode}:{}),
       ...(typeof row.pollKey==="string"&&/^[a-f0-9]{24}$/.test(row.pollKey)?{pollKey:row.pollKey}:{}),
       ...(Number.isSafeInteger(row.additions)&&row.additions>=0&&Number.isSafeInteger(row.deletions)&&row.deletions>=0?{additions:row.additions,deletions:row.deletions}:{})
     }))}:null;
@@ -112,7 +145,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         sessions:[],detail:null,selectedUnavailable:false,next:null,partial:false,
         sessionAccess:"unavailable",monitor:{...monitor,activity:[]},commands:{"job.output":{available:false,reason:"Session access unavailable"},"changes.list":{available:false,reason:"Session access unavailable"},"changes.diff":{available:false,reason:"Session access unavailable"},"agent.quit":commandAvailability()["agent.quit"]},terminalEnabled:false};
     }
-    const commands=commandAvailability(),terminal=allowTerminal&&currentScopes.includes("terminal");
+    const commands=commandAvailability(),terminal=commands["job.output"].available;
     const liveById=new Map();
     if(Array.isArray(sessionPresence)){
       for(const entry of sessionPresence.slice(0,127))if(id(entry.taskSessionId)&&Number.isFinite(entry.ageMs))liveById.set(entry.taskSessionId,entry);
@@ -153,6 +186,10 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       }
       if(source){
       const facts=source.session.facts??{},rawJobs=source.jobs??[],jobs=rawJobs.map(jobView);
+      const observed=recordedRows(input.selectedId,rawMonitor);
+      const recordedJobs=localTerminal?observed.filter(row=>row.hasOutput===true).slice(0,24).map(row=>({jobId:recordedJobPrefix+row.requestId,state:"recorded",label:redactPresentationText(row.operation,100),time:text(row.time,16),exitCode:Number.isSafeInteger(row.exitCode)?row.exitCode:null})):[];
+      const evidenceIds=new Set();
+      const recordedEvidence=observed.filter(row=>{if(!Number.isSafeInteger(row.exitCode))return false;const key=row.pollKey||row.requestId;if(evidenceIds.has(key))return false;evidenceIds.add(key);return true;}).slice(0,16).map(row=>({evidenceId:"exit-"+row.requestId,checkId:redactPresentationText(row.operation,128),kind:"Command exit",outcome:row.exitCode===0?"completed":"failed",exitCode:row.exitCode,observedAt:text(row.at,40)}));
       // Prefer unresolved work, otherwise retain the last job observed in
       // this monitor. UUID sorting is not a reliable chronological order.
       const currentJob=rawJobs.find(j=>!jobIsSettled(j))??rawJobs.find(j=>j.jobId===lastObservedJobs.get(input.selectedId))??rawJobs[0];
@@ -160,10 +197,10 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       if(currentJob)lastObservedJobs.set(input.selectedId,currentJob.jobId);
       while(lastObservedJobs.size>32)lastObservedJobs.delete(lastObservedJobs.keys().next().value);
       detail={...withPresence(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
-        job:jobView(currentJob),jobs,
+        job:jobView(currentJob)??recordedJobs[0]??null,jobs:[...jobs,...recordedJobs].slice(0,24),
         activity:(monitor?.activity?.some(row=>row.taskSessionId===input.selectedId)?monitor.activity.filter(row=>row.taskSessionId===input.selectedId):(activities.get(input.selectedId)??[])).slice(-MAX_MONITOR_ROWS),
         changes:(facts.changedFiles??[]).slice(0,100).map(p=>redactPresentationText(p,512)),
-        evidence:(facts.evidence??[]).slice(-16).map(e=>({evidenceId:e.evidenceId,checkId:e.checkId,kind:e.kind,outcome:e.outcome,observedAt:e.observedAt})),
+        evidence:[...(facts.evidence??[]).slice(-16).map(e=>({evidenceId:e.evidenceId,checkId:e.checkId,kind:e.kind,outcome:e.outcome,observedAt:e.observedAt})),...recordedEvidence].slice(0,16),
         blockers:(facts.blockers??[]).slice(0,8).map(p=>redactPresentationText(p,512)),
         summary:redactPresentationText(facts.summary,1000),indexState:"not-assessed",
         detailPartial:source.historyOmitted>0||source.jobSummary?.omitted>0||source.claimSummary?.omitted>0||(facts.changedFiles?.length??0)>100||(facts.evidence?.length??0)>16,
@@ -175,7 +212,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     // durable identity/state, then trim optional detail with a visible gap.
     const bytes=()=>Buffer.byteLength(JSON.stringify(view));
     for(const key of ["activity","changes","evidence","blockers"]){
-      while(bytes()>56000&&detail?.[key]?.length){detail[key].pop();detail.detailPartial=true;}
+      while(bytes()>56000&&detail?.[key]?.length){if(key==="activity")detail[key].shift();else detail[key].pop();detail.detailPartial=true;}
     }
     while(bytes()>56000&&monitor?.activity?.length){monitor.activity.shift();view.partial=true;}
     while(bytes()>56000&&sessions.length>1){sessions.pop();view.next=sessions.at(-1).taskSessionId;view.partial=true;}
@@ -189,7 +226,8 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       // The private local presentation endpoint is authenticated. Quit is local lifecycle control, not remote task authority.
       requestQuit();return {acknowledged:true};
     }
-    const localRead=localMonitor&&["activity.detail","activity.diff","changes.list","changes.diff"].includes(action);
+    const recordedOutput=action==="job.output"&&typeof input.jobId==="string"&&input.jobId.startsWith(recordedJobPrefix);
+    const localRead=localMonitor&&(["activity.detail","activity.diff","changes.list","changes.diff"].includes(action)||recordedOutput);
     require(!signal?.aborted,"full_cancelled_before_start");
     if(!localRead)await refreshAuthority(true,signal);
     const commands=commandAvailability();
@@ -200,7 +238,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       require(typeof monitorDetails==="function","full_invalid_presentation_input");
       const value=monitorDetails(input.activityId,input.fileId);
       require(value?.activityId===input.activityId&&Buffer.byteLength(JSON.stringify(value))<=48000,"full_invalid_presentation_result");
-      return value;
+      // Terminal previews are served only by the scoped terminal-output route.
+      const {terminal:privateOutput,...view}=value;
+      return view;
     }
     if(action==="changes.list"||action==="changes.diff"){
       require(exact(input,action==="changes.list"?["taskSessionId"]:["taskSessionId","relativePath"])&&id(input.taskSessionId)&&
@@ -208,7 +248,13 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       const expectedAuthority=authorityVersion;
       try{
         const invocation=permitted("full.session.snapshot",{taskSessionId:input.taskSessionId,consumerId:"presentation-changes"},true);
-        const result=await readChanges(invocation,input,signal,redactPresentationText);
+        // A recorded identifier is never interpreted as a filesystem path.
+        if(localChanges&&action==="changes.diff"&&input.relativePath.startsWith("recorded:"))return recordedDiff(input.taskSessionId,input.relativePath);
+        const result=typeof readChanges==="function"?await readChanges(invocation,input,signal,redactPresentationText):{taskSessionId:input.taskSessionId,state:"unavailable",reason:"This session has no ready Git workspace."};
+        if(localChanges&&action==="changes.list"&&result?.taskSessionId===input.taskSessionId&&result?.state==="unavailable"&&result.reason==="This session has no ready Git workspace."){
+          require(!signal?.aborted,"full_cancelled_before_start");
+          return recordedFiles(input.taskSessionId);
+        }
         require(!signal?.aborted,"full_cancelled_before_start");
         require(localRead?localScopes.includes("read"):expectedAuthority===authorityVersion&&currentScopes.includes("read"),"full_presentation_permission_denied");
         require(result?.taskSessionId===input.taskSessionId&&Buffer.byteLength(JSON.stringify(result))<=48000,"full_invalid_presentation_result");
@@ -219,6 +265,13 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       }
     }
     require(action==="job.output"&&exact(input,["taskSessionId","jobId","afterSeq"]),"full_invalid_presentation_input");
+    if(recordedOutput){
+      require(localTerminal&&id(input.taskSessionId)&&/^recorded-monitor-[0-9]+$/.test(input.jobId)&&(input.afterSeq===undefined||Number.isSafeInteger(input.afterSeq)&&input.afterSeq>=0),"full_invalid_presentation_input");
+      const activityId=input.jobId.slice(recordedJobPrefix.length),row=recordedRows(input.taskSessionId).find(row=>row.requestId===activityId&&row.hasOutput===true);
+      const output=row&&monitorDetails(activityId)?.terminal;
+      if(!output)return {outputAvailable:false,text:"",nextSeq:0,hasMore:false};
+      return {outputAvailable:true,text:(input.afterSeq??0)>0?"":output.text,nextSeq:1,hasMore:false,truncated:output.partial,source:"recorded"};
+    }
     const result=await call("full.job.read",input,signal);
     // Chunks are joined before redaction so common credentials split across
     // adjacent chunks are still recognized. Never retain output in the broker.

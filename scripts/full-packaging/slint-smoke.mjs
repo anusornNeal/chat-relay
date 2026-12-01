@@ -57,7 +57,7 @@ try{
  report.checks.nativeWindow=true;report.checks.thaiTitle=true;report.memory.open=initial.privateBytes;
  assert.ok(!initial.elements.some(e=>e.kind==="ControlType.Edit"),"Overview has no search inputs");
  report.checks.noOverviewSearch=true;
- assert.ok(has(initial,"264 calls · Up 2h 14m"),"call count and agent uptime belong in the activity heading");
+ assert.ok(initial.elements.some(e=>e.name?.replace(/\s+/g," ")==="264 calls · Up 2h 14m"),"call count and agent uptime belong in the activity heading");
  assert.ok(has(initial,"Issues"),"no zero error count when there are no errors");
  assert.ok(!["Calls","Active","Errors"].some(label=>has(initial,label)),"no standalone metrics strip");
  report.checks.compactActivityHeader=true;
@@ -68,7 +68,16 @@ try{
    await until(async()=>has(await drive(),"a.kt"),"recorded files");
    await drive("click","a.kt");
    await until(()=>report.commands.some(c=>c.action==="activity.diff"&&c.input.fileId==="0"),"first call diff");
-   await until(async()=>has(await drive(),"Close"),"split changes pane");
+   const drawer=await until(async()=>{const v=await drive();return has(v,"Close")?v:null;},"split changes pane");
+   const initialSession=initial.elements.find(e=>e.name===sessionLabel),drawerSession=drawer.elements.find(e=>e.name===sessionLabel);
+   const visibleBounds=(element,label)=>{
+     assert.ok(element&&[element.x,element.y,element.width,element.height].every(Number.isFinite)&&element.width>0&&element.height>0,label+" must be visible");
+     return [element.x,element.y,element.width,element.height];
+   };
+   assert.deepEqual(visibleBounds(drawerSession,"Drawer sidebar"),visibleBounds(initialSession,"Initial sidebar"),"opening the drawer must not move navigation");
+   const activityOrigin=v=>visibleBounds(v.elements.find(e=>e.name==="Activity"),"Activity heading").slice(0,2);
+   assert.deepEqual(activityOrigin(drawer),activityOrigin(initial),"Activity heading must keep its position");
+   report.checks.drawerPreservesNavigation=true;
    await drive("capture","",path.join(out,"split-first.png"));
    await drive("click","Edit 2 files");
    await until(async()=>has(await drive(),"b.kt"),"editor retains changed files after collapse");

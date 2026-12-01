@@ -1,5 +1,5 @@
 import {humanizeToolCall} from "./toolcall-summary.mjs";
-import {activityPreview} from "./presentation-redaction.mjs";
+import {activityPreview,redactPresentationText} from "./presentation-redaction.mjs";
 import {activityIcon} from "./toolcall-context.mjs";
 import {historicalDiff,projectActivityDetails,displayActivityPath,activityChangeTotals} from "./activity-capture.mjs";
 import {monitorActivityId,normalizeLearnMonitorMetadata} from "../packages/full-contracts/monitor-metadata.mjs";
@@ -66,8 +66,23 @@ export function describeFullMonitorActivity(action,input={}){
 const bytes=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 const safeError=value=>typeof value==="string"&&/^[a-z][a-z0-9_]{1,95}$/.test(value)?value:"";
 
+// Retain only a small, redacted display projection of output already delivered
+// to the owner chat. No raw commands, replay requests, disk logs or extra RPCs.
+export function observedTerminalResult(action,result){
+  if(!["terminal.exec","terminal.exec.compact","terminal.read","terminal.read.compact"].includes(action)||!result||typeof result!=="object")return null;
+  const exitCode=Number.isSafeInteger(result.exitCode)&&result.status!=="running"&&result.outputDraining!==true?result.exitCode:null;
+  const pieces=Array.isArray(result.chunks)?result.chunks.map(c=>typeof c?.text==="string"?c.text:""):[result.stdout,result.stderr].filter(v=>typeof v==="string");
+  const size=pieces.reduce((n,v)=>n+v.length,0);
+  // Redact before clipping; skip oversized output rather than scan unbounded text.
+  const safe=size<=65536?redactPresentationText(pieces.join(Array.isArray(result.chunks)?"":"\n"),size+1).trim():"";
+  const partial=size>65536||safe.length>2048||result.truncated===true||result.hasMore===true||result.outputIncomplete===true||Number(result.omittedChars)>0;
+  const text=safe.slice(-2048).toWellFormed()|| (partial?"Output omitted by capture limits or compact mode.":"");
+  if(!text&&exitCode===null&&!partial)return null;
+  return {text,exitCode,partial};
+}
+
 export function createMonitorActivity({now=()=>new Date()}={}){
-  const rows=new Map(),running=new Map(),details=new Map(),presence=new Map();
+  const rows=new Map(),running=new Map(),details=new Map(),presence=new Map(),outputs=new Map();
   const localTime=new Intl.DateTimeFormat("en-GB",{hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
   let calls=0,errors=0,learnEvents=0,sequence=0;
   // Session liveness is independent of the 100-row activity ring. Retain only
@@ -83,9 +98,9 @@ export function createMonitorActivity({now=()=>new Date()}={}){
     presence.set(id,{taskSessionId:id,at,time:localTime.format(new Date(at)),project:row.project||previous?.project||"",failed:row.ok===false});
     while(presence.size>MAX_SESSION_PRESENCE)presence.delete(presence.keys().next().value);
   };
-  const remember=(key,row)=>{rows.set(key,row);observe(row);while(rows.size>MAX_MONITOR_ROWS){const first=rows.keys().next().value;details.delete(rows.get(first).requestId);rows.delete(first);}return row;};
+  const remember=(key,row)=>{rows.set(key,row);observe(row);while(rows.size>MAX_MONITOR_ROWS){const first=rows.keys().next().value;details.delete(rows.get(first).requestId);outputs.delete(rows.get(first).requestId);rows.delete(first);}return row;};
   const stamp=()=>{const at=now();return {at:at.toISOString(),time:localTime.format(at)};};
-  const prune=()=>{const cutoff=now().getTime()-DETAIL_TTL_MS;for(const row of rows.values())if(Date.parse(row.at)<cutoff)details.delete(row.requestId);};
+  const prune=()=>{const cutoff=now().getTime()-DETAIL_TTL_MS;for(const row of rows.values())if(Date.parse(row.at)<cutoff){details.delete(row.requestId);outputs.delete(row.requestId);}};
   return {
     accept(event,payload={}){
       if(event==="tool:start"){
@@ -101,13 +116,17 @@ export function createMonitorActivity({now=()=>new Date()}={}){
         running.set(key,row);
       }else if(event==="tool:end"){
         const key=payload.requestId,row=running.get(key);if(!row)return;running.delete(key);
-        const exitFailed=Number.isInteger(payload.activityDetails?.exitCode)&&payload.activityDetails.exitCode!==0;
+        const terminal=payload.activityDetails?.terminal;
+        const exitCode=terminal?terminal.exitCode:payload.activityDetails?.exitCode;
+        const exitFailed=Number.isInteger(exitCode)&&exitCode!==0;
+        if(Number.isSafeInteger(exitCode))row.exitCode=exitCode;
+        if(rows.get(key)===row&&terminal&&(terminal.text||terminal.partial))outputs.set(row.requestId,terminal);
         const failed=payload.ok===false||exitFailed;
         if(failed)errors++;
         {
           if(rows.get(key)===row&&payload.activityDetails){
             if(row.operation==="Commit changes"&&!failed&&payload.activityDetails.commitSubject)row.detail=activityPreview(payload.activityDetails.commitSubject,160);
-            const {commitSubject,...extra}=payload.activityDetails;
+            const {commitSubject,terminal,...extra}=payload.activityDetails;
             // A commit subject is already shown inline; no redundant expansion.
             if(extra.files?.length||extra.omitted||extra.query||extra.searchScope||extra.exitCode!==null&&extra.exitCode!==undefined&&extra.exitCode!==0||extra.resultCount!==null&&extra.resultCount!==undefined)details.set(row.requestId,extra);
             const totals=activityChangeTotals(payload.activityDetails);
@@ -127,7 +146,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
         const detail=metadata?.evaluated!==undefined?metadata.evaluated+" evaluated · "+metadata.applied+" applied · "+metadata.verified+" verified":summary||[clean(change.key,100),clean(change.scope??activity.scopeSummary,50)].filter(Boolean).join(" · ");
         remember(rowId,{requestId:rowId,...stamp(),conversationId:monitorActivityId(payload.monitorConversationId),taskSessionId:sessionId(payload.monitorTaskSessionId),action:"learn",category:"Learn",icon:"🧠",operation,project:clean(change.scope==="project"?change.scopeKey:activity.projectKey,64),detail:clean(detail,160),status:activity.ok===false?"failed":"done",ok:activity.ok!==false,durationMs:bytes(activity.durationMs)});
         if(retrieved!==undefined&&retrieved>0)details.set(rowId,{files:[],omitted:0,learn:metadata});
-        else if(summary)details.set(rowId,{files:[],omitted:0,learn:{change:{key:clean(change.key,100),scope:clean(change.scope,20),kind:clean(change.kind,40),summary}}});
+        else if(mutation)details.set(rowId,{files:[],omitted:0,learn:{change:{key:clean(change.key,100),scope:clean(change.scope,20),kind:clean(change.kind,40),summary}}});
       }else return false;
       return true;
     },
@@ -142,7 +161,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
       }
       for(const [id,entry] of presence)if(!activeIds.has(id)&&current-entry.at>=SESSION_HIDE_MS)presence.delete(id);
       const sessionPresence=[...presence.values()].map(({at,...entry})=>({...entry,ageMs:Math.max(0,current-at),working:activeIds.has(entry.taskSessionId)}));
-      return {calls,errors,active:running.size,learnEvents,sessionPresence,activity:[...rows.values()].slice(-MAX_MONITOR_ROWS).map(({conversationId,completedAt,...row})=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-Date.parse(row.at)):null,hasDetails:details.has(row.requestId)}))};
+      return {calls,errors,active:running.size,learnEvents,sessionPresence,activity:[...rows.values()].slice(-MAX_MONITOR_ROWS).map(({conversationId,completedAt,...row})=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-Date.parse(row.at)):null,hasDetails:details.has(row.requestId),...(outputs.has(row.requestId)?{hasOutput:true}:{})}))};
     },
     bindSession(requestId,taskSessionId){
       const row=rows.get(requestId)??running.get(requestId);
@@ -157,7 +176,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
     },
     forgetSession(taskSessionId){
       presence.delete(taskSessionId);
-      for(const [key,row] of rows){if(row.taskSessionId===taskSessionId){details.delete(row.requestId);rows.delete(key);}}
+      for(const [key,row] of rows){if(row.taskSessionId===taskSessionId){details.delete(row.requestId);outputs.delete(row.requestId);rows.delete(key);}}
       for(const row of running.values())if(row.taskSessionId===taskSessionId)row.taskSessionId=null;
     },
     detail(activityId,fileId){
@@ -168,7 +187,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
         const file=detail?.files.find(f=>f.fileId===fileId);
         return {activityId,fileId,...historicalDiff(file?.pair)};
       }
-      return {activityId,...projectActivityDetails(detail),...(detail?.learn?{learn:detail.learn}:{})};
+      return {activityId,...projectActivityDetails(detail),...(detail?.learn?{learn:detail.learn}:{}),...(row&&outputs.has(activityId)?{terminal:outputs.get(activityId)}:{})};
     }
   };
 }

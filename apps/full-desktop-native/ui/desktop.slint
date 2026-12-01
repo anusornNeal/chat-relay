@@ -24,7 +24,7 @@ component Entry inherits Rectangle {
     private property <bool> session-row: root.entry.kind == "session";
     private property <bool> has-subtitle: root.entry.subtitle != "" || (root.timeline && (root.entry.added != "" || root.entry.removed != ""));
     callback clicked();
-    height: root.timeline ? (root.has-subtitle ? 44px : 32px) : root.entry.kind == "file" || root.session-row ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
+    height: root.timeline ? (root.has-subtitle ? 44px : 32px) : root.session-row ? 54px : root.entry.kind == "file" ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
     accessible-role: button; accessible-label: root.session-row && root.entry.subtitle != "" ? root.entry.title + " · " + root.entry.subtitle : root.entry.title; accessible-enabled: root.entry.interactive;
     accessible-action-default => { if root.entry.interactive { root.clicked(); } }
     focus := FocusScope { width: 0px; enabled: root.entry.interactive; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
@@ -51,12 +51,12 @@ component Entry inherits Rectangle {
             }
         }
         if root.session-row: VerticalLayout {
-            horizontal-stretch: 1; min-width: 0px; padding-top: 5px; padding-bottom: 5px; spacing: 2px;
-            Text { text: root.entry.title; color: #e9ebf0; font-size: 13px; font-weight: 700; overflow: elide; }
+            horizontal-stretch: 1; min-width: 0px; padding-top: 7px; padding-bottom: 7px; spacing: 3px;
+            Text { height: 19px; text: root.entry.title; color: #e9ebf0; font-size: 13px; font-weight: 700; overflow: elide; vertical-alignment: center; }
             HorizontalLayout {
-                spacing: 8px;
-                Text { text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
-                Text { text: root.entry.trailing; color: root.entry.tone; font-size: 11px; }
+                height: 17px; spacing: 8px;
+                Text { text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+                Text { text: root.entry.trailing; color: root.entry.tone; font-size: 11px; vertical-alignment: center; }
             }
         }
         if !root.session-row: Rectangle {
@@ -191,7 +191,7 @@ export component RelayWindow inherits Window {
         Rectangle { height: 1px; background: #292c34; }
         HorizontalLayout {
             spacing: 0;
-            if !root.editor-open || root.width >= 1200px: Rectangle {
+            Rectangle {
                 width: 218px; background: #121317;
                 VerticalLayout {
                     padding: 10px; spacing: 7px;
@@ -210,15 +210,11 @@ export component RelayWindow inherits Window {
                     }
                 }
             }
-            if !root.editor-open || root.width >= 1200px: Rectangle { width: 1px; background: #292c34; }
-            workspace := Rectangle {
+            Rectangle { width: 1px; background: #292c34; }
+            Rectangle {
                 horizontal-stretch: 1;
-                private property <length> min-pane: min(320px, (self.width - 7px)/2);
-                private property <length> left-width: root.editor-open ? clamp((self.width - 7px) * root.split-ratio, self.min-pane, self.width - 7px - self.min-pane) : self.width;
-                Rectangle {
-                x: 0px; y: 0px; width: workspace.left-width; height: parent.height; clip: true;
                 VerticalLayout {
-                    padding: root.editor-open ? 12px : 18px; spacing: 8px;
+                    padding: 18px; spacing: 8px;
                     Text { text: root.heading; color: #e9ebf0; font-size: 24px; font-weight: 700; overflow: elide; }
                     Text { text: root.metadata; color: #969ead; font-size: 12px; overflow: elide; }
                     if root.selected-id != "": HorizontalLayout {
@@ -251,70 +247,88 @@ export component RelayWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                         SmallButton { label: "Read output"; enabled: !root.busy && root.jobs.length > 0; clicked => { root.read-more(); } }
                     }
-                    if root.panel-caption != "": Text { text: root.panel-caption; color: #969ead; font-size: 12px; }
-                    if root.tab != 2: ListView {
-                        vertical-stretch: 1;
-                        content-y <=> root.activity-y;
-                        for row in root.rows: InlineItem { entry: row; selected: root.selected-row == row.id; clicked => { root.row-clicked(row.id); } }
-                    }
-                    if root.tab == 0: Text { text: "Latest 100 calls"; color: #707783; font-size: 11px; }
-                    if root.tab == 2: Rectangle {
-                        background: #13161c; border-width: 1px; border-color: #292c34; border-radius: 5px; vertical-stretch: 2;
-                        TextEdit { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.content; read-only: true; font-family: "LINE Seed Sans TH"; font-size: 12px; }
-                    }
-                }
-                }
-                if root.editor-open: Rectangle {
-                    x: workspace.left-width; y: 0px; width: 7px; height: parent.height;
-                    background: divider-touch.has-hover || divider-touch.pressed ? #53647f : #292c34;
-                    divider-touch := TouchArea {
-                        width: parent.width; height: parent.height; mouse-cursor: ew-resize;
-                        moved => { if self.pressed { root.split-ratio = clamp((workspace.left-width + self.mouse-x - self.pressed-x) / (workspace.width - 7px), 0.28, 0.72); } }
-                    }
-                }
-                if root.editor-open: Rectangle {
-                    x: workspace.left-width + 7px; y: 0px; width: parent.width - self.x; height: parent.height;
-                    clip: true; background: #14171d;
-                    VerticalLayout {
-                        spacing: 0;
+                    // Only the content area splits; title, tabs and filters stay fixed.
+                    workspace := Rectangle {
+                        vertical-stretch: 1; min-height: 0px; clip: true;
+                        private property <float> reveal: root.editor-open ? 1.0 : 0.0;
+                        animate reveal { duration: 180ms; easing: ease-out; }
+                        private property <length> min-pane: min(320px, max(0px, (self.width - 7px)/2));
+                        private property <length> drawer-width: clamp((self.width - 7px) * (1.0 - root.split-ratio), self.min-pane, max(self.min-pane, self.width - 7px - self.min-pane));
+                        private property <length> divider-x: max(0px, self.width - (self.drawer-width + 7px) * self.reveal);
                         Rectangle {
-                            height: 36px; background: #17191f;
-                            HorizontalLayout {
-                                padding: 6px; spacing: 5px;
-                                Text { text: "Changes"; font-weight: 700; color: #e9ebf0; vertical-alignment: center; }
-                                Rectangle { horizontal-stretch: 1; }
-                                SmallButton { label: "Close"; clicked => { root.close-editor(); } }
-                            }
-                        }
-                        Rectangle {
-                            height: 46px; background: #191c23;
+                            x: 0px; y: 0px; width: workspace.divider-x; height: parent.height; clip: true;
                             VerticalLayout {
-                                padding: 8px; spacing: 3px;
-                                Text { text: root.editor-title; color: #e9ebf0; font-size: 13px; overflow: elide; }
-                                Text { text: root.editor-source; color: #969ead; font-size: 11px; }
-                            }
-                        }
-                        // Independent viewport: Activity never contains code rows.
-                        code-view := ListView {
-                            vertical-stretch: 1;
-                            horizontal-scrollbar-policy: as-needed;
-                            for line in root.editor-lines: Rectangle {
-                                height: 23px; width: max(code-view.visible-width, root.editor-width * 1px);
-                                background: line.kind == "diff-add" ? #172a23 : line.kind == "diff-del" ? #2b1c24 : #14171d;
-                                Text { x: 0px; width: 35px; height: parent.height; text: line.subtitle; color: #788496; font-family: "Cascadia Mono"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
-                                Text { x: 39px; width: 35px; height: parent.height; text: line.trailing; color: #788496; font-family: "Cascadia Mono"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
-                                Text { x: 86px; width: parent.width - 86px; height: parent.height; text: line.title; font-family: "Cascadia Mono"; font-size: 12px; vertical-alignment: center; color: line.kind == "diff-add" ? #9dd5b5 : line.kind == "diff-del" ? #e8a0a0 : line.kind == "diff-hunk" ? #8daddd : #b2bdce; }
-                            }
-                        }
-                        Rectangle { height: 1px; background: #292c34; }
-                        if root.editor-files.length > 0: Rectangle {
-                            height: min(170px, 28px + root.editor-files.length * 42px); background: #191c23;
-                            VerticalLayout {
-                                spacing: 0;
-                                Text { height: 28px; text: "Changed files"; color: #969ead; font-size: 12px; vertical-alignment: center; }
-                                ListView {
+                                spacing: 8px;
+                                if root.panel-caption != "": Text { text: root.panel-caption; color: #969ead; font-size: 12px; }
+                                if root.tab != 2: ListView {
                                     vertical-stretch: 1;
-                                    for file in root.editor-files: Entry { entry: file; selected: root.editor-selected == file.id; clicked => { root.editor-file(file.id); } }
+                                    content-y <=> root.activity-y;
+                                    for row in root.rows: InlineItem { entry: row; selected: root.selected-row == row.id; clicked => { root.row-clicked(row.id); } }
+                                }
+                                if root.tab == 0: Text { text: "Latest 100 calls"; color: #707783; font-size: 11px; }
+                                if root.tab == 2: Rectangle {
+                                    background: #13161c; border-width: 1px; border-color: #292c34; border-radius: 5px; vertical-stretch: 2;
+                                    TextEdit { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.content; read-only: true; font-family: "LINE Seed Sans TH"; font-size: 12px; }
+                                }
+                            }
+                        }
+                        if root.editor-open || workspace.reveal > 0.0: Rectangle {
+                            x: workspace.divider-x; y: 0px; width: 7px; height: parent.height;
+                            background: divider-touch.has-hover || divider-touch.pressed ? #53647f : #292c34;
+                            divider-touch := TouchArea {
+                                width: parent.width; height: parent.height; mouse-cursor: ew-resize;
+                                enabled: root.editor-open && workspace.reveal >= 0.999;
+                                moved => { if self.pressed { root.split-ratio = clamp((workspace.divider-x + self.mouse-x - self.pressed-x) / (workspace.width - 7px), 0.28, 0.72); } }
+                            }
+                        }
+                        if root.editor-open || workspace.reveal > 0.0: Rectangle {
+                            x: workspace.divider-x + 7px; y: 0px; width: workspace.drawer-width; height: parent.height;
+                            clip: true; background: #14171d;
+                            // The solid surface also catches pointer input while overlapping.
+                            TouchArea { width: parent.width; height: parent.height; }
+                            if root.editor-open: VerticalLayout {
+                                spacing: 0;
+                                Rectangle {
+                                    height: 36px; background: #17191f;
+                                    HorizontalLayout {
+                                        padding: 6px; spacing: 5px;
+                                        Text { text: "Changes"; font-weight: 700; color: #e9ebf0; vertical-alignment: center; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        SmallButton { label: "Close"; clicked => { root.close-editor(); } }
+                                    }
+                                }
+                                Rectangle {
+                                    height: 46px; background: #191c23;
+                                    VerticalLayout {
+                                        padding: 8px; spacing: 3px;
+                                        Text { text: root.editor-title; color: #e9ebf0; font-size: 13px; overflow: elide; }
+                                        Text { text: root.editor-source; color: #969ead; font-size: 11px; }
+                                    }
+                                }
+                                // Independent viewport: Activity never contains code rows.
+                                code-view := ListView {
+                                    vertical-stretch: 1;
+                                    horizontal-scrollbar-policy: as-needed;
+                                    content-width: max(self.visible-width, root.editor-width * 1px);
+                                    for line in root.editor-lines: Rectangle {
+                                        height: 23px; width: max(code-view.visible-width, root.editor-width * 1px); min-width: root.editor-width * 1px;
+                                        background: line.kind == "diff-add" ? #172a23 : line.kind == "diff-del" ? #2b1c24 : #14171d;
+                                        Text { x: 0px; width: 35px; height: parent.height; text: line.subtitle; color: #788496; font-family: "Cascadia Mono"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { x: 39px; width: 35px; height: parent.height; text: line.trailing; color: #788496; font-family: "Cascadia Mono"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { x: 86px; width: parent.width - 86px; height: parent.height; text: line.title; font-family: "Cascadia Mono"; font-size: 12px; wrap: no-wrap; overflow: clip; vertical-alignment: center; color: line.kind == "diff-add" ? #9dd5b5 : line.kind == "diff-del" ? #e8a0a0 : line.kind == "diff-hunk" ? #8daddd : #b2bdce; }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: #292c34; }
+                                if root.editor-files.length > 0: Rectangle {
+                                    height: min(170px, 28px + root.editor-files.length * 42px); background: #191c23;
+                                    VerticalLayout {
+                                        spacing: 0;
+                                        Text { height: 28px; text: "Changed files"; color: #969ead; font-size: 12px; vertical-alignment: center; }
+                                        ListView {
+                                            vertical-stretch: 1;
+                                            for file in root.editor-files: Entry { entry: file; selected: root.editor-selected == file.id; clicked => { root.editor-file(file.id); } }
+                                        }
+                                    }
                                 }
                             }
                         }
