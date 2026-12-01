@@ -15,7 +15,7 @@ await fs.mkdir(out,{recursive:true});
 const temporary=await fs.mkdtemp(path.join(os.tmpdir(),"relay-slint-"));
 const epoch=randomUUID(),title="แก้ไขข้อผิดพลาด น้ำผึ้ง กุ้ง ก๋วยเตี๋ยว",id="thai-fixture";
 const report={renderer:"slint-skia-software",checks:{},memory:{},snapshots:0,commands:[],scope:"Actual native Windows GUI and authenticated local fixture; not production agent."};
-let endpoint,child,closed=false,denied=false,selected=null;
+let endpoint,child,closed=false,denied=false,selected=null,liveUpdate=false;
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 const driver=fileURLToPath(new URL("./slint-driver.ps1",import.meta.url));
 const snapshot=async({input,cursor})=>{
@@ -23,7 +23,7 @@ const snapshot=async({input,cursor})=>{
   const session={taskSessionId:id,title,project:"buddy-android",status:"active"};
   const detail={...session,workspace:{mode:"isolated",state:"ready",label:"feat/native-test"},job:{jobId:"job1",state:"running"},jobs:[{jobId:"job1",state:"running"},{jobId:"job2",state:"exited",exitCode:0}],activity:[{requestId:"r1",at:"2026-12-01T08:00:00+07:00",time:"08:00",action:"fs.read",path:"ภาษาไทย/ไฟล์.kt",ok:true},{requestId:"r2",action:"test.run",path:"Unit tests",ok:false}],evidence:[{evidenceId:"e1",checkId:"Thai typography",kind:"test",outcome:"pass",observedAt:"2026-12-01"}],summary:"ตรวจสอบสระและวรรณยุกต์"};
   const available=!denied;
-  return {apiVersion:1,ownerEpoch:epoch,scopeId:"native-fixture",cursor,sessionAccess:available?"available":"unavailable",sessions:available?[session,{taskSessionId:"other",title:"Fix Windows job exit handling",project:"chat-relay",status:"running"}]:[],detail:available&&selected===id?detail:null,selectedUnavailable:false,monitor:{connection:"connected",activity:[{requestId:"a1",action:"fs.read",project:"chat-relay",ok:true}],agentName:"Native test",version:"local"},commands:Object.fromEntries(["job.output","changes.list","changes.diff","agent.quit"].map(action=>[action,{available:action==="agent.quit"||available}]))};
+  return {apiVersion:1,ownerEpoch:epoch,scopeId:"native-fixture",cursor,sessionAccess:available?"available":"unavailable",sessions:available?[session,{taskSessionId:"other",title:"Fix Windows job exit handling",project:"chat-relay",status:"running"}]:[],detail:available&&selected===id?detail:null,selectedUnavailable:false,monitor:{connection:"connected",activity:[...(liveUpdate?[{requestId:"a2",action:"fs.read",operation:"Live refresh fixture",project:"chat-relay",ok:true}]:[]),{requestId:"edit-1",action:"fs.editMany",operation:"Edit 2 files",project:"chat-relay",status:"done",ok:true,hasDetails:true},{requestId:"a1",action:"fs.read",project:"chat-relay",ok:true}],agentName:"Native test",version:"local"},commands:Object.fromEntries(["job.output","changes.list","changes.diff","agent.quit","activity.detail","activity.diff"].map(action=>[action,{available:action==="agent.quit"||available}]))};
 };
 async function drive(operation="inspect",name="",image=""){
   const args=["-NoProfile","-NonInteractive","-File",driver,"-GuiPid",String(child.pid),"-Operation",operation];
@@ -40,6 +40,8 @@ try{
    report.commands.push({action,input});
    if(action==="agent.quit"){assert.equal(input.confirmed,true);return {acknowledged:true};}
    if(denied)throw Error("full_presentation_permission_denied");
+   if(action==="activity.detail"){assert.equal(input.activityId,"edit-1");return {activityId:"edit-1",available:true,files:[{fileId:"0",path:"src/a.kt",kind:"modified",outcome:"completed",diffAvailable:true,additions:1,deletions:1},{fileId:"1",path:"src/b.kt",kind:"modified",outcome:"completed",diffAvailable:true,additions:1,deletions:1}]};}
+   if(action==="activity.diff"){assert.equal(input.activityId,"edit-1");return {activityId:"edit-1",fileId:input.fileId,state:"ready",text:"@@ -1 +1 @@\n-old\n+new "+input.fileId};}
    assert.equal(input.taskSessionId,id);
    if(action==="changes.list")return {taskSessionId:id,state:"ready",files:[{path:"src/ภาษาไทย.kt",status:"modified",additions:2,deletions:1}]};
    if(action==="changes.diff")return {taskSessionId:id,relativePath:input.relativePath,state:"ready",text:"@@ -1 +1,2 @@\n-เก่า\n+ใหม่ น้ำผึ้ง\n+ก๋วยเตี๋ยว"};
@@ -54,6 +56,24 @@ try{
  await drive("capture","",path.join(out,"thai-initial.png"));
  if(preview){console.log(JSON.stringify({preview:true,pid:child.pid,out}));await new Promise(resolve=>child.once("exit",resolve));}
  else{
+   await drive("click","Edit 2 files");
+   await until(async()=>has(await drive(),"a.kt"),"recorded files");
+   await drive("click","a.kt");
+   await until(()=>report.commands.some(c=>c.action==="activity.diff"&&c.input.fileId==="0"),"first call diff");
+   await until(async()=>has(await drive(),"Close"),"split changes pane");
+   await drive("capture","",path.join(out,"split-first.png"));
+   await drive("click","Edit 2 files");
+   await until(async()=>has(await drive(),"b.kt"),"editor retains changed files after collapse");
+   await drive("click","b.kt");
+   await until(()=>report.commands.some(c=>c.action==="activity.diff"&&c.input.fileId==="1"),"second call diff");
+   liveUpdate=true;publish();
+   await until(async()=>{const v=await drive();return has(v,"Live refresh fixture")&&has(v,"Close")&&has(v,"b.kt");},"live activity and diff coexist");
+   assert.equal(report.commands.filter(c=>c.action==="activity.diff").length,2,"refresh must not reload selected diff");
+   await drive("capture","",path.join(out,"split-live.png"));
+   await drive("click","Close");
+   await until(async()=>{const v=await drive();return !has(v,"Close")&&has(v,"Live refresh fixture");},"close editor preserves overview");
+   report.checks.splitCallDiff=true;
+   report.checks.splitLiveUpdate=true;
    await drive("click",title);await until(()=>selected===id,"selected session");
    await until(async()=>has(await drive(),"Changes"),"tabs ready");
    await drive("click","Changes");await until(()=>report.commands.some(c=>c.action==="changes.list"),"changes list");
