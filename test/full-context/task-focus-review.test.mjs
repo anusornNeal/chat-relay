@@ -13,6 +13,23 @@ const representedCriteria = rows => [...new Set(rows.flatMap(row => [
   ...declarations(row).flatMap(anchor => anchor.criteria ?? []),
 ]))].sort((a, b) => a - b);
 
+test("late criteria still contribute retrieval keywords when earlier criteria are long", () => {
+  const scenario=sharedOutputsScenario();
+  const late={path:"misc/opaque.ts",text:"export const result = lateGuardGate ? true : false;",fingerprint:"sha256:late-opaque"};
+  const filler=Array.from({length:40},(_,i)=>"irrelevantToken"+i).join(" ");
+  const sources={...scenario.files,files:[...scenario.files.files,late]};
+  const query="generic lifecycle";
+  const without=taskFocus({...scenario,files:sources,query,requirements:[filler]});
+  const withLate=taskFocus({...scenario,files:sources,query,requirements:[filler,"lateGuardGate must remain guarded"]});
+  assert.ok(!without.rows.some(row=>row.content.path===late.path));
+  assert.ok(withLate.rows.some(row=>row.content.path===late.path),"later criterion must survive the fixed term budget");
+  const many=Array.from({length:32},(_,i)=>"distinctRequirement"+i+" remains unchanged");
+  many[31]="lateGuardGate must remain guarded";
+  assert.ok(taskFocus({...scenario,files:sources,query,requirements:many}).rows.some(row=>row.content.path===late.path),
+    "the final requirement is sampled even when there are more than 24");
+  assert.ok(withLate.rows.length<=6);
+});
+
 test("a later criterion declaration exposes its cancellation guard despite a title-only class winner", () => {
   const scenario = laterGuardScenario();
   const result = taskFocus(scenario);

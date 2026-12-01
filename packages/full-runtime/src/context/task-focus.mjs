@@ -33,13 +33,29 @@ function observedImport(edge,targets){
   return edge.resolution==="relative-path"&&typeof edge.to==="string"||
     edge.resolution==="candidate"&&targets.length===1&&typeof edge.specifier==="string"&&!edge.specifier.endsWith(".*");
 }
-const implementationGuidance="Inspect implementation candidates first. Related source and comparison/test references are context, not automatic edit targets. Trace live callers; make minimal changes, cover each criterion/card and preserve constraints. Missing imports do not prove disuse.";
+const implementationGuidance="Inspect implementation candidates before edits; comparison/test references are advisory. Trace live callers, preserve constraints and review each criterion, including error and cancellation branches. Unverified criteria remain unresolved; claim success only from observed checks.";
 
 function queryTerms(query,requirements,recorded){
-  const terms=new Map();
-  for(const [values,weight] of [[[query],5],[requirements,3],[recorded,2]])for(const value of values)for(const word of words(value)){
-    if(terms.has(word)||terms.size<24)terms.set(word,Math.max(terms.get(word)??0,weight));
-  }
+  const terms=new Map(),limit=24;
+  const add=(word,weight)=>{
+    if(terms.has(word))terms.set(word,Math.max(terms.get(word),weight));
+    else if(terms.size<limit)terms.set(word,weight);
+  };
+  // Reserve a bounded share across early and late criteria; otherwise a long
+  // title or the first requirement can consume every search term.
+  const reserved=requirements.length?Math.min(12,Math.max(6,requirements.length*2)):0;
+  const title=words(query);
+  for(const word of title.slice(0,limit-reserved))add(word,5);
+  const allGroups=requirements.map(words).filter(group=>group.length);
+  const slots=limit-terms.size;
+  const groups=allGroups.length>slots&&slots>1
+    ?Array.from({length:slots},(_,index)=>allGroups[Math.round(index*(allGroups.length-1)/(slots-1))])
+    :allGroups;
+  const depth=Math.max(0,...groups.map(group=>group.length));
+  for(let index=0;index<depth&&terms.size<limit;index++)
+    for(const group of groups)if(group[index])add(group[index],3);
+  for(const word of title)if(terms.size<limit)add(word,5);
+  for(const value of recorded)for(const word of words(value))if(terms.size<limit)add(word,2);
   return terms;
 }
 function preview(file,offset){
