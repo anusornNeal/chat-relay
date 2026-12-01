@@ -164,6 +164,37 @@ fn metric(v: &Value, key: &str) -> String {
         .map(|n| n.to_string())
         .unwrap_or_else(|| "—".into())
 }
+// Uptime is the Core process lifetime, not accumulated tool execution time.
+fn uptime_label(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    if minutes == 0 {
+        "Up <1m".into()
+    } else if minutes < 60 {
+        format!("Up {minutes}m")
+    } else if minutes < 1440 {
+        format!("Up {}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("Up {}d {}h", minutes / 1440, minutes / 60 % 24)
+    }
+}
+fn activity_summary(monitor: &Value, elapsed_seconds: u64) -> String {
+    let calls = monitor["calls"].as_u64().map(|n| {
+        if n == 1 {
+            "1 call".into()
+        } else {
+            format!("{n} calls")
+        }
+    });
+    let uptime = monitor["uptimeSeconds"]
+        .as_u64()
+        .map(|n| uptime_label(n.saturating_add(elapsed_seconds)));
+    match (calls, uptime) {
+        (Some(calls), Some(uptime)) => format!("{calls} · {uptime}"),
+        (Some(calls), None) => calls,
+        (None, Some(uptime)) => uptime,
+        (None, None) => String::new(),
+    }
+}
 fn activity_id(event: &Value, index: usize) -> String {
     let id = text(event, "requestId");
     if !id.is_empty() {
@@ -657,6 +688,7 @@ pub struct App {
     editor_rendered: RefCell<Option<(String, String, Value, Value)>>,
     snapshot_at: Instant,
     tick_scheduled: bool,
+    uptime_tick_scheduled: bool,
     output: String,
     next_seq: u64,
     output_job: String,
@@ -705,6 +737,7 @@ impl App {
             editor_rendered: RefCell::new(None),
             snapshot_at: Instant::now(),
             tick_scheduled: false,
+            uptime_tick_scheduled: false,
             output: String::new(),
             next_seq: 0,
             output_job: String::new(),
@@ -1128,6 +1161,41 @@ impl App {
             self.request_inline(id, None);
         }
     }
+    fn update_activity_summary(&self) {
+        if let Some(w) = &self.window {
+            w.set_activity_summary(
+                activity_summary(
+                    &self.snapshot["monitor"],
+                    self.snapshot_at.elapsed().as_secs(),
+                )
+                .into(),
+            );
+        }
+    }
+    fn schedule_uptime_tick(&mut self) {
+        if self.uptime_tick_scheduled || !self.visible() || self.selected.is_some() || self.tab != 0
+        {
+            return;
+        }
+        let Some(base) = self.snapshot["monitor"]["uptimeSeconds"].as_u64() else {
+            return;
+        };
+        let seconds = base.saturating_add(self.snapshot_at.elapsed().as_secs());
+        // Only refresh the text at minute boundaries (hour boundaries for
+        // multi-day uptime). No requests, row rebuilds or hidden-window ticks.
+        let interval = if seconds >= 86400 { 3600 } else { 60 };
+        let wait = interval - seconds % interval;
+        self.uptime_tick_scheduled = true;
+        slint::Timer::single_shot(Duration::from_secs(wait), || {
+            crate::with_app(|a| {
+                a.uptime_tick_scheduled = false;
+                if a.visible() && a.selected.is_none() && a.tab == 0 {
+                    a.update_activity_summary();
+                    a.schedule_uptime_tick();
+                }
+            })
+        });
+    }
     fn schedule_tick(&mut self) {
         if self.tick_scheduled
             || !self.visible()
@@ -1479,6 +1547,7 @@ impl App {
             return;
         }
         self.schedule_tick();
+        self.schedule_uptime_tick();
         if let Some(path) = self.pending_diff.take() {
             self.open_diff(path);
             if self.busy {
@@ -1888,7 +1957,7 @@ impl App {
             .into(),
         );
         let monitor = &self.snapshot["monitor"];
-        w.set_calls(metric(monitor, "calls").into());
+        self.update_activity_summary();
         w.set_errors(metric(monitor, "errors").into());
         let mut running = self
             .events()
@@ -2077,6 +2146,24 @@ mod tests {
         let (tx, _) = watch::channel(None);
         let (quit_tx, _) = mpsc::channel(1);
         App::new(tx, quit_tx)
+    }
+    #[test]
+    fn uptime_uses_agent_lifetime_and_advances_during_idle() {
+        let monitor = json!({"calls":264,"active":0,"uptimeSeconds":8040});
+        assert_eq!(activity_summary(&monitor, 0), "264 calls · Up 2h 14m");
+        assert_eq!(activity_summary(&monitor, 59), "264 calls · Up 2h 14m");
+        assert_eq!(activity_summary(&monitor, 60), "264 calls · Up 2h 15m");
+        assert_eq!(
+            activity_summary(&json!({"calls":1,"uptimeSeconds":0}), 1),
+            "1 call · Up <1m"
+        );
+        assert_eq!(
+            activity_summary(&json!({"uptimeSeconds":90061}), 0),
+            "Up 1d 1h"
+        );
+        assert_eq!(activity_summary(&json!({"calls":3}), 60), "3 calls");
+        assert_eq!(activity_summary(&json!({"uptimeSeconds":-1}), 60), "");
+        assert_eq!(activity_summary(&Value::Null, 60), "");
     }
     #[test]
     fn overview_uses_live_calls_without_session_and_details_toggle() {

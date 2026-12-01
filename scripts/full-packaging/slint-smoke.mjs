@@ -23,7 +23,7 @@ const snapshot=async({input,cursor})=>{
   const session={taskSessionId:id,title,project:"buddy-android",status:"active"};
   const detail={...session,workspace:{mode:"isolated",state:"ready",label:"feat/native-test"},job:{jobId:"job1",state:"running"},jobs:[{jobId:"job1",state:"running"},{jobId:"job2",state:"exited",exitCode:0}],activity:[{requestId:"r1",at:"2026-12-01T08:00:00+07:00",time:"08:00",action:"fs.read",path:"ภาษาไทย/ไฟล์.kt",ok:true},{requestId:"r2",action:"test.run",path:"Unit tests",ok:false}],evidence:[{evidenceId:"e1",checkId:"Thai typography",kind:"test",outcome:"pass",observedAt:"2026-12-01"}],summary:"ตรวจสอบสระและวรรณยุกต์"};
   const available=!denied;
-  return {apiVersion:1,ownerEpoch:epoch,scopeId:"native-fixture",cursor,sessionAccess:available?"available":"unavailable",sessions:available?[session,{taskSessionId:"other",title:"Fix Windows job exit handling",project:"chat-relay",status:"running"}]:[],detail:available&&selected===id?detail:null,selectedUnavailable:false,monitor:{connection:"connected",calls:264,active:0,errors:liveUpdate?7:0,activity:[...(liveUpdate?[{requestId:"a2",action:"fs.read",operation:"Live refresh fixture",project:"chat-relay",ok:true}]:[]),{requestId:"edit-1",action:"fs.editMany",operation:"Edit 2 files",project:"chat-relay",time:"15:30:55",durationMs:417,status:"done",ok:true,hasDetails:true},{requestId:"a1",action:"fs.read",project:"chat-relay",time:"15:30:41",durationMs:40,ok:true}],agentName:"Native test",version:"local"},commands:Object.fromEntries(["job.output","changes.list","changes.diff","agent.quit","activity.detail","activity.diff"].map(action=>[action,{available:action==="agent.quit"||available}]))};
+  return {apiVersion:1,ownerEpoch:epoch,scopeId:"native-fixture",cursor,sessionAccess:available?"available":"unavailable",sessions:available?[session,{taskSessionId:"other",title:"Fix Windows job exit handling",project:"chat-relay",status:"running"}]:[],detail:available&&selected===id?detail:null,selectedUnavailable:false,monitor:{connection:"connected",calls:264,active:0,uptimeSeconds:8040,errors:liveUpdate?7:0,activity:[...(liveUpdate?[{requestId:"a2",action:"fs.read",operation:"Live refresh fixture",project:"chat-relay",ok:true}]:[]),{requestId:"edit-1",action:"fs.editMany",operation:"Edit 2 files",project:"chat-relay",time:"15:30:55",durationMs:417,status:"done",ok:true,hasDetails:true},{requestId:"a1",action:"fs.read",project:"chat-relay",time:"15:30:41",durationMs:40,ok:true}],agentName:"Native test",version:"local"},commands:Object.fromEntries(["job.output","changes.list","changes.diff","agent.quit","activity.detail","activity.diff"].map(action=>[action,{available:action==="agent.quit"||available}]))};
 };
 async function drive(operation="inspect",name="",image=""){
   if(operation==="capture"&&process.argv.includes("--no-capture"))return;
@@ -57,7 +57,7 @@ try{
  report.checks.nativeWindow=true;report.checks.thaiTitle=true;report.memory.open=initial.privateBytes;
  assert.ok(!initial.elements.some(e=>e.kind==="ControlType.Edit"),"Overview has no search inputs");
  report.checks.noOverviewSearch=true;
- assert.ok(has(initial,"264 calls"),"call count belongs in the activity heading");
+ assert.ok(has(initial,"264 calls · Up 2h 14m"),"call count and agent uptime belong in the activity heading");
  assert.ok(has(initial,"Issues"),"no zero error count when there are no errors");
  assert.ok(!["Calls","Active","Errors"].some(label=>has(initial,label)),"no standalone metrics strip");
  report.checks.compactActivityHeader=true;
