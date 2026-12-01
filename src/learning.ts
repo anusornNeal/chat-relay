@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
 import { canonicalLearnProjectKey } from "./project-identity";
 import { SharedLearnGroups } from "./shared-learn";
 import { calculateLearnUsage, type LearnUsage } from "./learn-usage";
@@ -152,7 +153,7 @@ function rowToRecord(row: any): LearnRecord {
   };
 }
 function summarizeMemory(content: string) {
-  return cleanText(content.replace(/\s+/g, " "), 320);
+  return activityPreview(content, 320);
 }
 
 type ProjectContextBucket = "architecture" | "product" | "ux" | "operations" | "development";

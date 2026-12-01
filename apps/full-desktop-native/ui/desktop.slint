@@ -92,7 +92,14 @@ component InlineItem inherits Rectangle {
     in property <Row> entry;
     in property <bool> selected;
     callback clicked();
-    height: root.entry.kind == "meta" ? 28px : root.entry.kind == "activity" ? (root.entry.subtitle != "" || root.entry.added != "" || root.entry.removed != "" ? 44px : 32px) : root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk" ? 23px : root.entry.kind == "file" ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px;
+    height: root.entry.kind == "learn-summary" ? 88px : root.entry.kind == "meta" ? 28px : root.entry.kind == "activity" ? (root.entry.subtitle != "" || root.entry.added != "" || root.entry.removed != "" ? 44px : 32px) : root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk" ? 23px : root.entry.kind == "file" ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px;
+    if root.entry.kind == "learn-summary": Rectangle {
+        x: 26px; width: parent.width - 26px; height: parent.height; background: #191c23;
+        Text {
+            x: 10px; y: 6px; width: parent.width - 20px; height: parent.height - 12px;
+            text: root.entry.title; color: #c4ccd8; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: top;
+        }
+    }
     if root.entry.kind == "meta": Rectangle {
         x: 26px; width: parent.width - 26px; height: parent.height; background: #191c23;
         HorizontalLayout {

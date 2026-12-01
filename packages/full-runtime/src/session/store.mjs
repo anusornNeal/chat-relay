@@ -620,12 +620,18 @@ export function openSessionStore({directory,ownerEpoch,recoverPrevious,historyLi
       return {acknowledged:true,retainedByModel:false};
     });
   }
-  function listSessions({principal,after="",limit=32}){
-    const p=scopePrincipal(principal,"read");
+  function listSessions({principal,after="",limit=32,monitorSessionIds}){
+    const p=scopePrincipal(principal,"read"),monitor=monitorSessionIds!==undefined;
     requireStore((after===""||identifier(after))&&Number.isSafeInteger(limit)&&limit>=1&&limit<=32,"full_invalid_page");
+    requireStore(!monitor||Array.isArray(monitorSessionIds)&&monitorSessionIds.length<=128&&monitorSessionIds.every(identifier)&&new Set(monitorSessionIds).size===monitorSessionIds.length,"full_invalid_page");
     return read(()=>{
-      const rows=prepare("SELECT id,title,project_key,status,revision,updated_at FROM sessions WHERE account_id=? AND agent_id=? AND id>? ORDER BY id LIMIT ?").all(p.accountId,p.agentId,after,limit+1);
-      return {items:rows.slice(0,limit).map(row=>({taskSessionId:row.id,title:row.title,projectKey:row.project_key,status:row.status,revision:row.revision,updatedAt:row.updated_at})),next:rows.length>limit?rows[limit-1].id:null};
+      // Filter automatic chat sessions before pagination. The durable history
+      // and normal session.list remain unchanged, and explicit tasks stay visible.
+      const automatic="EXISTS(SELECT 1 FROM requests r WHERE r.session_id=s.id AND r.request_key GLOB 'auto-chat-act_*' AND length(r.request_key)=34)";
+      const rows=monitor
+        ?prepare("SELECT s.id,s.title,s.project_key,s.status,s.revision,s.updated_at,"+automatic+" AS automatic FROM sessions s WHERE s.account_id=? AND s.agent_id=? AND s.id>? AND (s.id IN (SELECT value FROM json_each(?)) OR NOT "+automatic+") ORDER BY s.id LIMIT ?").all(p.accountId,p.agentId,after,JSON.stringify(monitorSessionIds),limit+1)
+        :prepare("SELECT id,title,project_key,status,revision,updated_at FROM sessions WHERE account_id=? AND agent_id=? AND id>? ORDER BY id LIMIT ?").all(p.accountId,p.agentId,after,limit+1);
+      return {items:rows.slice(0,limit).map(row=>({taskSessionId:row.id,title:row.title,projectKey:row.project_key,status:row.status,revision:row.revision,updatedAt:row.updated_at,...(monitor?{automatic:row.automatic===1}:{})})),next:rows.length>limit?rows[limit-1].id:null};
     });
   }
   function listJobs({principal,taskSessionId,after="",limit=32}){

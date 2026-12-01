@@ -4,6 +4,30 @@ import {createMonitorActivity,describeFullMonitorActivity} from "../../agent/mon
 import {describeToolActivity} from "../../agent/toolcall-context.mjs";
 import {createDesktopService} from "../../agent/full-desktop-broker.mjs";
 import {normalizeSnapshot} from "../../apps/full-desktop/src/model.mjs";
+test("Learn mutation preview and commit subject are readable and bounded",()=>{
+  const monitor=createMonitorActivity();
+  const projection=describeToolActivity({action:"terminal.exec",command:"git add -- a.kt; git commit -m 'Fix: show activity details'",cwd:"C:/Users/user/Projects/sample"},["C:/Users/user/Projects"]);
+  assert.equal(projection.operation,"Commit changes");
+  assert.equal(projection.detail,"Fix: show activity details");
+  monitor.accept("tool:start",{requestId:"commit",action:"terminal.exec",...projection});
+  assert.equal(monitor.snapshot().activity[0].detail,"Fix: show activity details");
+  monitor.accept("tool:end",{requestId:"commit",ok:true,activityDetails:{commitSubject:"Fix: actual committed subject",files:[],exitCode:0,resultCount:null}});
+  assert.equal(monitor.snapshot().activity[0].detail,"Fix: actual committed subject");
+  assert.equal(monitor.snapshot().activity[0].hasDetails,false);
+  monitor.accept("learn",{activity:{tool:"learn_put",ok:true,change:{type:"updated",key:"native-layout",scope:"project",scopeKey:"sample",summary:"Keep session rows compact; password=fixture-sensitive"}}});
+  const learn=monitor.snapshot().activity.at(-1);
+  assert.equal(learn.operation,"Update Learn memory");
+  assert.match(learn.detail,/Keep session rows compact/);
+  assert.ok(learn.hasDetails);
+  assert.equal(monitor.detail(learn.requestId).learn.change.key,"native-layout");
+  assert.ok(!JSON.stringify(monitor.detail(learn.requestId)).includes("fixture-sensitive"));
+  monitor.accept("learn",{activity:{tool:"learn_prepare",ok:true,change:{type:"updated",key:"native-layout",summary:"private memory"}}});
+  assert.ok(!JSON.stringify(monitor.snapshot()).includes("private memory"));
+  const cmd=describeToolActivity({action:"terminal.exec",command:'git commit -m "$env:MESSAGE"'},[]);
+  assert.equal(cmd.detail,"");
+  const echo=describeToolActivity({action:"terminal.exec",command:"echo '; git commit -m \"not a commit\"'"},[]);
+  assert.equal(echo.detail,"");
+});
 test("one bounded live row per request, matching TUI operation/project and final state",()=>{
   const monitor=createMonitorActivity({now:()=>new Date("2026-11-30T09:00:00Z")});
   const payload={action:"fs.read",path:"C:/Users/user/Projects/sample/src/Main.kt"};

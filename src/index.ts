@@ -8,6 +8,7 @@ import { AGENT_PROTOCOL_VERSION, agentConnectionGeneration, agentLiveness, appen
 import workerApp, { publishDashboard } from "./worker-app";
 import { MAX_BYTES, error, hasPayload } from "./http-utils";
 import { monitorAccountId, monitorActivityId, normalizeLearnMonitorMetadata } from "../packages/full-contracts/monitor-metadata.mjs";
+import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
 import { validAutomaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { relayResultHeaders } from "./relay-result";
 import type { Env } from "./env";
@@ -133,6 +134,7 @@ export class Relay extends DurableObject {
             kind: normalizeAgentText(change.kind, 40),
             scope: normalizeAgentText(change.scope, 20),
             scopeKey: normalizeAgentText(change.scopeKey, 200) || null,
+            ...(tool === "learn_put" && activity.ok && ["created", "updated"].includes(type) ? { summary: activityPreview(change.summary) } : {}),
             confidence: Number.isFinite(Number(change.confidence)) ? Number(change.confidence) : null,
             previousConfidence: Number.isFinite(Number(change.previousConfidence)) ? Number(change.previousConfidence) : null,
             at: normalizeAgentText(change.at, 64) || new Date().toISOString(),

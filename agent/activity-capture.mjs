@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import {constants} from "node:fs";
 import path from "node:path";
 import {redactPresentationText} from "./presentation-redaction.mjs";
+import {observedCommitSubject} from "./toolcall-context.mjs";
 import {presentationChangePath} from "./full-presentation-changes.mjs";
 
 const storage=new AsyncLocalStorage();
@@ -291,8 +292,9 @@ export function finishActivityCapture(capture,payload,result){
   // Bounded display metadata only. No raw commands, output, Learn values,
   // or arbitrary response objects. Search terms use display redaction.
   const search=describeLocalSearch(payload);
-  const details={files,omitted,...search,exitCode:Number.isInteger(output?.exitCode)?output.exitCode:null,resultCount:safeInteger(output?.totalResults??output?.total),error:safeError(result?.error)};
-  return files.length||omitted||details.query||details.searchScope||(details.exitCode!==null&&details.exitCode!==0)||details.resultCount!==null?details:null;
+  const commitSubject=["terminal.exec","terminal.exec.compact"].includes(action)&&result?.ok!==false&&output?.exitCode===0?observedCommitSubject(input.command,output.stdout):"";
+  const details={files,omitted,...search,...(commitSubject?{commitSubject}:{}),exitCode:Number.isInteger(output?.exitCode)?output.exitCode:null,resultCount:safeInteger(output?.totalResults??output?.total),error:safeError(result?.error)};
+  return files.length||omitted||commitSubject||details.query||details.searchScope||(details.exitCode!==null&&details.exitCode!==0)||details.resultCount!==null?details:null;
 }
 const summaryCache=new WeakMap();
 function changeStats(pair,maxCells=Infinity){

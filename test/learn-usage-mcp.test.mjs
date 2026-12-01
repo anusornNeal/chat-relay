@@ -239,6 +239,17 @@ try {
   assert.equal(calls.filter((path) => path === "/usage/prepare").length, 2);
   assert.equal(calls.filter((path) => path === "/usage/report").length, 3);
 
+  for (const content of ["Keep session status readable", "Show the actual change; password=fixture-sensitive"]) {
+    const saved = parseTool(await client.callTool({
+      name: "learn_put",
+      arguments: { key: "activity-preview-fixture", kind: "workflow", scope: "global", content },
+    }));
+    assert.ok(saved.item);
+    const event = monitorEvents.findLast(e => e.activity?.tool === "learn_put");
+    assert.match(event.activity.change.summary, /Keep session status readable|Show the actual change/);
+    assert.equal(event.activity.accountId, user.id);
+    assert.ok(!JSON.stringify(event).includes("fixture-sensitive"));
+  }
   const [emptyClientTransport, emptyServerTransport] = InMemoryTransport.createLinkedPair();
   const emptyServer = createMcpServer(env, { ...user, id: "user-empty" });
   const emptyClient = new Client({ name: "empty-learn-test", version: "1.0.0" });

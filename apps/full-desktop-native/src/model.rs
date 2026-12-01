@@ -72,7 +72,7 @@ fn job_label(job: &Value) -> &str {
 fn tone(status: &str) -> Color {
     let (r, g, b) = match status {
         "working" | "running" => (155, 179, 237),
-        "connected" | "completed" | "passed" | "pass" => (131, 198, 163),
+        "active" | "connected" | "completed" | "passed" | "pass" => (131, 198, 163),
         "issue" => (233, 156, 165),
         "failed" | "fail" | "outcome-unknown" | "denied" => (233, 156, 165),
         "blocked" | "connecting" | "disconnected" | "cancel-requested" => (223, 187, 141),
@@ -319,6 +319,7 @@ fn row_height(row: &Row) -> f32 {
             }
         }
         "meta" => 28.0,
+        "learn-summary" => 88.0,
         "file" | "session" => 42.0,
         "advanced" => 30.0,
         "diff-add" | "diff-del" | "diff-context" | "diff-hunk" => 23.0,
@@ -352,13 +353,20 @@ fn anchored_scroll(old: &ModelRc<Row>, new: &[Row], scroll_y: f32) -> f32 {
     }
     0.0
 }
+#[cfg(test)]
 fn session_display(s: &Value) -> Row {
+    session_display_at(s, 0)
+}
+fn session_display_at(s: &Value, elapsed_ms: u64) -> Row {
     let name = text(s, "title");
     let project = text(s, "project");
-    let live = text(s, "liveStatus");
+    let mut live = text(s, "liveStatus");
+    if s["activeForMs"].as_u64().is_some_and(|ms| elapsed_ms >= ms) {
+        live = "idle";
+    }
     let status = text(s, "status");
     let (caption, color) = if live == "working" {
-        ("Working", "working")
+        ("Active", "working")
     } else if matches!(
         status,
         "completed" | "failed" | "cancelled" | "blocked" | "ready-for-review"
@@ -366,6 +374,7 @@ fn session_display(s: &Value) -> Row {
         (label(status), status)
     } else {
         match live {
+            "active" => ("Active", "active"),
             "issue" => ("Issue", "issue"),
             "idle" => ("Idle", "idle"),
             _ => ("No activity", "idle"),
@@ -689,6 +698,7 @@ pub struct App {
     snapshot_at: Instant,
     tick_scheduled: bool,
     uptime_tick_scheduled: bool,
+    session_timer: slint::Timer,
     output: String,
     next_seq: u64,
     output_job: String,
@@ -738,6 +748,7 @@ impl App {
             snapshot_at: Instant::now(),
             tick_scheduled: false,
             uptime_tick_scheduled: false,
+            session_timer: slint::Timer::default(),
             output: String::new(),
             next_seq: 0,
             output_job: String::new(),
@@ -875,6 +886,7 @@ impl App {
         }
         self.remember();
         self.closed = true;
+        self.session_timer.stop();
         self.cancel();
         self.snapshot = Value::Null;
         self.clear_content();
@@ -893,6 +905,7 @@ impl App {
         }
     }
     pub fn disconnected(&mut self) {
+        self.session_timer.stop();
         if !self.visible() {
             return;
         }
@@ -1195,6 +1208,34 @@ impl App {
                 }
             })
         });
+    }
+    // Re-render locally at the next liveness boundary, without requesting a snapshot.
+    fn schedule_session_tick(&self) {
+        self.session_timer.stop();
+        if !self.visible() {
+            return;
+        }
+        let elapsed = self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let next = self
+            .sessions()
+            .iter()
+            .chain(std::iter::once(self.detail()))
+            .flat_map(|s| [s["activeForMs"].as_u64(), s["visibleForMs"].as_u64()])
+            .flatten()
+            .filter(|ms| *ms > elapsed)
+            .min();
+        if let Some(ms) = next {
+            self.session_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(ms - elapsed),
+                || {
+                    crate::with_app(|a| {
+                        a.render();
+                        a.schedule_session_tick();
+                    })
+                },
+            );
+        }
     }
     fn schedule_tick(&mut self) {
         if self.tick_scheduled
@@ -1548,6 +1589,7 @@ impl App {
         }
         self.schedule_tick();
         self.schedule_uptime_tick();
+        self.schedule_session_tick();
         if let Some(path) = self.pending_diff.take() {
             self.open_diff(path);
             if self.busy {
@@ -1562,6 +1604,20 @@ impl App {
     }
     fn append_inline_activity(&self, event: &Value, rows: &mut Vec<Row>, _elapsed: u64) {
         if let Some(learn) = self.inline_data.get("learn") {
+            if let Some(change) = learn.get("change") {
+                rows.push(passive(
+                    "learn-change",
+                    text(change, "key"),
+                    text(change, "scope"),
+                    "",
+                    "meta",
+                ));
+                let summary = text(change, "summary");
+                if !summary.is_empty() {
+                    rows.push(passive("learn-summary", summary, "", "", "learn-summary"));
+                }
+                return;
+            }
             let items = array(&learn["items"]);
             for (index, item) in items.iter().take(8).enumerate() {
                 let name = text(item, "key");
@@ -1939,7 +1995,9 @@ impl App {
             .find(|s| s["taskSessionId"] == selected)
             .unwrap_or(d);
         let s = if d.is_null() { session } else { d };
-        let session_view = session_display(if session.is_null() { s } else { session });
+        let elapsed_ms = self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let session_view =
+            session_display_at(if session.is_null() { s } else { session }, elapsed_ms);
         w.set_heading(if selected.is_empty() {
             "Overview".into()
         } else if s.is_null() {
@@ -1986,7 +2044,13 @@ impl App {
             .iter()
             .take(100)
             .filter(|s| transport::valid_id(text(s, "taskSessionId")))
-            .map(session_display)
+            .filter(|s| {
+                s["taskSessionId"] == selected
+                    || !s["visibleForMs"]
+                        .as_u64()
+                        .is_some_and(|ms| elapsed_ms >= ms)
+            })
+            .map(|s| session_display_at(s, elapsed_ms))
             .collect::<Vec<_>>();
         if !update_rows(&w.get_sessions(), &sessions) {
             w.set_sessions(model(sessions));
@@ -2212,11 +2276,17 @@ mod tests {
         let running = session_display(
             &json!({"taskSessionId":"s","title":"Chat deadbeef","status":"active","liveStatus":"working"}),
         );
-        assert_eq!(running.trailing.as_str(), "Working");
+        assert_eq!(running.trailing.as_str(), "Active");
         let unknown = session_display(
             &json!({"taskSessionId":"s","title":"Chat deadbeef","status":"active"}),
         );
         assert_eq!(unknown.trailing.as_str(), "No activity");
+        let recent = json!({"taskSessionId":"s","status":"active","liveStatus":"active","activeForMs":60000});
+        assert_eq!(
+            session_display_at(&recent, 59999).trailing.as_str(),
+            "Active"
+        );
+        assert_eq!(session_display_at(&recent, 60000).trailing.as_str(), "Idle");
     }
     #[test]
     fn learn_inline_details_display_only_bounded_metadata() {
@@ -2227,6 +2297,12 @@ mod tests {
         assert_eq!(rows[0].title.as_str(), "coding-style");
         assert_eq!(rows[0].trailing.as_str(), "Global");
         assert_eq!(rows[1].title.as_str(), "2 more memories");
+        a.inline_data = json!({"learn":{"change":{"key":"native-layout","scope":"project","summary":"Keep the session list compact"}}});
+        rows.clear();
+        a.append_inline_activity(&json!({"ok":true,"hasDetails":true}), &mut rows, 0);
+        assert_eq!(rows[0].title.as_str(), "native-layout");
+        assert_eq!(rows[1].title.as_str(), "Keep the session list compact");
+        assert_eq!(rows[1].kind.as_str(), "learn-summary");
     }
     #[test]
     fn changes_click_queues_during_refresh_and_same_click_collapses() {

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { humanizeToolCall } from "./toolcall-summary.mjs";
+import { activityPreview } from "./presentation-redaction.mjs";
 
 export function activityCategory(item) {
   if (item.category) return String(item.category);
@@ -146,8 +147,45 @@ function relativeLocation(value, project) {
   return parts.length > 3 ? "…/" + parts.slice(-3).join("/") : normalized.slice(0, 130);
 }
 
+// Extract a literal commit subject, never the surrounding command.
+function commitCommands(command){
+  if(typeof command!=="string"||command.length>16000)return [];
+  let start=0,quote="",escaped=false;
+  const segments=[];
+  for(let i=0;i<command.length;i++){
+    const c=command[i];
+    if(escaped){escaped=false;continue;}
+    if(c==="\\"&&quote!=="'"){escaped=true;continue;}
+    if(quote){if(c===quote)quote="";continue;}
+    if(c==="'"||c==='"'){quote=c;continue;}
+    if(c===";"||c==="&"||c==="|"||c==="\n"){segments.push(command.slice(start,i));start=i+1;}
+  }
+  segments.push(command.slice(start));
+  return segments.filter(segment=>/^\s*git(?:\.exe)?\s+commit(?:\s|$)/i.test(segment));
+}
+function commitSubject(command){
+  for(const segment of commitCommands(command)){
+    const match=segment.match(/(?:^|\s)(?:-m\s+|--message(?:=|\s+))(["'])(.*?)\1(?:\s|$)/);
+    if(!match||!match[2]||/[\r\n]/.test(match[2])||match[1]==='"'&&/[$%\x60\\]/.test(match[2]))continue;
+    return activityPreview(match[2],160);
+  }
+  return "";
+}
+
+// Prefer the observed Git summary over a literal argument when available.
+export function observedCommitSubject(command,stdout){
+  if(!commitCommands(command).length||typeof stdout!=="string")return "";
+  const lines=stdout.slice(-16000).split(/\r?\n/);
+  for(let i=lines.length-1;i>=0;i--){
+    const match=lines[i].match(/^\[[^\]\r\n]{1,200} [0-9a-f]{4,64}\] ([^\r\n]{1,1000})$/i);
+    if(match)return activityPreview(match[1],160);
+  }
+  return "";
+}
+
 function terminalTitle(payload) {
   const command = String(payload.command || "");
+  if (commitCommands(command).length) return "Commit changes";
   if (/\bGet-Command\s+(?:rg|ripgrep)\b/i.test(command)) return "Check ripgrep availability";
   const toolCheck = command.match(/\bGet-Command\s+([a-z][a-z0-9.-]{0,25})\b/i);
   if (toolCheck?.[1]) return "Check " + toolCheck[1] + " availability";
@@ -167,7 +205,6 @@ function terminalTitle(payload) {
   if (/\bnode\s+--test\b/i.test(command)) return "Run unit tests";
   if (/\bgit\s+diff\s+--check\b/i.test(command)) return "Validate Git changes";
   if (/\bgit\s+status\b/i.test(command) && !/\bgit\s+commit\b/i.test(command)) return "Review Git status";
-  if (/\bgit\s+commit\b/i.test(command)) return "Commit changes";
   if (/\bGet-ChildItem\b/i.test(command)) return "Inspect project files";
   const translated = humanizeToolCall(payload).replace(/\s+· in [^·]+$/, "");
   if (translated.startsWith("Run ")) {
@@ -230,6 +267,7 @@ export function describeToolActivity(payload = {}, allowedRoots = [], linkedCont
     case "terminal.exec":
     case "terminal.start":
       operation = terminalTitle(payload);
+      if (operation === "Commit changes") detail = commitSubject(payload.command);
       break;
     case "terminal.batch.start":
       operation = "Run " + count(payload.jobs) + " terminal tasks";

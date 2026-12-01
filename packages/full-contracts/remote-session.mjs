@@ -9,7 +9,7 @@ const exact=(value,fields)=>record(value)&&Object.keys(value).every(key=>fields.
 const relativePath=relative=>typeof relative==="string"&&relative.length>0&&relative.length<=512&&relative.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&![".git",".workspace",".relay-workspace-owner.json"].includes(part.toLowerCase())&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
 const descriptors={
   "full.session.ensure":{fields:["intent","taskSessionId","idempotencyKey","title","projectKey"],write:true},
-  "full.session.list":{fields:["after","limit"]},
+  "full.session.list":{fields:["after","limit","monitorSessionIds"]},
   "full.session.snapshot":{fields:["taskSessionId","consumerId","cursor"],session:true},
   "full.session.acknowledge":{fields:["taskSessionId","consumerId","cursor","revision"],session:true},
   "full.task.checkpoint":{fields:["taskSessionId","expectedRevision","facts"],session:true,write:true},
@@ -75,6 +75,7 @@ export function parseRemoteFullRequest(value){
   const input=record(value.input)?{...value.input}:value.input;
   require(exact(input,descriptor.fields),"full_invalid_remote_input");
   if(descriptor.session||Object.hasOwn(input,"taskSessionId"))require(id(input.taskSessionId),"full_invalid_session_id");
+  if(operation==="full.session.list"&&Object.hasOwn(input,"monitorSessionIds"))require(Array.isArray(input.monitorSessionIds)&&input.monitorSessionIds.length<=128&&input.monitorSessionIds.every(id)&&new Set(input.monitorSessionIds).size===input.monitorSessionIds.length,"full_invalid_page");
   if(operation==="full.session.ensure"){
     require(["create","ensure","resume","new-attempt"].includes(input.intent)&&id(input.idempotencyKey),"full_invalid_intent");
     if(["resume","new-attempt"].includes(input.intent))require(id(input.taskSessionId),"full_invalid_session_id");

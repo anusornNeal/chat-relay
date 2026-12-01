@@ -27,6 +27,7 @@ import packageMetadata from "../package.json";
 import { fullUnavailable, hasFullSessionRequest } from "../packages/full-contracts/index.mjs";
 import { automaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { learnMonitorMetadata, monitorAccountId, monitorActivityId } from "../packages/full-contracts/monitor-metadata.mjs";
+import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
 import { REMOTE_FULL_OPERATIONS, parseRemoteFullRequest, createAuthorizedFullInvocation } from "../packages/full-contracts/remote-session.mjs";
 
 const SERVICE_VERSION = String(packageMetadata.version || "0.0.0");
@@ -500,6 +501,7 @@ function compactLearnChange(change: LearnChange | null | undefined) {
     kind: change.kind,
     scope: change.scope,
     scopeKey: change.scopeKey,
+    ...(["created", "updated"].includes(change.type) ? { summary: activityPreview(change.summary) } : {}),
     confidence: change.confidence,
     previousConfidence: change.previousConfidence,
     at: change.at,

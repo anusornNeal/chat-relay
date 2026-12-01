@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import {describeFullMonitorActivity,MAX_MONITOR_ROWS} from "./monitor-activity.mjs";
+import {describeFullMonitorActivity,MAX_MONITOR_ROWS,SESSION_IDLE_MS,SESSION_HIDE_MS} from "./monitor-activity.mjs";
 import {createReadStream} from "node:fs";
 import path from "node:path";
 import {spawn} from "node:child_process";
@@ -90,9 +90,10 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
   async function snapshot({consumerId,cursor,input={},signal}){
     require(exact(input,["selectedId","after"])&&(input.selectedId===undefined||input.selectedId===null||id(input.selectedId))&&(input.after===undefined||input.after===""||id(input.after)),"full_invalid_presentation_input");
     const rawMonitor=monitorSnapshot();
+    const {sessionPresence,...publicMonitor}=rawMonitor??{};
     // Local labels are bounded and redacted before crossing the presentation
     // boundary. On authority loss, retain counters but not task/project labels.
-    const monitor=rawMonitor?{...rawMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-MAX_MONITOR_ROWS).map(row=>({
+    const monitor=rawMonitor?{...publicMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-MAX_MONITOR_ROWS).map(row=>({
       requestId:id(row.requestId)?row.requestId:"",taskSessionId:id(row.taskSessionId)?row.taskSessionId:null,hasDetails:row.hasDetails===true,at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
       category:text(row.category,32),icon:text(row.icon,8),operation:redactPresentationText(row.operation,128),
       project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,
@@ -112,16 +113,32 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         sessionAccess:"unavailable",monitor:{...monitor,activity:[]},commands:{"job.output":{available:false,reason:"Session access unavailable"},"changes.list":{available:false,reason:"Session access unavailable"},"changes.diff":{available:false,reason:"Session access unavailable"},"agent.quit":commandAvailability()["agent.quit"]},terminalEnabled:false};
     }
     const commands=commandAvailability(),terminal=allowTerminal&&currentScopes.includes("terminal");
-    const listed=await call("full.session.list",{after:input.after??"",limit:32},signal,true);
-    const sessions=listed.items.map(safeSession);
-    // Use only already available local display metadata, not another query.
-    for(const session of sessions){
-      const recent=monitor?.activity?.filter(row=>row.taskSessionId===session.taskSessionId)??[];
-      const last=recent.at(-1),project=recent.findLast(row=>row.project)?.project;
-      if(!session.project&&project)session.project=project;
-      session.lastActivityTime=last?.time??"";
-      session.liveStatus=recent.some(row=>row.status==="running")?"working":last?.ok===false?"issue":last?"idle":"unobserved";
+    const liveById=new Map();
+    if(Array.isArray(sessionPresence)){
+      for(const entry of sessionPresence.slice(0,127))if(id(entry.taskSessionId)&&Number.isFinite(entry.ageMs))liveById.set(entry.taskSessionId,entry);
+    }else{
+      // Compatibility with older monitor providers and presentation fixtures.
+      const current=Date.now();
+      for(const row of monitor?.activity??[]){
+        if(!id(row.taskSessionId))continue;
+        const previous=liveById.get(row.taskSessionId),at=Date.parse(row.at)+(row.durationMs??0);
+        liveById.set(row.taskSessionId,{ageMs:Number.isFinite(at)?Math.max(0,current-at):0,time:row.time,project:row.project||previous?.project,working:previous?.working||row.status==="running",failed:row.ok===false});
+      }
     }
+    const visibleIds=[...liveById].filter(([,entry])=>entry.working||entry.ageMs<SESSION_HIDE_MS).map(([key])=>key);
+    if(input.selectedId&&!visibleIds.includes(input.selectedId))visibleIds.push(input.selectedId);
+    const listed=await call("full.session.list",{after:input.after??"",limit:32,...(localMonitor?{monitorSessionIds:visibleIds.slice(0,128)}:{})},signal,true);
+    function withPresence(source){
+      const session=safeSession(source),entry=liveById.get(session.taskSessionId);
+      if(!session.project&&entry?.project)session.project=redactPresentationText(entry.project,64);
+      session.lastActivityTime=text(entry?.time,16);
+      const age=entry?.ageMs??Infinity;
+      session.liveStatus=entry?.working?"working":age<SESSION_IDLE_MS?(entry.failed?"issue":"active"):entry?"idle":"unobserved";
+      if(!entry?.working&&age<SESSION_IDLE_MS)session.activeForMs=Math.max(1,Math.ceil(SESSION_IDLE_MS-age));
+      if(source.automatic===true&&!entry?.working)session.visibleForMs=Math.max(0,Math.ceil(SESSION_HIDE_MS-age));
+      return session;
+    }
+    const sessions=listed.items.map(withPresence).filter(session=>session.visibleForMs!==0||session.taskSessionId===input.selectedId);
     let detail=null,selectedUnavailable=false;
     if(input.selectedId){
       let source;
@@ -142,7 +159,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       lastObservedJobs.delete(input.selectedId);
       if(currentJob)lastObservedJobs.set(input.selectedId,currentJob.jobId);
       while(lastObservedJobs.size>32)lastObservedJobs.delete(lastObservedJobs.keys().next().value);
-      detail={...safeSession(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
+      detail={...withPresence(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
         job:jobView(currentJob),jobs,
         activity:(monitor?.activity?.some(row=>row.taskSessionId===input.selectedId)?monitor.activity.filter(row=>row.taskSessionId===input.selectedId):(activities.get(input.selectedId)??[])).slice(-MAX_MONITOR_ROWS),
         changes:(facts.changedFiles??[]).slice(0,100).map(p=>redactPresentationText(p,512)),
