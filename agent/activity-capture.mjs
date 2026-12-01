@@ -29,7 +29,26 @@ export function displayActivityPath(value){
   const result=absolute?parts.at(-1):normalized;
   return result&&result.length<=512&&presentationChangePath(result)&&redactPresentationText(result,512)===result?result:"";
 }
-const detailActions=new Set(["fs.editMany","full.workspace.edit","fs.edit","fs.write","fs.delete","fs.read","full.workspace.read","fs.readMany","fs.readMany.relative","fs.batch","fs.batch.compact","fs.search.results","terminal.exec","terminal.exec.compact","terminal.read","terminal.read.compact","full.job.read"]);
+const detailActions=new Set(["fs.editMany","full.workspace.edit","fs.edit","fs.write","fs.delete","fs.read","full.workspace.read","fs.readMany","fs.readMany.relative","fs.batch","fs.batch.compact","fs.search.start","fs.search.results","full.intelligence.search","full.intelligence.symbols","terminal.exec","terminal.exec.compact","terminal.read","terminal.read.compact","full.job.read"]);
+// Capture only explicitly supplied search terms or quoted literal rg/Select-String
+// patterns. Never retain shell scripts, environment values or command output.
+export function describeLocalSearch(payload){
+  const action=payload?.action==="full.invoke"?payload.operation:payload?.action;
+  const input=payload?.action==="full.invoke"?payload.input??{}:payload??{};
+  let query="",scope="";
+  if(action==="fs.search.start"){query=input.pattern;scope=displayActivityPath(input.path);}
+  else if(["full.intelligence.search","full.intelligence.symbols"].includes(action)){query=input.query;}
+  else if(["terminal.exec","terminal.exec.compact","terminal.start"].includes(action)&&typeof input.command==="string"&&input.command.length<=16000){
+    const patterns=[];
+    // Support common quoted literal search arguments, not shell expansion.
+    for(const m of input.command.matchAll(/(?:^|[;|\n]\s*)\s*(?:rg|Select-String)\s+(?:(?:-(?:C|A|B)\s+\d+|--?[A-Za-z0-9-]+)\s+)*(?:'([^'\r\n]{1,180})'|"([^"$\x60\r\n]{1,180})")/gi)){
+      patterns.push(m[1]??m[2]);if(patterns.length===3)break;
+    }
+    query=patterns.join(" · ");
+  }
+  const safe=value=>typeof value==="string"&&value.length<=512?redactPresentationText(value.replace(/[\r\n\t]/g," "),180):"";
+  return {query:safe(query),searchScope:safe(scope)};
+}
 export function captureActivityFor(payload){
   const action=payload?.action==="full.invoke"?payload.operation:payload?.action;
   return detailActions.has(action)?createActivityCapture():null;
@@ -130,14 +149,15 @@ export function finishActivityCapture(capture,payload,result){
       add(typeof source==="string"?source:source?.path,index,row?.ok===true||single&&result?.ok!==false?"completed":row?.ok===false||result?.ok===false?"failed":"unknown","read",row?.error??result?.error);
     }
   }
-  // Only bounded, selected non-content metadata. No raw commands, output,
-  // search queries, Learn values, credentials or arbitrary response objects.
-  const details={files,omitted,exitCode:Number.isInteger(output?.exitCode)?output.exitCode:null,resultCount:safeInteger(output?.totalResults??output?.total),error:safeError(result?.error)};
-  return details;
+  // Bounded display metadata only. No raw commands, output, Learn values,
+  // or arbitrary response objects. Search terms use display redaction.
+  const search=describeLocalSearch(payload);
+  const details={files,omitted,...search,exitCode:Number.isInteger(output?.exitCode)?output.exitCode:null,resultCount:safeInteger(output?.totalResults??output?.total),error:safeError(result?.error)};
+  return files.length||omitted||details.query||details.searchScope||(details.exitCode!==null&&details.exitCode!==0)||details.resultCount!==null?details:null;
 }
 export function projectActivityDetails(details){
   if(!details)return {files:[],available:false};
-  return {available:true,omitted:details.omitted??0,exitCode:details.exitCode,resultCount:details.resultCount,error:details.error,
+  return {available:true,omitted:details.omitted??0,query:details.query??"",searchScope:details.searchScope??"",exitCode:details.exitCode,resultCount:details.resultCount,error:details.error,
     files:details.files.map(({pair,...file})=>{
       const stats=historicalDiff(pair,{includeText:false});
       return {...file,diffAvailable:stats.state==="ready",additions:stats.additions,deletions:stats.deletions};

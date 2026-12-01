@@ -78,7 +78,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
         // that do not embed arbitrary request data. Search/filter and unknown
         // arguments are deliberately not forwarded.
         const label=action.startsWith("full.")?clean(payload.monitorOperation,128)||describeFullMonitorActivity(action):action==="terminal.start"?"Start background task":action.startsWith("fs.search.")?(action==="fs.search.start"?"Search project files":"Read search results"):detailed.has(action)?clean(payload.operation,128):humanizeToolCall({action});
-        remember(key,{requestId:"monitor-"+(++sequence),...stamp(),action,category,icon:activityIcon({action,category,operation:label})||(category==="Full"?"⚙":"·"),operation:label||humanizeToolCall({action}),project:clean(payload.project,64),taskSessionId:typeof payload.monitorTaskSessionId==="string"?code(payload.monitorTaskSessionId):null,status:"running",ok:null,durationMs:null,requestBytes:bytes(payload.requestBytes),responseBytes:null,error:"",detail:detailed.has(action)?clean(payload.detail,160):""});
+        remember(key,{requestId:"monitor-"+(++sequence),...stamp(),action,category,icon:activityIcon({action,category,operation:label})||(category==="Full"?"⚙":"·"),operation:label||humanizeToolCall({action}),project:clean(payload.project,64),taskSessionId:typeof payload.monitorTaskSessionId==="string"?code(payload.monitorTaskSessionId):null,status:"running",ok:null,durationMs:null,requestBytes:bytes(payload.requestBytes),responseBytes:null,error:"",query:clean(payload.query,180),searchScope:clean(payload.searchScope,180),detail:detailed.has(action)?clean(payload.detail,160):""});
       }else if(event==="tool:end"){
         const key=payload.requestId;if(!running.delete(key))return;
         if(payload.ok===false)errors++;
@@ -89,7 +89,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
       }else if(event==="learn"){
         learnEvents++;
         const activity=payload.activity??{},tool=code(activity.tool);
-        const rowId="learn-"+(++sequence);remember(rowId,{requestId:rowId,...stamp(),action:"learn",category:"Learn",icon:"🧠",operation:learnLabels[tool]||"Learn activity",project:clean(activity.projectKey??(activity.scope==="project"?activity.scopeKey:null),64),status:"done",ok:true,durationMs:null});
+        const change=activity.change??{},rowId="learn-"+(++sequence);remember(rowId,{requestId:rowId,...stamp(),action:"learn",category:"Learn",icon:"🧠",operation:learnLabels[tool]||"Learn activity",project:clean(change.scope==="project"?change.scopeKey:activity.projectKey,64),detail:[clean(change.key,100),clean(change.scope??activity.scopeSummary,50)].filter(Boolean).join(" · "),status:activity.ok===false?"failed":"done",ok:activity.ok!==false,durationMs:bytes(activity.durationMs)});
       }else return false;
       return true;
     },

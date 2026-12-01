@@ -37,6 +37,8 @@ fn open(quit: bool) {
         w.on_select_session(|id| with_app(|a| a.select(id.to_string())));
         w.on_select_tab(|tab| with_app(|a| a.tab(tab)));
         w.on_row_clicked(|id| with_app(|a| a.row(id.as_str())));
+        w.on_editor_file(|id| with_app(|a| a.editor_file(id.as_str())));
+        w.on_close_editor(|| with_app(|a| a.close_editor()));
         w.on_session_search(|q| {
             with_app(|a| {
                 a.session_search = q.to_string();

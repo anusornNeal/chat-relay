@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {FileManager} from "../../agent/file-manager.mjs";
-import {createActivityCapture,captureActivityFor,runActivityCapture,finishActivityCapture,recordActivityEdit,historicalDiff,projectActivityDetails,displayActivityPath} from "../../agent/activity-capture.mjs";
+import {createActivityCapture,captureActivityFor,runActivityCapture,finishActivityCapture,recordActivityEdit,historicalDiff,projectActivityDetails,displayActivityPath,describeLocalSearch} from "../../agent/activity-capture.mjs";
 import {createMonitorActivity} from "../../agent/monitor-activity.mjs";
 import {createDesktopService} from "../../agent/full-desktop-broker.mjs";
 
@@ -65,6 +65,38 @@ test("historical diff handles empty, newline and distant edits",()=>{
    assert.deepEqual([full.additions,full.deletions],[add,del]);
    assert.deepEqual([stats.additions,stats.deletions],[add,del]);
  }
+});
+test("local monitor snapshots and historical diff never authorize through Cloudflare; remote output still does",async()=>{
+ const principal={accountId:"owner",agentId:"agent",scopes:["read","terminal"]};
+ let authCalls=0,dispatchCalls=0;
+ const monitor=createMonitorActivity();
+ monitor.accept("tool:start",{requestId:"r",action:"fs.editMany",operation:"Edit a.kt"});
+ monitor.accept("tool:end",{requestId:"r",ok:true,activityDetails:{files:[{fileId:"0",path:"a.kt",kind:"modified",outcome:"completed",pair:{before:"old\n",after:"new\n"}}]}});
+ const service=createDesktopService({principal,localMonitor:true,allowTerminal:true,monitorSnapshot:()=>monitor.snapshot(),monitorDetails:(id,file)=>monitor.detail(id,file),authorizePrincipal:async()=>{authCalls++;throw Object.assign(Error("offline"),{code:"full_desktop_authorization_unavailable"});},dispatch:async()=>{dispatchCalls++;return {ok:true,result:{items:[],next:null}};},readChanges:async(_inv,input)=>({taskSessionId:input.taskSessionId,state:"ready",files:[]})});
+ const cursor={producerEpoch:"epoch",consumerId:"gui",sequence:1};
+ for(let i=0;i<4;i++){
+   const view=await service.snapshot({cursor,consumerId:"gui"});
+   assert.equal(view.monitor.activity[0].hasDetails,true);
+   assert.equal((await service.command({action:"activity.detail",input:{activityId:"monitor-1"}})).files[0].path,"a.kt");
+   assert.match((await service.command({action:"activity.diff",input:{activityId:"monitor-1",fileId:"0"}})).text,/-old\n\+new/);
+   await service.command({action:"changes.list",input:{taskSessionId:"s"}});
+   await service.command({action:"changes.diff",input:{taskSessionId:"s",relativePath:"a.kt"}});
+ }
+ assert.equal(authCalls,0);assert.equal(dispatchCalls,4);
+ await assert.rejects(service.command({action:"job.output",input:{taskSessionId:"s",jobId:"j",afterSeq:0}}),/offline/);
+ assert.equal(authCalls,1);
+ const view=await service.snapshot({cursor,consumerId:"gui"});
+ assert.equal(view.monitor.activity.length,1);
+ assert.equal(authCalls,1);
+ await assert.rejects(service.command({action:"activity.diff",input:{activityId:"monitor-1",fileId:"../secret"}}),/full_invalid_presentation_input/);
+});
+test("local search shows bounded actual pattern and avoids empty successful terminal details",()=>{
+ assert.deepEqual(describeLocalSearch({action:"fs.search.start",path:"src",pattern:"refreshAuthority"}),{query:"refreshAuthority",searchScope:"src"});
+ assert.equal(describeLocalSearch({action:"terminal.exec",command:"rg -n -C 3 'refreshAuthority' agent; rg -n 'monitorSnapshot' agent"}).query,"refreshAuthority · monitorSnapshot");
+ assert.equal(describeLocalSearch({action:"terminal.exec",command:"rg $env:SECRET agent"}).query,"");
+ const d=finishActivityCapture(createActivityCapture(),{action:"fs.search.start",path:"src",pattern:"refreshAuthority"},{totalResults:4});
+ assert.equal(d.resultCount,4);assert.equal(d.query,"refreshAuthority");
+ assert.equal(finishActivityCapture(createActivityCapture(),{action:"terminal.exec",command:"git status"},{exitCode:0}),null);
 });
 test("activity IPC requires current read authority, supports lazy diff and expires",async()=>{
  let clock=Date.now(),allowed=true;

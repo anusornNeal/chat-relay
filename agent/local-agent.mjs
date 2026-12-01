@@ -21,7 +21,7 @@ import {
 import { humanizeToolCall } from "./toolcall-summary.mjs";
 import { describeToolActivity } from "./toolcall-context.mjs";
 import { createMonitorActivity, describeFullMonitorActivity } from "./monitor-activity.mjs";
-import {captureActivityFor,runActivityCapture,finishActivityCapture} from "./activity-capture.mjs";
+import {captureActivityFor,runActivityCapture,finishActivityCapture,describeLocalSearch} from "./activity-capture.mjs";
 import { toolErrorGuidance } from "./tool-error-guidance.mjs";
 import {
   HeartbeatAckWatchdog,
@@ -607,6 +607,7 @@ function connect() {
     const capture=monitorEnabled&&(action!=="full.invoke"||ownedFull)?captureActivityFor(message.payload):null;
     const captured=result=>{try{return finishActivityCapture(capture,message.payload,result);}catch{return null;}};
     emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes,
+      ...(monitorEnabled&&(action!=="full.invoke"||ownedFull)?describeLocalSearch(message.payload):{}),
       ...(ownedFull?{monitorAction:message.payload.operation,monitorOperation:describeFullMonitorActivity(message.payload.operation,message.payload.input),monitorTaskSessionId:message.payload.input?.taskSessionId}: {}) });
     fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);
     let scheduleMeta = { lane: "unknown", queueWaitMs: 0, queueDepthAtStart: 0, activeAtStart: 0 };

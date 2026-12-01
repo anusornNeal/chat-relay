@@ -1,4 +1,4 @@
-import { LineEdit, ListView, TextEdit, ComboBox, AboutSlint, Palette } from "std-widgets.slint";
+import { LineEdit, ListView, TextEdit, ComboBox, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Regular.ttf";
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Bold.ttf";
 
@@ -52,7 +52,7 @@ component Entry inherits Rectangle {
             if root.entry.subtitle != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 34px)/2 + 19px; text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; vertical-alignment: center; }
         }
         Rectangle {
-            width: root.entry.kind == "file" ? 73px : root.entry.icon != "" ? 110px : 78px;
+            width: root.entry.kind == "file" ? (root.entry.trailing == "" ? 0px : 65px) : root.entry.icon != "" ? 86px : 78px;
             Text { x: 0px; width: parent.width; height: 17px; y: root.entry.metrics == "" ? (parent.height - self.height)/2 : (parent.height - 32px)/2; text: root.entry.trailing; color: #a0acc2; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
             if root.entry.metrics != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 32px)/2 + 17px; text: root.entry.metrics; color: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #929baa; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
         }
@@ -63,7 +63,7 @@ component Entry inherits Rectangle {
         }
         if root.entry.expandable: Rectangle {
             width: 13px;
-            Image { width: 13px; height: 13px; y: (parent.height - self.height)/2; source: root.entry.expanded ? @image-url("chevrondown.svg") : @image-url("chevron.svg"); }
+            Image { width: 13px; height: 13px; y: (parent.height - self.height)/2; source: root.entry.kind == "file" ? @image-url("chevron.svg") : root.entry.expanded ? @image-url("chevrondown.svg") : @image-url("chevron.svg"); }
         }
     }
     touch := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; enabled: root.entry.interactive; mouse-cursor: root.entry.interactive ? pointer : default; clicked => { root.clicked(); } }
@@ -110,6 +110,15 @@ export component RelayWindow inherits Window {
     private property <bool> show-about: false;
     in property <[Row]> sessions;
     in property <[Row]> rows;
+    in property <bool> editor-open;
+    in property <string> editor-title;
+    in property <string> editor-source;
+    in property <string> editor-selected;
+    in property <[Row]> editor-files;
+    in property <[Row]> editor-lines;
+    in property <int> editor-width: 400;
+    private property <float> split-ratio: 0.5;
+    callback editor-file(string); callback close-editor();
     in property <[string]> jobs;
     in property <int> job-index;
     in property <string> selected-id;
@@ -138,6 +147,7 @@ export component RelayWindow inherits Window {
     callback session-search(string); callback activity-search(string); callback filter-issues(bool);
     callback page(int); callback select-job(int); callback read-more(); callback show-details(); callback clear-details(); callback quit-agent();
     VerticalLayout {
+        x: 0px; y: 0px; width: root.width; height: root.height;
         spacing: 0;
         Rectangle {
             height: 49px; background: #131418;
@@ -156,7 +166,7 @@ export component RelayWindow inherits Window {
         Rectangle { height: 1px; background: #292c34; }
         HorizontalLayout {
             spacing: 0;
-            Rectangle {
+            if !root.editor-open || root.width >= 1200px: Rectangle {
                 width: 234px; background: #121317;
                 VerticalLayout {
                     padding: 12px; spacing: 8px;
@@ -176,11 +186,14 @@ export component RelayWindow inherits Window {
                     }
                 }
             }
-            Rectangle { width: 1px; background: #292c34; }
-            Rectangle {
+            if !root.editor-open || root.width >= 1200px: Rectangle { width: 1px; background: #292c34; }
+            workspace := Rectangle {
                 horizontal-stretch: 1;
+                private property <length> left-width: root.editor-open ? (self.width - 7px) * root.split-ratio : self.width;
+                Rectangle {
+                x: 0px; y: 0px; width: workspace.left-width; height: parent.height; clip: true;
                 VerticalLayout {
-                    padding: 24px; spacing: 10px;
+                    padding: root.editor-open ? 14px : 24px; spacing: 10px;
                     Text { text: root.heading; color: #e9ebf0; font-size: 24px; font-weight: 700; overflow: elide; }
                     Text { text: root.metadata; color: #969ead; font-size: 12px; overflow: elide; }
                     if root.selected-id == "": HorizontalLayout {
@@ -208,7 +221,7 @@ export component RelayWindow inherits Window {
                         SmallButton { label: "All"; active: !root.issues-only; clicked => { root.issues-only = false; root.filter-issues(false); } }
                         SmallButton { label: "Issues"; active: root.issues-only; clicked => { root.issues-only = true; root.filter-issues(true); } }
                         Rectangle { horizontal-stretch: 1; }
-                        LineEdit { width: 180px; font-family: "LINE Seed Sans TH"; placeholder-text: "Search activity"; edited(text) => { root.activity-search(text); } }
+                        LineEdit { width: root.editor-open ? 110px : 180px; font-family: "LINE Seed Sans TH"; placeholder-text: "Search activity"; edited(text) => { root.activity-search(text); } }
                     }
                     if root.tab == 2: HorizontalLayout {
                         ComboBox { model: root.jobs; current-index: root.job-index; enabled: root.jobs.length > 0 && !root.busy; selected(value) => { root.select-job(self.current-index); } }
@@ -220,13 +233,70 @@ export component RelayWindow inherits Window {
                         vertical-stretch: 1;
                         for row in root.rows: InlineItem { entry: row; selected: root.selected-row == row.id; clicked => { root.row-clicked(row.id); } }
                     }
-                    if root.tab == 2 || (root.tab == 1 && root.content != ""): Rectangle {
+                    if root.tab == 2: Rectangle {
                         background: #13161c; border-width: 1px; border-color: #292c34; border-radius: 5px; vertical-stretch: 2;
                         TextEdit { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.content; read-only: true; font-family: "LINE Seed Sans TH"; font-size: 12px; }
                     }
                 }
+                }
+                if root.editor-open: Rectangle {
+                    x: workspace.left-width; y: 0px; width: 7px; height: parent.height;
+                    background: divider-touch.has-hover || divider-touch.pressed ? #53647f : #292c34;
+                    divider-touch := TouchArea {
+                        width: parent.width; height: parent.height; mouse-cursor: ew-resize;
+                        moved => { if self.pressed { root.split-ratio = clamp((workspace.left-width + self.mouse-x - self.pressed-x) / (workspace.width - 7px), 0.28, 0.72); } }
+                    }
+                }
+                if root.editor-open: Rectangle {
+                    x: workspace.left-width + 7px; y: 0px; width: parent.width - self.x; height: parent.height;
+                    clip: true; background: #14171d;
+                    VerticalLayout {
+                        spacing: 0;
+                        Rectangle {
+                            height: 42px; background: #20232a;
+                            HorizontalLayout {
+                                padding: 6px; spacing: 5px;
+                                Text { text: "Changes"; font-weight: 700; color: #e9ebf0; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                SmallButton { label: "Close"; clicked => { root.close-editor(); } }
+                            }
+                        }
+                        Rectangle {
+                            height: 53px; background: #191c23;
+                            VerticalLayout {
+                                padding: 8px; spacing: 3px;
+                                Text { text: root.editor-title; color: #e9ebf0; font-size: 13px; overflow: elide; }
+                                Text { text: root.editor-source; color: #969ead; font-size: 11px; }
+                            }
+                        }
+                        // Independent viewport: Activity never contains code rows.
+                        code-view := ListView {
+                            vertical-stretch: 1;
+                            horizontal-scrollbar-policy: as-needed;
+                            for line in root.editor-lines: Rectangle {
+                                height: 23px; width: max(code-view.visible-width, root.editor-width * 1px);
+                                background: line.kind == "diff-add" ? #172a23 : line.kind == "diff-del" ? #2b1c24 : #14171d;
+                                Text { x: 0px; width: 35px; height: parent.height; text: line.subtitle; color: #788496; font-family: "Cascadia Mono"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { x: 39px; width: 35px; height: parent.height; text: line.trailing; color: #788496; font-family: "Cascadia Mono"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { x: 86px; width: parent.width - 86px; height: parent.height; text: line.title; font-family: "Cascadia Mono"; font-size: 12px; vertical-alignment: center; color: line.kind == "diff-add" ? #9dd5b5 : line.kind == "diff-del" ? #e8a0a0 : line.kind == "diff-hunk" ? #8daddd : #b2bdce; }
+                            }
+                        }
+                        Rectangle { height: 1px; background: #292c34; }
+                        if root.editor-files.length > 0: Rectangle {
+                            height: min(185px, 32px + root.editor-files.length * 43px); background: #191c23;
+                            VerticalLayout {
+                                spacing: 0;
+                                Text { height: 28px; text: "Changed files"; color: #969ead; font-size: 12px; vertical-alignment: center; }
+                                ListView {
+                                    vertical-stretch: 1;
+                                    for file in root.editor-files: Entry { entry: file; selected: root.editor-selected == file.id; clicked => { root.editor-file(file.id); } }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if root.inspector != "": Rectangle {
+            if root.inspector != "" && !root.editor-open: Rectangle {
                 width: 260px; background: #14161a;
                 VerticalLayout {
                     padding: 14px;

@@ -21,7 +21,7 @@ const safeSession=s=>({taskSessionId:s.taskSessionId,title:redactPresentationTex
   createdAt:text(s.createdAt,40),updatedAt:text(s.updatedAt,40),activity:[],changes:[]});
 
 /** Account-bound local monitor. Owned output/Git display reads and confirmed local Quit only. */
-export function createDesktopService({principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot=()=>null,monitorDetails,requestQuit,readChanges}){
+export function createDesktopService({principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot=()=>null,monitorDetails,localMonitor=false,requestQuit,readChanges}){
   require(principal&&id(principal.accountId)&&id(principal.agentId)&&Array.isArray(principal.scopes)&&principal.scopes.includes("read")&&typeof dispatch==="function","full_invalid_presentation_configuration");
   principal={accountId:principal.accountId,agentId:principal.agentId,scopes:[...principal.scopes]};
   const activities=new Map(),lastObservedJobs=new Map();
@@ -42,14 +42,18 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     require(currentScopes.includes("read"),"full_presentation_permission_denied");
     authorizedAt=performance.now();
   }
-  const permitted=(operation,input)=>{
+  // The private, owner-epoch-bound presentation pipe already authenticates the local GUI.
+  // Read-only local monitoring uses only its original account/agent grants; never request cloud authorization per view.
+  const localScopes=principal.scopes;
+  const viewScopes=()=>localMonitor?localScopes:currentScopes;
+  const permitted=(operation,input,local=false)=>{
     const parsed=parseRemoteFullRequest({operation,input});
-    require(parsed.requiredScopes.every(scope=>currentScopes.includes(scope))&&(!parsed.requiredScopes.includes("terminal")||allowTerminal),"full_presentation_permission_denied");
+    require(parsed.requiredScopes.every(scope=>(local&&localMonitor?localScopes:currentScopes).includes(scope))&&(!parsed.requiredScopes.includes("terminal")||allowTerminal),"full_presentation_permission_denied");
     return createAuthorizedFullInvocation({operation:parsed.operation,input:parsed.input},{accountId:principal.accountId,agentId:principal.agentId});
   };
-  async function call(operation,input,signal){
+  async function call(operation,input,signal,local=false){
     require(!signal?.aborted,"full_cancelled_before_start");
-    const result=await dispatch(permitted(operation,input));
+    const result=await dispatch(permitted(operation,input,local));
     require(result?.ok===true,result?.error??"full_presentation_failed");
     return result.result;
   }
@@ -57,9 +61,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const terminal=allowTerminal&&currentScopes.includes("terminal");
     return {
       "job.output":{available:terminal,reason:terminal?null:"Local terminal permission unavailable"},
-      "changes.list":{available:currentScopes.includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
-      "changes.diff":{available:currentScopes.includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
-      ...(typeof monitorDetails==="function"?{"activity.detail":{available:currentScopes.includes("read")},"activity.diff":{available:currentScopes.includes("read")}}:{}),
+      "changes.list":{available:viewScopes().includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
+      "changes.diff":{available:viewScopes().includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
+      ...(typeof monitorDetails==="function"?{"activity.detail":{available:viewScopes().includes("read")},"activity.diff":{available:viewScopes().includes("read")}}:{}),
       "agent.quit":{available:typeof requestQuit==="function",reason:typeof requestQuit==="function"?null:"Local agent lifecycle unavailable"}
     };
   }
@@ -94,9 +98,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,
       durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null,elapsedMs:Number.isFinite(row.elapsedMs)?Math.max(0,row.elapsedMs):null,
       requestBytes:Number.isSafeInteger(row.requestBytes)&&row.requestBytes>=0?row.requestBytes:null,responseBytes:Number.isSafeInteger(row.responseBytes)&&row.responseBytes>=0?row.responseBytes:null,
-      error:text(row.error,96),detail:redactPresentationText(row.detail,160)
+      error:text(row.error,96),detail:redactPresentationText(row.detail,160),query:redactPresentationText(row.query,180),searchScope:redactPresentationText(row.searchScope,180)
     }))}:null;
-    try{await refreshAuthority(false,signal);}
+    try{require(!signal?.aborted,"full_cancelled_before_start");if(!localMonitor)await refreshAuthority(false,signal);}
     catch(error){
       // The local pipe remains authenticated while the cloud is offline.
       // Never return account/task data without fresh or cached current grants.
@@ -106,12 +110,12 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         sessionAccess:"unavailable",monitor:{...monitor,activity:[]},commands:{"job.output":{available:false,reason:"Session access unavailable"},"changes.list":{available:false,reason:"Session access unavailable"},"changes.diff":{available:false,reason:"Session access unavailable"},"agent.quit":commandAvailability()["agent.quit"]},terminalEnabled:false};
     }
     const commands=commandAvailability(),terminal=allowTerminal&&currentScopes.includes("terminal");
-    const listed=await call("full.session.list",{after:input.after??"",limit:32},signal);
+    const listed=await call("full.session.list",{after:input.after??"",limit:32},signal,true);
     const sessions=listed.items.map(safeSession);
     let detail=null,selectedUnavailable=false;
     if(input.selectedId){
       let source;
-      try{source=await call("full.session.snapshot",{taskSessionId:input.selectedId,consumerId},signal);}
+      try{source=await call("full.session.snapshot",{taskSessionId:input.selectedId,consumerId},signal,true);}
       catch(error){
         // A saved selection may have been explicitly deleted since the list
         // read. Clear its view without exposing whether another owner has it.
@@ -158,7 +162,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       // The private local presentation endpoint is authenticated. Quit is local lifecycle control, not remote task authority.
       requestQuit();return {acknowledged:true};
     }
-    await refreshAuthority(true,signal);
+    const localRead=localMonitor&&["activity.detail","activity.diff","changes.list","changes.diff"].includes(action);
+    require(!signal?.aborted,"full_cancelled_before_start");
+    if(!localRead)await refreshAuthority(true,signal);
     const commands=commandAvailability();
     require(Object.hasOwn(commands,action)&&commands[action].available,"full_presentation_permission_denied");
     if(action==="activity.detail"||action==="activity.diff"){
@@ -174,10 +180,10 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         (action==="changes.list"||typeof input.relativePath==="string"),"full_invalid_presentation_input");
       const expectedAuthority=authorityVersion;
       try{
-        const invocation=permitted("full.session.snapshot",{taskSessionId:input.taskSessionId,consumerId:"presentation-changes"});
+        const invocation=permitted("full.session.snapshot",{taskSessionId:input.taskSessionId,consumerId:"presentation-changes"},true);
         const result=await readChanges(invocation,input,signal,redactPresentationText);
         require(!signal?.aborted,"full_cancelled_before_start");
-        require(expectedAuthority===authorityVersion&&currentScopes.includes("read"),"full_presentation_permission_denied");
+        require(localRead?localScopes.includes("read"):expectedAuthority===authorityVersion&&currentScopes.includes("read"),"full_presentation_permission_denied");
         require(result?.taskSessionId===input.taskSessionId&&Buffer.byteLength(JSON.stringify(result))<=48000,"full_invalid_presentation_result");
         return result;
       }catch(error){
@@ -217,7 +223,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
   const initialDigest=await binaryDigest();
   const {createPresentationEndpoint}=await import(pathToFileURL(path.join(root,"packages/full-runtime/src/host/presentation.mjs")).href);
   require(typeof authorizePrincipal==="function","full_presentation_permission_denied");
-  const service=createDesktopService({principal,dispatch,allowTerminal,authorizePrincipal,monitorSnapshot,monitorDetails,requestQuit,readChanges});
+  const service=createDesktopService({principal,dispatch,allowTerminal,authorizePrincipal,monitorSnapshot,monitorDetails,localMonitor:typeof monitorDetails==="function",requestQuit,readChanges});
   const boundAccountId=principal.accountId;
   const presentation=await createPresentationEndpoint({ownerEpoch:host.ownerEpoch,directory:path.join(sessionDirectory,"presentation"),snapshot:service.snapshot,command:service.command});
   let child,closed=false,exitResult=null,state="closed",opening=null,openController=null,closing=null;
