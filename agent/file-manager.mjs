@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { deduplicateSearchPreviews } from "./fs-batch-preview.mjs";
-import {recordActivityEdit} from "./activity-capture.mjs";
+import {captureActivityBefore,recordActivityEdit} from "./activity-capture.mjs";
 
 const MAX_READ_BYTES = 256 * 1024;
 const DEFAULT_READ_RESPONSE_BYTES = 32 * 1024;
@@ -561,10 +561,26 @@ export class FileManager {
     if (typeof content !== "string" || Buffer.byteLength(content, "utf8") > MAX_WRITE_BYTES) {
       throw new Error("content_too_large");
     }
-    const target = await this.#resolveTarget(input);
-    if (mode === "append") await fs.appendFile(target, content, "utf8");
-    else if (mode === "rewrite") await fs.writeFile(target, content, "utf8");
-    else throw new Error("invalid_write_mode");
+    if (mode !== "append" && mode !== "rewrite") throw new Error("invalid_write_mode");
+    let target, created = false;
+    // Authorize existing symlink destinations and new canonical parents.
+    try { target = await this.#resolveExisting(input); }
+    catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      const requested = path.resolve(String(input));
+      try { await fs.lstat(requested); throw new Error("target_changed"); }
+      catch (e) { if (e?.code !== "ENOENT") throw e; }
+      const parent = await this.#resolveExisting(path.dirname(requested));
+      target = path.join(parent, path.basename(requested));
+      created = true;
+    }
+    const append = mode === "append";
+    const before = created ? null : await captureActivityBefore(input,target,Buffer.byteLength(content,"utf8"),append);
+    // Do not misreport a concurrent creator as our own creation.
+    await fs.writeFile(target,content,{encoding:"utf8",flag:created?"wx":append?"a":"w"});
+    const after = before === undefined ? undefined : append && before !== null
+      ? Buffer.concat([before,Buffer.from(content,"utf8")]) : content;
+    recordActivityEdit(0,input,before,after,created?"added":"modified",target);
     return this.stat(target);
   }
 
@@ -607,7 +623,11 @@ export class FileManager {
     }
     const info = await fs.stat(target);
     if (info.isDirectory()) await fs.rm(target, { recursive: Boolean(recursive), force: false });
-    else await fs.unlink(target);
+    else {
+      const before=info.isFile()?await captureActivityBefore(input,target):undefined;
+      await fs.unlink(target);
+      recordActivityEdit(0,input,before,null,"deleted",target);
+    }
     return { ok: true, path: target };
   }
 

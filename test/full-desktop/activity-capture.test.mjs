@@ -120,3 +120,83 @@ test("activity IPC requires current read authority, supports lazy diff and expir
  assert.equal(monitor.snapshot().activity[0].hasDetails,false);
  assert.equal(monitor.detail("monitor-1","0").state,"unavailable");
 });
+
+test("write, append, rewrite and delete produce real bounded historical diffs",async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-write-diff-")));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const files=new FileManager(root),dir=path.join(root,".workspace");
+  await fs.mkdir(dir);
+  const target=path.join(dir,"script.mjs");
+  const captureCall=async(payload,work)=>{
+    const capture=captureActivityFor(payload);
+    const result=await runActivityCapture(capture,work);
+    return finishActivityCapture(capture,payload,result);
+  };
+  const write=(file,content,mode="rewrite")=>captureCall({action:"fs.write",path:file,content,mode},()=>files.write(file,content,mode));
+  const remove=file=>captureCall({action:"fs.delete",path:file},()=>files.remove(file));
+  const created=await write(target,"first\n"),appended=await write(target,"second\n","append"),
+    rewritten=await write(target,"final\n"),deleted=await remove(target);
+  for(const [details,kind,add,del,pattern] of [
+    [created,"added",1,0,/\+first/],
+    [appended,"modified",1,0,/\+second/],
+    [rewritten,"modified",1,2,/-first\n-second\n\+final/],
+    [deleted,"deleted",0,1,/-final/]
+  ]){
+    const row=projectActivityDetails(details).files[0];
+    assert.deepEqual([row.path,row.kind,row.outcome,row.diffAvailable,row.additions,row.deletions],["script.mjs",kind,"completed",true,add,del]);
+    assert.match(historicalDiff(details.files[0].pair).text,pattern);
+  }
+  await assert.rejects(fs.stat(target),{code:"ENOENT"});
+  // Append is also a real creation when the target does not exist.
+  assert.equal(projectActivityDetails(await write(target,"new\n","append")).files[0].kind,"added");
+  const huge=path.join(root,"large.txt");
+  await fs.writeFile(huge,"a".repeat(32769));
+  assert.equal(projectActivityDetails(await write(huge,"small\n")).files[0].diffAvailable,false);
+  const binary=path.join(root,"binary.bin");await fs.writeFile(binary,Buffer.from([0,1,2]));
+  assert.equal(projectActivityDetails(await remove(binary)).files[0].diffAvailable,false);
+  const sensitive=path.join(root,".env");
+  const secret=await write(sensitive,"password=fixture");
+  assert.equal(secret.files.length,0);assert.equal(secret.omitted,1);
+  const guarded=await write(path.join(root,"safe.txt"),"password=fixture");
+  assert.equal(projectActivityDetails(guarded).files[0].diffAvailable,false);
+  const folder=path.join(root,"folder");await fs.mkdir(folder);await fs.writeFile(path.join(folder,"child.txt"),"content");
+  const directory=await captureCall({action:"fs.delete",path:folder},()=>files.remove(folder,true));
+  assert.equal(projectActivityDetails(directory).files[0].diffAvailable,false);
+});
+test("write does not follow links outside the authorized root",async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-write-boundary-")));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const allowed=path.join(root,"allowed"),outside=path.join(root,"outside");
+  await fs.mkdir(allowed);await fs.mkdir(outside);
+  const target=path.join(outside,"secret.txt");await fs.writeFile(target,"original");
+  const alias=path.join(allowed,"alias");
+  // Windows junctions work without Developer Mode or symlink privilege.
+  await fs.symlink(outside,alias,process.platform==="win32"?"junction":"dir");
+  const files=new FileManager(allowed);
+  const payload={action:"fs.write",path:path.join(alias,"secret.txt"),content:"overwrite"};
+  const capture=captureActivityFor(payload);
+  await assert.rejects(runActivityCapture(capture,()=>files.write(payload.path,payload.content)),/path_not_allowed/);
+  assert.equal(await fs.readFile(target,"utf8"),"original");
+  assert.equal(capture.files.size,0);
+});
+test("100-row FIFO removes historical diffs and cannot resurrect an evicted call",()=>{
+  const monitor=createMonitorActivity();
+  const activityDetails={files:[{fileId:"0",path:"file.kt",kind:"modified",outcome:"completed",pair:{before:"old\n",after:"new\n"}}]};
+  monitor.accept("tool:start",{requestId:"late",action:"fs.write"});
+  monitor.accept("tool:start",{requestId:"first",action:"fs.write"});
+  monitor.accept("tool:end",{requestId:"first",ok:true,activityDetails});
+  for(let i=0;i<99;i++){
+    monitor.accept("tool:start",{requestId:"r"+i,action:"fs.write"});
+    monitor.accept("tool:end",{requestId:"r"+i,ok:true,activityDetails});
+  }
+  assert.equal(monitor.snapshot().activity.length,100);
+  assert.equal(monitor.detail("monitor-2","0").state,"ready");
+  monitor.accept("tool:start",{requestId:"last",action:"ping"});
+  monitor.accept("tool:end",{requestId:"last",ok:true});
+  monitor.accept("tool:end",{requestId:"late",ok:true,activityDetails});
+  assert.equal(monitor.snapshot().activity.length,100);
+  assert.equal(monitor.snapshot().active,0);
+  assert.equal(monitor.detail("monitor-1","0").state,"unavailable");
+  assert.equal(monitor.detail("monitor-2","0").state,"unavailable");
+  assert.equal(monitor.detail("monitor-3","0").state,"ready");
+});

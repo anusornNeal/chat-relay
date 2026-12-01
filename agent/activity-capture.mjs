@@ -1,4 +1,6 @@
 import {AsyncLocalStorage} from "node:async_hooks";
+import fs from "node:fs/promises";
+import {constants} from "node:fs";
 import path from "node:path";
 import {redactPresentationText} from "./presentation-redaction.mjs";
 import {presentationChangePath} from "./full-presentation-changes.mjs";
@@ -59,6 +61,34 @@ export function createActivityCapture(){
 export function runActivityCapture(capture,work){
   return capture?storage.run(capture,work):work();
 }
+// Only Full monitoring requests read a bounded before-image.
+export async function captureActivityBefore(requestedPath,target,afterBytes=0,append=false){
+  const context=storage.getStore();
+  if(!context||context.closed||context.files.size>=MAX_FILES||
+    !displayActivityPath(requestedPath)||!displayActivityPath(target))return undefined;
+  const limit=Math.min(MAX_PAIR_BYTES,MAX_CALL_BYTES-context.bytes)-afterBytes;
+  const max=append?Math.floor(limit/2):limit;
+  if(max<0)return undefined;
+  let handle;
+  try{
+    const initial=await fs.lstat(target);
+    if(!initial.isFile()||initial.isSymbolicLink()||initial.size>max)return undefined;
+    handle=await fs.open(target,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
+    const before=await handle.stat();
+    if(!before.isFile()||before.dev!==initial.dev||before.ino!==initial.ino||before.size>max)return undefined;
+    const buffer=Buffer.alloc(before.size+1);
+    let total=0;
+    while(total<buffer.length){
+      const {bytesRead}=await handle.read(buffer,total,buffer.length-total,total);
+      if(!bytesRead)break;
+      total+=bytesRead;
+    }
+    const after=await handle.stat();
+    if(total!==before.size||after.size!==before.size||after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs)return undefined;
+    return buffer.subarray(0,total);
+  }catch{return undefined;}
+  finally{await handle?.close().catch(()=>{});}
+}
 export function recordActivityEdit(index,requestedPath,before,after,kind,canonicalTarget){
   const context=storage.getStore();
   if(!context||context.closed||context.files.size>=MAX_FILES)return;
@@ -72,7 +102,7 @@ export function recordActivityEdit(index,requestedPath,before,after,kind,canonic
     const size=(before===null?0:Buffer.byteLength(before))+(after===null?0:Buffer.byteLength(after));
     if(size>MAX_PAIR_BYTES||context.bytes+size>MAX_CALL_BYTES)return;
     const a=decode(before),b=decode(after);
-    if(a===null||b===null||a.includes("\0")||b.includes("\0")||a.includes("\uFFFD")||b.includes("\uFFFD"))return;
+    if(a===null||b===null||!a.isWellFormed()||!b.isWellFormed()||a.includes("\0")||b.includes("\0")||a.includes("\uFFFD")||b.includes("\uFFFD"))return;
     if(redactPresentationText(a,a.length)!==a||redactPresentationText(b,b.length)!==b)return;
     if(a.split("\n").length>MAX_LINES||b.split("\n").length>MAX_LINES)return;
     entry.pair={before:a,after:b};

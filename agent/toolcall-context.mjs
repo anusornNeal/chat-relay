@@ -200,6 +200,9 @@ export function describeToolActivity(payload = {}, allowedRoots = [], linkedCont
     case "fs.write":
       operation = (payload.mode === "append" ? "Append " : "Write ") + shortName(payload.path);
       break;
+    case "fs.delete":
+      operation = "Delete " + shortName(payload.path);
+      break;
     case "fs.edit":
       operation = "Edit " + shortName(payload.path);
       break;

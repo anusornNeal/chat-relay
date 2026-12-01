@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import {describeFullMonitorActivity} from "./monitor-activity.mjs";
+import {describeFullMonitorActivity,MAX_MONITOR_ROWS} from "./monitor-activity.mjs";
 import {createReadStream} from "node:fs";
 import path from "node:path";
 import {spawn} from "node:child_process";
@@ -92,7 +92,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const rawMonitor=monitorSnapshot();
     // Local labels are bounded and redacted before crossing the presentation
     // boundary. On authority loss, retain counters but not task/project labels.
-    const monitor=rawMonitor?{...rawMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-40).map(row=>({
+    const monitor=rawMonitor?{...rawMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-MAX_MONITOR_ROWS).map(row=>({
       requestId:id(row.requestId)?row.requestId:"",taskSessionId:id(row.taskSessionId)?row.taskSessionId:null,hasDetails:row.hasDetails===true,at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
       category:text(row.category,32),icon:text(row.icon,8),operation:redactPresentationText(row.operation,128),
       project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,

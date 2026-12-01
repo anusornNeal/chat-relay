@@ -24,8 +24,8 @@ test("one bounded live row per request, matching TUI operation/project and final
   monitor.accept("tool:start",{requestId:"search",action:"fs.search.start",operation:'Search "private-secret" in path',category:"Filesystem"});
   monitor.accept("learn",{activity:{tool:"learn_prepare",projectKey:"sample",change:{content:"private memory"}}});
   value=monitor.snapshot();assert.equal(value.learnEvents,1);assert.ok(!JSON.stringify(value).includes("private-secret"));assert.ok(!JSON.stringify(value).includes("private memory"));
-  for(let i=0;i<50;i++) {const requestId="row"+i;monitor.accept("tool:start",{requestId,action:"ping"});monitor.accept("tool:end",{requestId,ok:true,durationMs:1});}
-  value=monitor.snapshot();assert.equal(value.activity.length,40);assert.equal(new Set(value.activity.map(row=>row.requestId)).size,40);assert.equal(value.active,1);
+  for(let i=0;i<110;i++) {const requestId="row"+i;monitor.accept("tool:start",{requestId,action:"ping"});monitor.accept("tool:end",{requestId,ok:true,durationMs:1});}
+  value=monitor.snapshot();assert.equal(value.activity.length,100);assert.equal(new Set(value.activity.map(row=>row.requestId)).size,100);assert.equal(value.active,1);
   monitor.accept("tool:end",{requestId:"search",ok:true});assert.equal(monitor.snapshot().active,0);
 });
 test("Full activity summaries preserve file counts without request content",()=>{

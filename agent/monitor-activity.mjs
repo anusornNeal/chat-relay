@@ -4,10 +4,11 @@ import {historicalDiff,projectActivityDetails,displayActivityPath} from "./activ
 
 // The local monitor reuses Core's TUI activity projection. One bounded row per
 // request (not one per start/end); never retain raw request bodies or output.
-const MAX_ROWS=40,DETAIL_TTL_MS=15*60*1000;
+export const MAX_MONITOR_ROWS=100;
+const DETAIL_TTL_MS=15*60*1000;
 const clean=(value,n)=>typeof value==="string"?value.replace(/[\u0000-\u001f\u007f]/g," ").replace(/\s+/g," ").trim().slice(0,n).toWellFormed():"";
 const code=value=>typeof value==="string"&&/^[A-Za-z0-9_.:-]{1,100}$/.test(value)?value:"tool";
-const detailed=new Set(["fs.read","fs.write","fs.edit","fs.stat","fs.list","fs.readMany","fs.readMany.relative","fs.editMany","fs.batch","fs.batch.compact","terminal.exec","terminal.exec.compact","terminal.batch.start","terminal.batch.read","terminal.batch.read.compact","terminal.batch.status","terminal.read","terminal.read.compact","terminal.list"]);
+const detailed=new Set(["fs.read","fs.write","fs.edit","fs.delete","fs.stat","fs.list","fs.readMany","fs.readMany.relative","fs.editMany","fs.batch","fs.batch.compact","terminal.exec","terminal.exec.compact","terminal.batch.start","terminal.batch.read","terminal.batch.read.compact","terminal.batch.status","terminal.read","terminal.read.compact","terminal.list"]);
 const learnLabels={learn_prepare:"Load relevant Learn context",learn_get:"Read Learn memories",learn_put:"Update Learn memory",learn_delete:"Delete Learn memory",learn_feedback:"Rate Learn memory",learn_usage_report:"Report Learn usage"};
 
 // Safe bounded metadata; never expose raw commands, search terms, edit bodies or output.
@@ -64,7 +65,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
   const rows=new Map(),running=new Set(),details=new Map();
   const localTime=new Intl.DateTimeFormat("en-GB",{hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
   let calls=0,errors=0,learnEvents=0,sequence=0;
-  const remember=(key,row)=>{rows.set(key,row);while(rows.size>MAX_ROWS){const first=rows.keys().next().value;details.delete(rows.get(first).requestId);rows.delete(first);}};
+  const remember=(key,row)=>{rows.set(key,row);while(rows.size>MAX_MONITOR_ROWS){const first=rows.keys().next().value;details.delete(rows.get(first).requestId);rows.delete(first);}};
   const stamp=()=>{const at=now();return {at:at.toISOString(),time:localTime.format(at)};};
   const prune=()=>{const cutoff=now().getTime()-DETAIL_TTL_MS;for(const row of rows.values())if(Date.parse(row.at)<cutoff)details.delete(row.requestId);};
   return {
@@ -93,7 +94,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
       }else return false;
       return true;
     },
-    snapshot(){prune();const current=now().getTime();return {calls,errors,active:running.size,learnEvents,activity:[...rows.values()].slice(-MAX_ROWS).map(row=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-Date.parse(row.at)):null,hasDetails:details.has(row.requestId)}))};},
+    snapshot(){prune();const current=now().getTime();return {calls,errors,active:running.size,learnEvents,activity:[...rows.values()].slice(-MAX_MONITOR_ROWS).map(row=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-Date.parse(row.at)):null,hasDetails:details.has(row.requestId)}))};},
     forgetSession(taskSessionId){
       for(const [key,row] of rows){if(row.taskSessionId===taskSessionId){details.delete(row.requestId);rows.delete(key);}}
     },
