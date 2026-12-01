@@ -312,7 +312,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
   const environmentKeys=new Set(["path","systemroot","windir","home","userprofile","temp","tmp","tmpdir","appdata","localappdata","lang","lc_all","display","wayland_display","xdg_runtime_dir","dbus_session_bus_address"]);
   const environment=Object.fromEntries(Object.entries(process.env).filter(([key])=>environmentKeys.has(key.toLowerCase())));
   const {endpoint,token}=presentation.bootstrap;
-  async function open({accountId}={}){
+  async function open({accountId,initial=false}={}){
     require(accountId===boundAccountId,"full_presentation_permission_denied");
     require(!closed&&host.available,"full_unavailable");
     if(opening)return opening;
@@ -325,7 +325,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
       if(alive(child)){presentation.publish({type:"activity.progress",requestId:randomUUID(),at:new Date().toISOString(),action:"presentation.open"});return {alreadyOpen:true};}
       require(await binaryDigest(signal)===initialDigest,"full_invalid_gui_artifact");check();
       state="starting";exitResult=null;
-      try{launched=spawn(binary,[],{windowsHide:false,stdio:"ignore",env:{...environment,RELAY_FULL_PRESENTATION_ENDPOINT:endpoint,RELAY_FULL_PRESENTATION_TOKEN:token,RELAY_FULL_PRESENTATION_EPOCH:host.ownerEpoch,RELAY_FULL_PRESENTATION_STATE:path.join(sessionDirectory,"gui-selection.json"),WEBVIEW2_USER_DATA_FOLDER:path.join(sessionDirectory,"webview")}});}
+      try{launched=spawn(binary,[],{windowsHide:false,stdio:"ignore",env:{...environment,...(initial&&process.env.CHAT_RELAY_START_IN_TRAY==="1"?{RELAY_FULL_PRESENTATION_START_IN_TRAY:"1"}:{}),RELAY_FULL_PRESENTATION_ENDPOINT:endpoint,RELAY_FULL_PRESENTATION_TOKEN:token,RELAY_FULL_PRESENTATION_EPOCH:host.ownerEpoch,RELAY_FULL_PRESENTATION_STATE:path.join(sessionDirectory,"gui-selection.json"),WEBVIEW2_USER_DATA_FOLDER:path.join(sessionDirectory,"webview")}});}
       catch{state="unavailable";throw new FullContractError("full_gui_launch_failed");}
       const current=launched;child=current;
       current.once("exit",(code,signal)=>{if(child===current){state="closed";exitResult={code,signal};}});
@@ -377,7 +377,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
     })();
     return closing;
   }
-  try{await open({accountId:boundAccountId});}
+  try{await open({accountId:boundAccountId,initial:true});}
   catch(error){await close();throw error;}
   return Object.freeze({
     get status(){return {state,pid:child?.pid??null,exit:exitResult,scopeId:service.scopeId};},

@@ -49,6 +49,7 @@ const fullEvents = process.env.CHAT_RELAY_FULL_EVENTS === "1" && typeof process.
 
 const monitorEnabled=fullBootstrap?.headless===false;
 const monitorAccountId=monitorEnabled?fullBootstrap.localPrincipal?.accountId:null;
+const monitorTerminalEnabled=monitorEnabled&&fullBootstrap.localPrincipal?.scopes?.includes("terminal")===true;
 const monitorActivity=monitorEnabled?createMonitorActivity():null;
 const automaticSessions=fullBootstrap?createAutomaticSessionBinding({agentId,available:()=>!stopping&&!reauthorizationRequired&&fullRuntime?.available===true,dispatch:invocation=>fullRuntime.dispatch(invocation)}):null;
 function monitorSnapshot(){
@@ -681,7 +682,7 @@ function connect() {
       const responseBytes = Buffer.byteLength(serializeResponse(message.requestId, result, responseMeta), "utf8");
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, result); } catch {}
       let activityDetails=captured(result);
-      if(monitorEnabled&&autoContext?.accountId===monitorAccountId&&fullBootstrap.localPrincipal.scopes.includes("terminal")){
+      if(monitorTerminalEnabled&&autoContext?.accountId===monitorAccountId){
         const terminal=observedTerminalResult(action,result);
         if(terminal)activityDetails={...(activityDetails??{files:[],omitted:0}),terminal};
       }

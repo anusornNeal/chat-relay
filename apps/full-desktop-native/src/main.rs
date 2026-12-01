@@ -167,7 +167,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         with_app(|a| a.host_missing = true);
     }
-    open(false);
+    // Optional non-activating startup; an explicit tray or reopen action
+    // still opens the same window and preserves the local monitor.
+    if std::env::var("RELAY_FULL_PRESENTATION_START_IN_TRAY").as_deref() != Ok("1") {
+        open(false);
+    }
     slint::run_event_loop()?;
     Ok(())
 }
