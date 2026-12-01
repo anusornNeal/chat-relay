@@ -20,6 +20,7 @@ component SmallButton inherits Rectangle {
 component Entry inherits Rectangle {
     in property <Row> entry;
     in property <bool> selected;
+    private property <bool> timeline: root.entry.kind == "activity";
     callback clicked();
     height: root.entry.kind == "file" ? 43px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
     accessible-role: button; accessible-label: root.entry.title; accessible-enabled: root.entry.interactive;
@@ -29,6 +30,7 @@ component Entry inherits Rectangle {
     border-width: selected || focus.has-focus ? 1px : 0px; border-color: focus.has-focus ? #b2c2f4 : #343e54;
     HorizontalLayout {
         padding-left: 10px + root.entry.depth * 18px; padding-right: 10px; spacing: 9px;
+        if root.timeline: Text { width: 58px; text: root.entry.trailing; color: #969ead; font-size: 11px; vertical-alignment: center; overflow: elide; }
         Rectangle {
             width: root.entry.icon != "" ? 24px : 7px;
             if root.entry.icon == "" && root.entry.kind == "": Rectangle { width: 5px; height: 5px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; border-radius: 3px; background: root.entry.tone; }
@@ -52,18 +54,19 @@ component Entry inherits Rectangle {
             if root.entry.subtitle != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 34px)/2 + 19px; text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; vertical-alignment: center; }
         }
         Rectangle {
-            width: root.entry.kind == "file" ? (root.entry.trailing == "" ? 0px : 65px) : root.entry.icon != "" ? 86px : 78px;
-            Text { x: 0px; width: parent.width; height: 17px; y: root.entry.metrics == "" ? (parent.height - self.height)/2 : (parent.height - 32px)/2; text: root.entry.trailing; color: #a0acc2; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
-            if root.entry.metrics != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 32px)/2 + 17px; text: root.entry.metrics; color: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #929baa; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            width: root.timeline ? 86px : root.entry.kind == "file" ? (root.entry.trailing == "" ? 0px : 65px) : root.entry.icon != "" ? 86px : 78px;
+            if root.timeline: Text { width: parent.width; height: parent.height; text: root.entry.metrics; color: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #929baa; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            if !root.timeline: Text { x: 0px; width: parent.width; height: 17px; y: root.entry.metrics == "" ? (parent.height - self.height)/2 : (parent.height - 32px)/2; text: root.entry.trailing; color: #a0acc2; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            if !root.timeline && root.entry.metrics != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 32px)/2 + 17px; text: root.entry.metrics; color: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #929baa; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
         }
         if root.entry.added != "" || root.entry.removed != "": HorizontalLayout {
             spacing: 6px;
             Text { text: root.entry.added; color: #87c6a3; font-size: 11px; vertical-alignment: center; }
             Text { text: root.entry.removed; color: #e99ca5; font-size: 11px; vertical-alignment: center; }
         }
-        if root.entry.expandable: Rectangle {
+        if root.timeline || root.entry.expandable: Rectangle {
             width: 13px;
-            Image { width: 13px; height: 13px; y: (parent.height - self.height)/2; source: root.entry.kind == "file" ? @image-url("chevron.svg") : root.entry.expanded ? @image-url("chevrondown.svg") : @image-url("chevron.svg"); }
+            if root.entry.expandable: Image { width: 13px; height: 13px; y: (parent.height - self.height)/2; source: root.entry.kind == "file" ? @image-url("chevron.svg") : root.entry.expanded ? @image-url("chevrondown.svg") : @image-url("chevron.svg"); }
         }
     }
     touch := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; enabled: root.entry.interactive; mouse-cursor: root.entry.interactive ? pointer : default; clicked => { root.clicked(); } }
@@ -90,7 +93,7 @@ component InlineItem inherits Rectangle {
             color: root.entry.kind == "diff-add" ? #9dd5b5 : root.entry.kind == "diff-del" ? #e8a0a0 : root.entry.kind == "diff-hunk" ? #8daddd : #b2bdce;
         }
     }
-    if root.entry.kind == "" || root.entry.kind == "file" || root.entry.kind == "advanced": Entry { height: parent.height; entry: root.entry; selected: root.selected; clicked => { root.clicked(); } }
+    if root.entry.kind == "" || root.entry.kind == "activity" || root.entry.kind == "file" || root.entry.kind == "advanced": Entry { height: parent.height; entry: root.entry; selected: root.selected; clicked => { root.clicked(); } }
 }
 export component RelayTray inherits SystemTrayIcon {
     icon: @image-url("../../full-desktop/src-tauri/icons/icon.png");

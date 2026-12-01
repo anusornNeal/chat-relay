@@ -1676,6 +1676,7 @@ impl App {
                 if !self.issues_only || e["ok"] == false {
                     let id = activity_id(e, index);
                     let mut item = row(&id, &title, &detail, text(e, "time"), status);
+                    item.kind = "activity".into();
                     item.icon = activity_icon(e).into();
                     let elapsed =
                         self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
