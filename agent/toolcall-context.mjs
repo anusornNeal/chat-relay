@@ -151,6 +151,7 @@ function terminalTitle(payload) {
   if (/\bGet-Command\s+(?:rg|ripgrep)\b/i.test(command)) return "Check ripgrep availability";
   const toolCheck = command.match(/\bGet-Command\s+([a-z][a-z0-9.-]{0,25})\b/i);
   if (toolCheck?.[1]) return "Check " + toolCheck[1] + " availability";
+  if (/\|\s*(?:Select-String|rg)\b/i.test(command)) return "Search command output";
   if (/\b(?:Select-String|rg)\b/i.test(command) && !/Get-Command/i.test(command)) return "Search project files";
   const npmScript = command.match(/\bnpm\s+run\s+([a-z][a-z0-9:_-]+)/i);
   if (npmScript?.[1]) {

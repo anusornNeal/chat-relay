@@ -193,7 +193,7 @@ export function humanizeToolCall(payload = {}) {
     case "fs.batch":
       return `Inspect filesystem · ${Array.isArray(payload.operations) ? payload.operations.length : 0} operations`;
     case "fs.artifact":
-      return `Export ${compactPath(payload.path)}`;
+      return payload.path ? `Export ${compactPath(payload.path)}` : "Export file";
     case "fs.write": {
       const bytes = Buffer.byteLength(String(payload.content ?? ""), "utf8");
       const mode = payload.mode === "append" ? "append" : "replace file";

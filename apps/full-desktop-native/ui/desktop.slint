@@ -1,4 +1,4 @@
-import { LineEdit, ListView, TextEdit, ComboBox, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
+import { ListView, TextEdit, ComboBox, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Regular.ttf";
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Bold.ttf";
 
@@ -144,7 +144,7 @@ export component RelayWindow inherits Window {
     in-out property <bool> issues-only;
     in-out property <bool> confirm-quit;
     callback refresh(); callback select-session(string); callback select-tab(int); callback row-clicked(string);
-    callback session-search(string); callback activity-search(string); callback filter-issues(bool);
+    callback filter-issues(bool);
     callback page(int); callback select-job(int); callback read-more(); callback show-details(); callback clear-details(); callback quit-agent();
     VerticalLayout {
         x: 0px; y: 0px; width: root.width; height: root.height;
@@ -174,7 +174,6 @@ export component RelayWindow inherits Window {
                     Rectangle { height: 1px; background: #292c34; }
                     Text { text: "Sessions"; color: #969ead; font-size: 12px; }
                     if root.sessions.length == 0: Text { text: "No sessions"; color: #969ead; font-size: 12px; }
-                    LineEdit { font-family: "LINE Seed Sans TH"; placeholder-text: "Find a session"; edited(text) => { root.session-search(text); } }
                     ListView {
                         vertical-stretch: 1;
                         for session in root.sessions: Entry { entry: session; selected: root.selected-id == session.id; clicked => { root.select-session(session.id); } }
@@ -221,7 +220,6 @@ export component RelayWindow inherits Window {
                         SmallButton { label: "All"; active: !root.issues-only; clicked => { root.issues-only = false; root.filter-issues(false); } }
                         SmallButton { label: "Issues"; active: root.issues-only; clicked => { root.issues-only = true; root.filter-issues(true); } }
                         Rectangle { horizontal-stretch: 1; }
-                        LineEdit { width: root.editor-open ? 110px : 180px; font-family: "LINE Seed Sans TH"; placeholder-text: "Search activity"; edited(text) => { root.activity-search(text); } }
                     }
                     if root.tab == 2: HorizontalLayout {
                         ComboBox { model: root.jobs; current-index: root.job-index; enabled: root.jobs.length > 0 && !root.busy; selected(value) => { root.select-job(self.current-index); } }

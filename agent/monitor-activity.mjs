@@ -1,6 +1,6 @@
 import {humanizeToolCall} from "./toolcall-summary.mjs";
 import {activityIcon} from "./toolcall-context.mjs";
-import {historicalDiff,projectActivityDetails} from "./activity-capture.mjs";
+import {historicalDiff,projectActivityDetails,displayActivityPath} from "./activity-capture.mjs";
 
 // The local monitor reuses Core's TUI activity projection. One bounded row per
 // request (not one per start/end); never retain raw request bodies or output.
@@ -77,7 +77,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
         // The TUI's descriptive operations are reused only for known routes
         // that do not embed arbitrary request data. Search/filter and unknown
         // arguments are deliberately not forwarded.
-        const label=action.startsWith("full.")?clean(payload.monitorOperation,128)||describeFullMonitorActivity(action):action==="terminal.start"?"Start background task":action.startsWith("fs.search.")?(action==="fs.search.start"?"Search project files":"Read search results"):detailed.has(action)?clean(payload.operation,128):humanizeToolCall({action});
+        const label=action.startsWith("full.")?clean(payload.monitorOperation,128)||describeFullMonitorActivity(action):action==="fs.artifact"?("Export "+(displayActivityPath(payload.detail).split("/").at(-1)||"file")):action==="terminal.start"?"Start background task":action.startsWith("fs.search.")?(action==="fs.search.start"?"Search project files":"Read search results"):detailed.has(action)?clean(payload.operation,128):humanizeToolCall({action});
         remember(key,{requestId:"monitor-"+(++sequence),...stamp(),action,category,icon:activityIcon({action,category,operation:label})||(category==="Full"?"⚙":"·"),operation:label||humanizeToolCall({action}),project:clean(payload.project,64),taskSessionId:typeof payload.monitorTaskSessionId==="string"?code(payload.monitorTaskSessionId):null,status:"running",ok:null,durationMs:null,requestBytes:bytes(payload.requestBytes),responseBytes:null,error:"",query:clean(payload.query,180),searchScope:clean(payload.searchScope,180),detail:detailed.has(action)?clean(payload.detail,160):""});
       }else if(event==="tool:end"){
         const key=payload.requestId;if(!running.delete(key))return;

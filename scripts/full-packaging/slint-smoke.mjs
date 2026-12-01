@@ -26,6 +26,7 @@ const snapshot=async({input,cursor})=>{
   return {apiVersion:1,ownerEpoch:epoch,scopeId:"native-fixture",cursor,sessionAccess:available?"available":"unavailable",sessions:available?[session,{taskSessionId:"other",title:"Fix Windows job exit handling",project:"chat-relay",status:"running"}]:[],detail:available&&selected===id?detail:null,selectedUnavailable:false,monitor:{connection:"connected",activity:[...(liveUpdate?[{requestId:"a2",action:"fs.read",operation:"Live refresh fixture",project:"chat-relay",ok:true}]:[]),{requestId:"edit-1",action:"fs.editMany",operation:"Edit 2 files",project:"chat-relay",status:"done",ok:true,hasDetails:true},{requestId:"a1",action:"fs.read",project:"chat-relay",ok:true}],agentName:"Native test",version:"local"},commands:Object.fromEntries(["job.output","changes.list","changes.diff","agent.quit","activity.detail","activity.diff"].map(action=>[action,{available:action==="agent.quit"||available}]))};
 };
 async function drive(operation="inspect",name="",image=""){
+  if(operation==="capture"&&process.argv.includes("--no-capture"))return;
   const args=["-NoProfile","-NonInteractive","-File",driver,"-GuiPid",String(child.pid),"-Operation",operation];
   if(name)args.push("-Name",name);if(image)args.push("-ImagePath",image);
   const r=await exec("powershell.exe",args,{encoding:"buffer",windowsHide:true,timeout:15000,maxBuffer:512*1024});
@@ -53,6 +54,8 @@ try{
  await until(()=>report.snapshots>0,"authenticated snapshot");
  const initial=await until(async()=>{const v=await drive();return has(v,title)?v:null},"Thai UI automation title");
  report.checks.nativeWindow=true;report.checks.thaiTitle=true;report.memory.open=initial.privateBytes;
+ assert.ok(!initial.elements.some(e=>e.kind==="ControlType.Edit"),"Overview has no search inputs");
+ report.checks.noOverviewSearch=true;
  await drive("capture","",path.join(out,"thai-initial.png"));
  if(preview){console.log(JSON.stringify({preview:true,pid:child.pid,out}));await new Promise(resolve=>child.once("exit",resolve));}
  else{

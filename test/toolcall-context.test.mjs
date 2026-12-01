@@ -94,3 +94,8 @@ test("recognizes common test, Git, and source inspection commands", () => {
   assert.equal(actual("Get-ChildItem -Force -Name"), "Inspect project files");
   assert.equal(actual("git push origin main"), "Push main to origin");
 });
+
+test("distinguishes a piped search of command output from a project file search",()=>{
+  assert.equal(describeToolActivity({action:"terminal.exec",command:"adb shell dumpsys activity activities | Select-String 'topResumedActivity'"},roots).operation,"Search command output");
+  assert.equal(describeToolActivity({action:"terminal.exec",command:"rg 'topResumedActivity' src"},roots).operation,"Search project files");
+});

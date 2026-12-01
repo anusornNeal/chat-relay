@@ -51,3 +51,9 @@ test("presentation preserves safe activity on authority success and clears label
   const denied=await service.snapshot({consumerId:"gui",cursor});
   assert.equal(denied.sessionAccess,"unavailable");assert.equal(denied.monitor.calls,1);assert.deepEqual(denied.monitor.activity,[]);
 });
+
+test("export activity names the safe file instead of a missing path placeholder",()=>{
+  const monitor=createMonitorActivity();
+  for(const [requestId,detail] of [["a","captures/emulator.png"],["b",""],["c",".env"]])monitor.accept("tool:start",{requestId,action:"fs.artifact",detail});
+  assert.deepEqual(monitor.snapshot().activity.map(row=>row.operation),["Export emulator.png","Export file","Export file"]);
+});

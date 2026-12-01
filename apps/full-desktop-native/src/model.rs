@@ -156,12 +156,6 @@ fn update_rows(old: &ModelRc<Row>, new: &[Row]) -> bool {
     }
     true
 }
-fn contains(query: &str, parts: &[&str]) -> bool {
-    query.is_empty()
-        || parts
-            .iter()
-            .any(|part| part.to_lowercase().contains(&query.to_lowercase()))
-}
 fn metric(v: &Value, key: &str) -> String {
     v[key]
         .as_u64()
@@ -382,10 +376,13 @@ fn activity_detail(event: &Value) -> String {
     if !path.is_empty() && !activity_title(event).contains(path) {
         parts.push(path);
     }
-    if !text(event, "query").is_empty() {
-        parts.push(text(event, "query"));
-    }
     let mut detail = parts.join(" · ");
+    if !text(event, "query").is_empty() {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&format!("Query: “{}”", text(event, "query")));
+    }
     let status = activity_status(event);
     if status == "failed" || status == "cancelled" {
         if !detail.is_empty() {
@@ -553,8 +550,6 @@ pub struct App {
     job_index: i32,
     connection: String,
     notice: String,
-    pub session_search: String,
-    pub activity_search: String,
     pub issues_only: bool,
     pub inspector: String,
 }
@@ -600,8 +595,6 @@ impl App {
             job_index: 0,
             connection: "Connecting".into(),
             notice: String::new(),
-            session_search: String::new(),
-            activity_search: String::new(),
             issues_only: false,
             inspector: String::new(),
         }
@@ -725,8 +718,6 @@ impl App {
         self.after.clear();
         self.connection = "Connecting".into();
         self.notice.clear();
-        self.session_search.clear();
-        self.activity_search.clear();
         self.issues_only = false;
     }
     pub fn drop_closed(&mut self) {
@@ -767,7 +758,6 @@ impl App {
         self.clear_content();
         self.selected = None;
         self.tab = 0;
-        self.activity_search.clear();
         self.issues_only = false;
         self.remember();
         self.refresh();
@@ -823,7 +813,6 @@ impl App {
         self.clear_content();
         self.selected = Some(id);
         self.tab = 0;
-        self.activity_search.clear();
         self.issues_only = false;
         self.remember();
         self.refresh();
@@ -1654,13 +1643,7 @@ impl App {
             .sessions()
             .iter()
             .take(100)
-            .filter(|s| {
-                transport::valid_id(text(s, "taskSessionId"))
-                    && contains(
-                        &self.session_search,
-                        &[text(s, "title"), text(s, "project"), text(s, "taskKey")],
-                    )
-            })
+            .filter(|s| transport::valid_id(text(s, "taskSessionId")))
             .map(|s| {
                 row(
                     text(s, "taskSessionId"),
@@ -1690,12 +1673,7 @@ impl App {
                     base_title.to_owned()
                 };
                 let detail = activity_detail(e);
-                if (!self.issues_only || e["ok"] == false)
-                    && contains(
-                        &self.activity_search,
-                        &[&title, &detail, text(e, "project"), text(e, "action")],
-                    )
-                {
+                if !self.issues_only || e["ok"] == false {
                     let id = activity_id(e, index);
                     let mut item = row(&id, &title, &detail, text(e, "time"), status);
                     item.icon = activity_icon(e).into();
@@ -1932,7 +1910,10 @@ mod tests {
     fn search_rows_have_query_and_semantic_icon() {
         let event = json!({"action":"terminal.exec","operation":"Search project files","project":"chat-relay","query":"refreshAuthority","ok":true});
         assert_eq!(activity_icon(&event), "search");
-        assert!(activity_detail(&event).contains("refreshAuthority"));
+        assert_eq!(
+            activity_detail(&event),
+            "chat-relay · Query: “refreshAuthority”"
+        );
         assert!(!can_expand(&event));
     }
     #[test]
