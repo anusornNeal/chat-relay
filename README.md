@@ -1,6 +1,6 @@
 # Chat Relay
 
-Remote MCP relay that lets ChatGPT work with a local Windows or macOS machine through a Cloudflare-hosted relay.
+Remote MCP relay that lets ChatGPT work with your local computer through a Cloudflare-hosted relay. Use Lite for fast, general-purpose remote tools or [Full](#lite-or-full) for task-aware coding, managed execution, and a native activity monitor.
 
 **Dashboard:** https://chat-relay.anusorn-hank.workers.dev/
 
@@ -10,7 +10,7 @@ Remote MCP relay that lets ChatGPT work with a local Windows or macOS machine th
 
 **Shared Learn Groups:** See [group setup, roles, approval flow and resource limits](docs/shared-learn.md).
 
-**Release status:** v1.0 stable for internal use. Windows and macOS local agents are supported; Linux desktop control is not currently implemented. Post-1.0 fixes and operational hardening are shipped as normal patch releases.
+**Release:** [v2.2.0](https://github.com/anusornNeal/chat-relay/releases/tag/v2.2.0) introduces Adaptive Full Routing. Official Full GUI and headless builds are available for Windows x64; Lite remains the default. Linux desktop control is not implemented.
 
 ## Quick start
 
@@ -35,7 +35,7 @@ ChatGPT connects to the cloud relay. To actually access files, terminal, process
 
 ### 2. Run the local agent with `npx`
 
-Requirements: Node.js 20 or newer.
+Requirements: Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+. Node.js 24 LTS is recommended.
 
 From any directory:
 
@@ -63,6 +63,95 @@ Limit filesystem access to a specific root:
 npx @anusornneal/chat-relay@latest remote --root "C:\Users\you\Projects"
 ```
 
+## Lite or Full?
+
+Full is an optional extension of the same local agent, not a separate relay, account, or coding model. Choose Lite for lightweight remote access, or Full for longer coding tasks, durable execution context, and a native activity monitor.
+
+| Capability | Lite | Full |
+| --- | --- | --- |
+| Files, terminal, processes, Learn, and optional desktop control | Yes | Yes |
+| Batched tools and compact terminal output | Yes | Yes |
+| Durable task sessions and checkpoints | — | Yes |
+| Shared or explicitly isolated Git workspaces | — | Yes |
+| Task-focused Code Intelligence, symbol and dependency navigation | — | Yes |
+| Managed jobs and structured verification | — | Yes |
+| Native activity monitor with changes, output, and evidence | — | GUI mode |
+
+**Official Full builds are currently available for Windows x64.** Lite remains the default on supported Node.js platforms; it does not download or start the Full runtime. Full headless provides the same coding and session capabilities without the desktop monitor.
+
+### Start Full
+
+Use the same ChatGPT connection and device login from Quick Start.
+
+```bash
+# Full with native desktop monitor (Windows x64)
+npx @anusornneal/chat-relay@latest remote --full
+
+# Full without the GUI
+npx @anusornneal/chat-relay@latest remote --full --headless
+```
+
+If an agent is already running, finish active work, drain and stop the existing runner before changing modes or versions. Repeating the same Full GUI command can reopen its existing monitor without starting a second agent. Closing the window to the system tray does not stop the agent or its jobs.
+
+Full downloads only the required, exact-version artifact from the matching [GitHub Release](https://github.com/anusornNeal/chat-relay/releases). The Core package includes a release-specific Ed25519 public key; the manifest and archive are verified before local activation and reuse. There is no separate installer or release configuration for official builds. Existing login and compatible session data are retained. An unavailable or incompatible Full artifact fails explicitly rather than silently starting Lite. Manifest signing is not OS code signing.
+
+### Full capabilities
+
+- **Sessions and workspaces.** With reliable conversation identity, authorized ordinary tool activity is grouped automatically into durable local sessions. A session is not a worktree. Bind a project lazily to its existing registered Git checkout; create an isolated worktree only when explicitly requested. Unattributed activity is not guessed into a session.
+- **Code Intelligence.** Retrieve bounded, revision-aware implementation candidates, declarations, source previews, imports, consumers, and impact hints. Batch-read live files and make scoped edits. Code Intelligence is local, not a local LLM or a compiler: candidates are navigation evidence, not proof of a root cause or semantic correctness. See [language support and limitations](docs/full/language-support.md).
+- **Managed execution.** Run jobs in a bound workspace with durable identity, bounded output, cancellation and recovery. Supported native containment protects job lifecycle; it is not a filesystem sandbox.
+- **Structured verification.** Declare requirements and relevant checks, execute a final test batch, record observed job evidence, and assess freshness against the relevant inputs. A successful command exit alone does not prove every acceptance criterion.
+- **Native activity monitor.** View active and idle sessions, operation names, agent uptime, tool calls, file changes, commit subjects, available Learn change details, output, and evidence. Inspect recorded diffs in a resizable slide-in pane with horizontal and vertical scrolling. Monitor history and previews are bounded and local; this is not a complete audit log. Durable Full job and verification records are distinct from transient activity previews.
+
+### Adaptive coding workflow (v2.2.0+)
+
+Full is designed to help coding agents discover relevant code and complete complex tasks with fewer unnecessary round trips, including Instant-class models. It does not replace model reasoning or force a fixed workflow.
+
+| Task | Recommended route |
+| --- | --- |
+| Read a file, make a tiny edit, or run a simple command | Existing Lite/legacy tools, even when Full is running |
+| Implement a feature, investigate a multi-file bug, or refactor a module | Full preparation, scoped source retrieval and edits |
+| Review cross-module effects | Dependency and impact analysis as needed |
+| Run the final build and regression checks | Managed jobs and structured verification where appropriate |
+
+The existing `learn_prepare` tool can accept `codingComplexity: "simple" | "complex"` and return advisory `codingRoute` guidance. It does not run code, create a workspace, or make additional agent lookups just to recommend a route.
+
+For a capable agent advertising `full.coding.prepare`, a single `full_session` call composes session preparation, existing-workspace binding, and task-focused intelligence retrieval. Previously these could require three separate calls.
+
+Example MCP tool arguments (replace the agent ID, path and requirements with the actual task):
+
+```json
+{
+  "agentId": "selected-agent",
+  "operation": "full.coding.prepare",
+  "input": {
+    "repoPath": "C:\\Projects\\app",
+    "taskContext": {
+      "consumerId": "coding-task",
+      "phase": "implement",
+      "query": "Reuse the existing account deletion API",
+      "requirements": ["Preserve the existing navigation behavior"]
+    }
+  }
+}
+```
+
+The Worker reuses a reliable authenticated conversation identity when no explicit task identity is supplied. Otherwise provide a stable `idempotencyKey` to create/reuse a task or an existing `taskSessionId` to resume it. Omit `repoPath` only when reusing an explicitly identified ready workspace. The operation requires read/write access; allowed roots and existing binding checks still apply.
+
+After preparation, reuse the returned session ID:
+
+1. Inspect live source with `full.workspace.read` (including bounded batch reads) and expand intelligence only when needed.
+2. Apply scoped edits with `full.workspace.edit`, then inspect affected paths and preserved behavior.
+3. Use `full.job.start` / `full.job.read` and `full.verification.plan` / `record` / `assess` for relevant final checks.
+
+A partial preparation failure reports its blocked stage and preserves confirmed earlier progress. Older Full agents can use the separate session, workspace and intelligence calls. Lite remains available for simple work; do not replay uncertain effects.
+
+### Upgrade and compatibility
+
+For v2.2.0 coding guidance and preparation, use a compatible local Core/Full release and updated Worker/MCP catalog. Check the agent's advertised capabilities via `list_agents`; reconnect or refresh the ChatGPT connector if it still exposes older tool definitions. Full operations are explicitly selected by the model, not automatically imposed on every legacy call. Per-operation local usage statistics measure actual executed Full requests, not feature availability.
+
+See [Full architecture](docs/full/architecture.md) and [task-focused retrieval design and benchmark limitations](docs/full/instant-first.md). Local performance measurements are not guarantees of end-to-end model latency or task success.
+
 ## Self-hosting on your own Cloudflare account
 
 A Git clone includes source and deployment templates, not Cloudflare resources, accounts, secrets, or existing data. The default `wrangler.jsonc` contains no production URL or Google OAuth client ID.
@@ -79,7 +168,9 @@ The CLI's no-argument mode remains connected to the hosted service for existing 
 
 | Command | What it does |
 | --- | --- |
-| `npx @anusornneal/chat-relay@latest remote` | Connects this computer to Chat Relay and keeps the local agent running. Enables the capabilities allowed for this device, such as files, terminal, and processes. |
+| `npx @anusornneal/chat-relay@latest remote` | Starts Lite with the allowed files, terminal, process, and other remote tools. |
+| `npx @anusornneal/chat-relay@latest remote --full` | Starts Full with the native activity monitor (Windows x64). |
+| `npx @anusornneal/chat-relay@latest remote --full --headless` | Starts Full without the GUI (Windows x64). |
 | `npx @anusornneal/chat-relay@latest remote --desktop` | Starts the agent with desktop screenshot/input support enabled. Desktop permissions must also be granted by the relay. |
 | `npx @anusornneal/chat-relay@latest login` | Signs in and registers this computer without starting the long-running agent. |
 | `npx @anusornneal/chat-relay@latest login --force` | Forces a fresh sign-in and device authorization. Useful when credentials were revoked or need to be replaced. |
@@ -97,7 +188,9 @@ Useful options:
 --root <path>       Allowed filesystem root. Use semicolons for multiple roots.
 --name <name>       Computer display name.
 --agent-id <id>     Stable agent identifier.
---desktop           Enable desktop access.
+--full              Enable the optional Full runtime and its native monitor.
+--headless          Run Full without the GUI (requires --full).
+--desktop           Enable remote desktop screenshot/input access.
 --no-desktop        Disable desktop access.
 --no-open           Do not open the login browser automatically.
 --force             Force a new login.
@@ -216,12 +309,13 @@ Optional Cloudflare-pressure circuit breakers can be configured with `USAGE_RECO
 
 ## Platform notes
 
-- Local agent: Windows and macOS.
-- Desktop control: Windows and macOS.
+- Lite local agent: Windows and macOS, with headless Linux/CI support where the tools are available.
+- Official Full GUI and headless: Windows x64; other Full targets are not publicly qualified.
+- Desktop control: Windows and macOS (opt-in, separate from the Full monitor).
 - Linux desktop control: not implemented.
 - MCP transport: Streamable HTTP over HTTPS.
 - Local agent transport: outbound WebSocket.
-- Node.js: 20+.
+- Node.js: 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+.
 
 ## More information
 
@@ -332,11 +426,3 @@ Project aliases are account-scoped mappings stored in the Learning Durable Objec
 
 No new Cloudflare storage, dependencies or additional routine relay round trips
 are needed for these improvements.
-
-## Chat Relay Full (2.0)
-
-Windows x64 with supported Node.js: `npx @anusornneal/chat-relay@latest remote --full` opens the native Slint monitor; add `--headless` for Full without the window. Ordinary `remote` remains Lite and downloads no Full artifact. The published Core carries a release-specific Ed25519 public key; the exact-version signed GUI/headless archive is downloaded lazily from the matching GitHub Release, verified and cached locally. This release does not claim OS code signing or Full public support on other targets.
-
-Full groups authorized ordinary tool activity automatically when the MCP client provides a conversation identifier. Sessions are local, durable metadata; no worktree is created by starting a session. Git workspace binding uses the existing registered worktree by default; request isolated mode explicitly for a new worktree. Calls without reliable conversation metadata remain unassigned. Legacy calls remain legacy operations; Full intelligence, owned jobs and checkpoints are explicit.
-
-Full always uses the official artifact matching its Core version. Legacy local release settings are ignored; no migration or user configuration is required. Existing login and session data are preserved. An incompatible or unavailable Full artifact never silently starts Lite.
