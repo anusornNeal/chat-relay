@@ -96,7 +96,7 @@ export function parseRemoteFullRequest(value){
     const boundedPath=value=>typeof value==="string"&&value.length>0&&value.length<=512&&!/[\u0000-\u001f]/.test(value);
     if(input.kind==="git"){
       require(!has("artifactRoot"),"full_invalid_workspace_mode");
-      input.mode=input.mode===undefined?"isolated":input.mode;
+      if(input.mode===undefined){input.mode="shared";input.sharedPath=input.sharedPath??input.repoPath;}
       require(["isolated","main","shared"].includes(input.mode),"full_invalid_workspace_mode");
       require(!has("baseRef")||(input.mode==="isolated"&&typeof input.baseRef==="string"&&input.baseRef.length>0&&input.baseRef.length<=256&&!/[\u0000\r\n]/.test(input.baseRef)),"full_invalid_workspace_base");
       require(boundedPath(input.repoPath),"full_invalid_resource_path");

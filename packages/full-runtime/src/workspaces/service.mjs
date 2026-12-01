@@ -90,7 +90,7 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
     kind=kind??"git";
     let binding;
     if(kind==="git"){
-      mode=mode??"isolated";
+      if(mode===undefined){mode="shared";sharedPath=sharedPath??repoPath;}
       if(!["isolated","shared","main"].includes(mode))throw err("full_invalid_workspace_mode");
       if(!git)throw err("full_git_provider_required");
       const plan=mode==="isolated"?await git.planOwned(repoPath,{workspaceId,baseRef}):await git.planShared(repoPath,{mode,sharedPath});

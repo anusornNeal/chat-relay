@@ -17,7 +17,8 @@ try{
   const result=spawnSync(process.execPath,["--test","--test-concurrency=4",
     "test/full-distribution/*.test.mjs","test/full-packaging/*.test.mjs",
     "test/full-desktop/*.test.mjs","test/full-integration/launch-authority.test.mjs",
-    "test/full-integration/full-preparation.test.mjs"],{
+    "test/full-integration/full-preparation.test.mjs",
+    "test/full-integration/remote-session.test.mjs"],{
     env:{...process.env,TEMP:alias,TMP:alias},stdio:"inherit",windowsHide:true
   });
   if(result.error)throw result.error;

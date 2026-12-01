@@ -44,7 +44,11 @@ test("public Full contract rejects authority, unsupported effects and observed e
     {operation:"full.task.checkpoint",input:{taskSessionId:"task",expectedRevision:1,facts:{evidence:[]}}},
     {operation:"full.task.plan",input:{taskSessionId:"task",expectedRevision:1,steps:[{stepId:"one",title:"test",outcomeKind:"observed-job"}]}},
   ]) assert.throws(()=>parseRemoteFullRequest(request));
-  const isolated=make("full.workspace.ensure",{taskSessionId:"task",kind:"git",repoPath:"/repo"});
+  const isolated=make("full.workspace.ensure",{taskSessionId:"task",kind:"git",mode:"isolated",repoPath:"/repo"});
+  const sharedDefault=make("full.workspace.ensure",{taskSessionId:"task",kind:"git",repoPath:"/repo"});
+  assert.equal(sharedDefault.input.mode,"shared");
+  assert.equal(sharedDefault.input.sharedPath,"/repo");
+  assert.deepEqual(sharedDefault.principal.scopes,["read","write"]);
   assert.equal(isolated.input.mode,"isolated");
   assert.deepEqual(isolated.principal.scopes,["read","write","terminal"]);
   assert.deepEqual(make("full.intelligence.refresh",{taskSessionId:"task"}).principal.scopes,["read","write"]);
@@ -111,4 +115,29 @@ test("supervised session provider isolates accounts, applies CAS and preserves d
   assert.deepEqual(after.session.facts,before.session.facts);
   assert.notEqual(after.cursor.producerEpoch,before.cursor.producerEpoch);
   assert.equal(after.gap,true);
+});
+
+test("automatic session survives real Full host and Core binding cache restart without creating a workspace",async t=>{
+  const {createAutomaticSessionBinding}=await import("../../agent/auto-session-binding.mjs");
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-auto-session-")));
+  const sessionDirectory=path.join(root,"state");
+  const artifact={artifactId:"b".repeat(64),executablePath:fileURLToPath(new URL("../../packages/full-runtime/src/host/bootstrap.mjs",import.meta.url)),capabilities:["full.host","full.sessions"]};
+  let runtime;
+  t.after(async()=>{await runtime?.dispose();await fs.rm(root,{recursive:true,force:true});});
+  const boot=()=>startRemoteFull({agentId,bootstrap:{headless:true,artifact,sessionDirectory,coreRunnerId:randomUUID()}});
+  runtime=await boot();
+  const binder=()=>createAutomaticSessionBinding({agentId,dispatch:p=>runtime.dispatch(p),available:()=>runtime.available});
+  let service=binder();
+  const context={accountId:owner.accountId,activityId:"act_"+"a".repeat(20)};
+  const [one,retry]=await Promise.all([service.resolve(context),service.resolve(context)]);
+  assert.ok(one);assert.equal(one,retry);
+  const two=await service.resolve({...context,activityId:"act_"+"b".repeat(20)});
+  assert.ok(two);assert.notEqual(one,two);
+  const before=await runtime.dispatch(make("full.session.snapshot",{taskSessionId:one}));
+  assert.equal(before.ok,true);assert.equal(before.result.workspace,null);
+  assert.equal((await runtime.dispatch(make("full.session.list",{}))).result.items.length,2);
+  assert.equal((await runtime.dispatch(make("full.session.list",{},other))).result.items.length,0);
+  await runtime.dispose();runtime=await boot();service=binder();
+  assert.equal(await service.resolve(context),one);
+  assert.equal((await runtime.dispatch(make("full.session.list",{}))).result.items.length,2);
 });

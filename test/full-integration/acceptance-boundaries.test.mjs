@@ -113,7 +113,7 @@ test("shared workspace: actual competing writers serialize, dirty/untracked/conf
 
 test("unsafe cleanup: real live writer prevents completion and cleanup, waits another writer, and dirty output survives",async t=>{
   const f=await fixture(t),taskSessionId=f.session(),service=f.service();
-  const {binding}=await service.ensure({principal,taskSessionId,attemptId:"create",repoPath:f.repo});
+  const {binding}=await service.ensure({principal,taskSessionId,attemptId:"create",repoPath:f.repo,mode:"isolated"});
   const file=path.join(binding.rootRef,"protected-output.txt"),live=await f.writer(taskSessionId,file,"keep actual writer data\n");
   let nextRan=false;
   const pending=f.admission(taskSessionId,[{key:live.resource,mode:"write"}],"fs.write",()=>{nextRan=true;return fs.appendFile(file,"next admitted writer\n");});

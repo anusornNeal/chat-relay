@@ -337,4 +337,6 @@ are needed for these improvements.
 
 Windows x64 with supported Node.js: `npx @anusornneal/chat-relay@latest remote --full` opens the native Slint monitor; add `--headless` for Full without the window. Ordinary `remote` remains Lite and downloads no Full artifact. The published Core carries a release-specific Ed25519 public key; the exact-version signed GUI/headless archive is downloaded lazily from the matching GitHub Release, verified and cached locally. This release does not claim OS code signing or Full public support on other targets.
 
+Full groups authorized ordinary tool activity automatically when the MCP client provides a conversation identifier. Sessions are local, durable metadata; no worktree is created by starting a session. Git workspace binding uses the existing registered worktree by default; request isolated mode explicitly for a new worktree. Calls without reliable conversation metadata remain unassigned. Legacy calls remain legacy operations; Full intelligence, owned jobs and checkpoints are explicit.
+
 Full always uses the official artifact matching its Core version. Legacy local release settings are ignored; no migration or user configuration is required. Existing login and session data are preserved. An incompatible or unavailable Full artifact never silently starts Lite.

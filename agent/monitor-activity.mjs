@@ -95,6 +95,11 @@ export function createMonitorActivity({now=()=>new Date()}={}){
       return true;
     },
     snapshot(){prune();const current=now().getTime();return {calls,errors,active:running.size,learnEvents,activity:[...rows.values()].slice(-MAX_MONITOR_ROWS).map(row=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-Date.parse(row.at)):null,hasDetails:details.has(row.requestId)}))};},
+    bindSession(requestId,taskSessionId){
+      const row=rows.get(requestId);
+      if(!row||row.taskSessionId||typeof taskSessionId!=="string"||!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(taskSessionId))return false;
+      row.taskSessionId=taskSessionId;return true;
+    },
     forgetSession(taskSessionId){
       for(const [key,row] of rows){if(row.taskSessionId===taskSessionId){details.delete(row.requestId);rows.delete(key);}}
     },

@@ -25,6 +25,7 @@ import { LearnGateCache, preflightIdentity, preflightScope, preflightPreparation
 import type { AuthUser, Env } from "./env";
 import packageMetadata from "../package.json";
 import { fullUnavailable, hasFullSessionRequest } from "../packages/full-contracts/index.mjs";
+import { automaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { REMOTE_FULL_OPERATIONS, parseRemoteFullRequest, createAuthorizedFullInvocation } from "../packages/full-contracts/remote-session.mjs";
 
 const SERVICE_VERSION = String(packageMetadata.version || "0.0.0");
@@ -1020,7 +1021,7 @@ async function resolveAgentForScopes(
   userId: string,
   scopes: Scope[],
   requestedAgentId?: string,
-): Promise<{ ok: true; agentId: string } | { ok: false; response: Response }> {
+): Promise<{ ok: true; agentId: string; scopes: string[] } | { ok: false; response: Response }> {
   const uniqueScopes = [...new Set(scopes)].sort();
   const cacheKey = userId + "|" + (requestedAgentId || "auto") + "|" + uniqueScopes.join(",");
   const cached = securityCacheGet(resolvedAgentCache, cacheKey);
@@ -1028,7 +1029,7 @@ async function resolveAgentForScopes(
     await ensureSecurityRevisionFresh(env);
     const fresh = securityCacheGet(resolvedAgentCache, cacheKey);
     if (fresh && uniqueScopes.every(scope => grantAllows(fresh.scopes, scope))) {
-      return { ok: true, agentId: fresh.agentId };
+      return { ok: true, agentId: fresh.agentId, scopes: fresh.scopes };
     }
   }
 
@@ -1040,7 +1041,7 @@ async function resolveAgentForScopes(
     return { ok: false, response: Response.json({ error: "permission_denied" }, { status: 403 }) };
   }
   securityCachePut(resolvedAgentCache, cacheKey, { agentId: resolved.agentId, scopes: resolved.scopes });
-  return { ok: true, agentId: resolved.agentId };
+  return { ok: true, agentId: resolved.agentId, scopes: resolved.scopes };
 }
 
 async function callAgent(
@@ -1073,11 +1074,13 @@ async function callAgent(
     return { ok: false, body: JSON.stringify({ error: "permission_denied" }), agentId: requestedAgentId, statusCode: 403, errorSource: "relay", errorCode: "permission_denied" };
   }
   const stub = env.RELAY.get(env.RELAY.idFromName(resolved.agentId));
+  const activity = toolActivityContexts.get(user);
+  const autoSession = automaticSessionContext({accountId:user.id,activityId:activity?.activityId,reliableIdentity:activity?.reliableIdentity,scopes:resolved.scopes,action:(payload as any)?.action});
   const workerStartedAt = Date.now();
   const response = await stub.fetch(new Request("https://relay.internal/relay", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ payload }),
+    body: JSON.stringify({ payload, ...(autoSession ? {autoSession} : {}) }),
   }));
   const body = await response.text();
 
@@ -1355,7 +1358,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   registerTool(
     "full_session",
     {
-      description: "Full-only, authorized task and workspace operations. Choose agentId from list_agents (online agent with full.sessions), not a project/workspace/user ID. Reuse the exact taskSessionId returned by full.session.ensure. Example: {agentId:'selected-agent',operation:'full.intelligence.refresh',input:{taskSessionId:'existing-session-id',taskContext:{consumerId:'coding-task',query:'short task title',phase:'implement',requirements:['criterion']}}}. Bind code with full.workspace.ensure before refreshing. The one-shot task-context response contains bounded source navigation candidates, NOT proof of root cause, criterion coverage, or passing tests. Read live paths via full.workspace.read {taskSessionId,relativePaths:[...]}; edit via full.workspace.edit with exact create/edit operations. For a complex task, trace consumers and negative paths; verify each requirement and preserved behavior. A failed MCP call is not a task result: if full_unavailable, check agentId and Full capability; never retry unknown writes or substitute another agent. Use full.job.start or full.job.read with optional waitMs up to 8000 for bounded waits; require settled job, exited state and exitCode 0 rather than treating accepted input as success. full.verification.plan/record/assess track declared checks and observed evidence; unverified criteria remain unresolved. Other operations: session snapshot/checkpoint/status/export/delete (deletion requires confirmed, revision, idle session), Git main/shared/isolated or non-code artifact workspace, intelligence search/symbols/dependencies/impact, diagnostics and desktop. Full owned jobs enforce containment and ACL; terminal containment is not a filesystem sandbox. Task-context expand is optional, not required; simple tasks can use legacy tools. No implicit Jira/Flowly re-fetching, no automatic approval or quality claim.",
+      description: "Full-only, authorized task and workspace operations. Choose agentId from list_agents (online agent with full.sessions), not a project/workspace/user ID. Reuse the exact taskSessionId returned by full.session.ensure. Example: {agentId:'selected-agent',operation:'full.intelligence.refresh',input:{taskSessionId:'existing-session-id',taskContext:{consumerId:'coding-task',query:'short task title',phase:'implement',requirements:['criterion']}}}. Bind code with full.workspace.ensure before refreshing. Session creation does not create a worktree; Git defaults to the existing registered worktree at repoPath, and isolation requires explicit mode:isolated. The one-shot task-context response contains bounded source navigation candidates, NOT proof of root cause, criterion coverage, or passing tests. Read live paths via full.workspace.read {taskSessionId,relativePaths:[...]}; edit via full.workspace.edit with exact create/edit operations. For a complex task, trace consumers and negative paths; verify each requirement and preserved behavior. A failed MCP call is not a task result: if full_unavailable, check agentId and Full capability; never retry unknown writes or substitute another agent. Use full.job.start or full.job.read with optional waitMs up to 8000 for bounded waits; require settled job, exited state and exitCode 0 rather than treating accepted input as success. full.verification.plan/record/assess track declared checks and observed evidence; unverified criteria remain unresolved. Other operations: session snapshot/checkpoint/status/export/delete (deletion requires confirmed, revision, idle session), Git main/shared/isolated or non-code artifact workspace, intelligence search/symbols/dependencies/impact, diagnostics and desktop. Full owned jobs enforce containment and ACL; terminal containment is not a filesystem sandbox. Task-context expand is optional, not required; simple tasks can use legacy tools. No implicit Jira/Flowly re-fetching, no automatic approval or quality claim.",
       inputSchema: { agentId: z.string().regex(/^[a-z0-9_-]{1,64}$/), operation: z.enum([...REMOTE_FULL_OPERATIONS] as [string, ...string[]]), input: z.record(z.string(), z.unknown()) },
       annotations: annotationsForTool("full_session", { readOnlyHint: false, destructiveHint: true }),
       ...oauthToolSecurity(),
@@ -2399,7 +2402,8 @@ async function handleDirectRelay(request: Request, env: Env, user: AuthUser): Pr
   return stub.fetch(new Request(request.url, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    // Never forward caller-supplied internal envelope metadata.
+    body: JSON.stringify({payload:body.payload}),
   }));
 }
 

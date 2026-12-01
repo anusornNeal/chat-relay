@@ -11,6 +11,7 @@ import { buildAgentHello } from "./protocol.mjs";
 import { createCoreEventBridge, fullUnavailable, hasFullSessionRequest } from "./full-bridge.mjs";
 import { takeFullBootstrap, FULL_STARTUP_EXIT_CODE } from "./full-session-dispatch.mjs";
 import { startSupervisedFull } from "./full-runtime-supervisor.mjs";
+import { createAutomaticSessionBinding } from "./auto-session-binding.mjs";
 import { createParentAuthorizationClient } from "./full-desktop-auth.mjs";
 import {
   AgentLifecycle,
@@ -48,6 +49,7 @@ const fullEvents = process.env.CHAT_RELAY_FULL_EVENTS === "1" && typeof process.
 const monitorEnabled=fullBootstrap?.headless===false;
 const monitorAccountId=monitorEnabled?fullBootstrap.localPrincipal?.accountId:null;
 const monitorActivity=monitorEnabled?createMonitorActivity():null;
+const automaticSessions=fullBootstrap?createAutomaticSessionBinding({agentId,available:()=>!stopping&&!reauthorizationRequired&&fullRuntime?.available===true,dispatch:invocation=>fullRuntime.dispatch(invocation)}):null;
 function monitorSnapshot(){
   const connection=connectionState.snapshot();
   let relayHost="";try{relayHost=new URL(relayUrl).host.slice(0,200);}catch{}
@@ -604,11 +606,20 @@ function connect() {
     const uiActivity = describeToolActivity(message.payload, files.getRoots(), recentToolProjects);
     const requestBytes = Buffer.byteLength(JSON.stringify(message), "utf8");
     const ownedFull=action==="full.invoke"&&monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId&&message.payload?.principal?.agentId===agentId;
+    const autoContext=automaticSessions&&action!=="full.invoke"&&message.autoSession&&(!monitorEnabled||message.autoSession.accountId===monitorAccountId)?message.autoSession:null;
+    const autoSessionId=autoContext?automaticSessions.lookup(autoContext):null;
     const capture=monitorEnabled&&(action!=="full.invoke"||ownedFull)?captureActivityFor(message.payload):null;
     const captured=result=>{try{return finishActivityCapture(capture,message.payload,result);}catch{return null;}};
     emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes,
       ...(monitorEnabled&&(action!=="full.invoke"||ownedFull)?describeLocalSearch(message.payload):{}),
-      ...(ownedFull?{monitorAction:message.payload.operation,monitorOperation:describeFullMonitorActivity(message.payload.operation,message.payload.input),monitorTaskSessionId:message.payload.input?.taskSessionId}: {}) });
+      ...(ownedFull?{monitorAction:message.payload.operation,monitorOperation:describeFullMonitorActivity(message.payload.operation,message.payload.input),monitorTaskSessionId:message.payload.input?.taskSessionId}:autoSessionId?{monitorTaskSessionId:autoSessionId}:{}) });
+    // Automatic attribution never changes the legacy command, its authority,
+    // or its workspace. One local ensure is shared by concurrent first calls.
+    if(autoContext&&!autoSessionId){
+      void automaticSessions.resolve(autoContext).then(id=>{
+        if(id&&monitorActivity?.bindSession(message.requestId,id))fullRuntime?.monitorChanged();
+      }).catch(()=>{});
+    }
     fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);
     let scheduleMeta = { lane: "unknown", queueWaitMs: 0, queueDepthAtStart: 0, activeAtStart: 0 };
     let handlerDurationMs = 0;
@@ -667,7 +678,10 @@ function connect() {
         responseBytes,
         ...(result && typeof result === "object" && result.ok === false && result.error ? { error: String(result.error) } : partialFailure?{error:"partial_failure"}:{}),
       },activityDetails);
-      if(ownedFull&&message.payload.operation==="full.session.delete"&&result?.ok===true&&result.result?.acknowledged===true)monitorActivity?.forgetSession(message.payload.input.taskSessionId);
+      if(action==="full.invoke"&&message.payload.operation==="full.session.delete"&&result?.ok===true&&result.result?.acknowledged===true){
+        automaticSessions?.forget(message.payload.principal.accountId,message.payload.input.taskSessionId);
+        if(ownedFull)monitorActivity?.forgetSession(message.payload.input.taskSessionId);
+      }
       fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, {
         ok: !(result && typeof result === "object" && result.ok === false), durationMs: Date.now() - startedAt,
       });

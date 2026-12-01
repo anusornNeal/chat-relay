@@ -112,6 +112,13 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const commands=commandAvailability(),terminal=allowTerminal&&currentScopes.includes("terminal");
     const listed=await call("full.session.list",{after:input.after??"",limit:32},signal,true);
     const sessions=listed.items.map(safeSession);
+    // Use only already available local display metadata, not another query.
+    for(const session of sessions){
+      if(!session.project&&session.title.startsWith("Chat ")){
+        const recent=monitor?.activity?.findLast(row=>row.taskSessionId===session.taskSessionId&&row.project);
+        if(recent)session.project=recent.project;
+      }
+    }
     let detail=null,selectedUnavailable=false;
     if(input.selectedId){
       let source;
@@ -134,7 +141,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       while(lastObservedJobs.size>32)lastObservedJobs.delete(lastObservedJobs.keys().next().value);
       detail={...safeSession(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
         job:jobView(currentJob),jobs,
-        activity:(monitor?.activity?.some(row=>row.taskSessionId===input.selectedId)?monitor.activity.filter(row=>row.taskSessionId===input.selectedId):(activities.get(input.selectedId)??[])).slice(-32),
+        activity:(monitor?.activity?.some(row=>row.taskSessionId===input.selectedId)?monitor.activity.filter(row=>row.taskSessionId===input.selectedId):(activities.get(input.selectedId)??[])).slice(-MAX_MONITOR_ROWS),
         changes:(facts.changedFiles??[]).slice(0,100).map(p=>redactPresentationText(p,512)),
         evidence:(facts.evidence??[]).slice(-16).map(e=>({evidenceId:e.evidenceId,checkId:e.checkId,kind:e.kind,outcome:e.outcome,observedAt:e.observedAt})),
         blockers:(facts.blockers??[]).slice(0,8).map(p=>redactPresentationText(p,512)),
@@ -143,7 +150,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         historyGap:source.gap===true};
       }
     }
-    const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions,detail,selectedUnavailable,next:listed.next,partial:!!listed.next,commands,monitor,sessionAccess:"available",terminalEnabled:terminal,activityRetention:"Last 32 local requests per selected session; older activity may be unavailable"};
+    const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions,detail,selectedUnavailable,next:listed.next,partial:!!listed.next,commands,monitor,sessionAccess:"available",terminalEnabled:terminal,activityRetention:"Last 100 live monitor rows across sessions; older activity may be unavailable"};
     // Bound encoded UTF-8, including long Thai titles and escaped text. Keep
     // durable identity/state, then trim optional detail with a visible gap.
     const bytes=()=>Buffer.byteLength(JSON.stringify(view));

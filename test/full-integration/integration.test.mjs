@@ -32,7 +32,7 @@ test("local P0: actual worktree, Core admission, AST, context handoff, durable r
   const scope={principal,taskSessionId};
   const service=createWorkspaceService({store,git:new GitWorktreeManager([repo]),ownerEpoch:store.ownerEpoch,canonicalKey:key,
     admit:(request,work)=>scheduler.runFull("fs.write",work,request)});
-  const {binding}=await service.ensure({...scope,attemptId:"provision",repoPath:repo});
+  const {binding}=await service.ensure({...scope,attemptId:"provision",repoPath:repo,mode:"isolated"});
   assert.equal(binding.mode,"isolated");
   const authority={...scope,workspaceId:binding.workspaceId};
   const make=()=>createLocalIntelligence({...scope,store,checkTarget,admit:async(request,work)=>scheduler.runFull("fs.read",work,{

@@ -152,7 +152,8 @@ export class GitWorktreeManager {
   async planShared(repoPath,{mode,sharedPath}={}){
     if(!["main","shared"].includes(mode))throw new Error("full_explicit_workspace_required");
     const {root,entries,first}=await this.#primary(repoPath);
-    const selected=mode==="main"?first:entries.find(x=>sharedPath&&comparablePath(x.path,this.platform)===comparablePath(sharedPath,this.platform));
+    const requested=mode==="shared"?await this.#resolveAllowedExisting(sharedPath):null;
+    const selected=mode==="main"?first:entries.find(x=>requested&&comparablePath(x.path,this.platform)===comparablePath(requested,this.platform));
     if(!selected||selected.bare||selected.detached||!selected.branch)throw new Error("full_shared_worktree_not_registered");
     if(selected.branch.startsWith("relay-full/"))throw new Error("full_workspace_requires_owner");
     const rootRef=await this.#resolveAllowedExisting(selected.path);

@@ -1,6 +1,6 @@
 # Full workspace service (REL-49)
 
-One scoped, durable binding per session; an isolated Git worktree is the default for writable Git tasks. Explicit main/shared selections are persisted as workspace-wide attribution. Research/read-only/desktop sessions do not provision worktrees; document/artifact sessions use a separately authorized owned directory.
+A session starts without a workspace. When a Git workspace is requested, use the existing registered worktree at repoPath by default. Isolated Git worktrees require explicit mode:isolated. Existing main/shared selections are persisted as workspace-wide attribution. Research/read-only/desktop sessions do not provision worktrees; document/artifact sessions use a separately authorized owned directory.
 
 The trusted Core provider must authenticate the principal, derive canonical resource claims, enforce them at effect time (including legacy writers), and prove ownership before allowing cleanup. `ensure` commits intent before Git/fs effects, reconciles an existing registration and matching branch after interruptions, and never falls back to main or force-removes foreign files. A failed or ambiguous provision remains explicit. Shared Git refs, caches, ports and devices are not isolated by worktrees.
 

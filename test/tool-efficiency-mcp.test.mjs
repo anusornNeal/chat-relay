@@ -134,7 +134,9 @@ test("real MCP registration and real local agent over loopback WebSocket, with f
   const owner = await connect("owner-fixture"), reader = await connect("read-fixture");
   const catalog = (await owner.listTools()).tools;
   const byName = new Map(catalog.map(tool => [tool.name, tool]));
-  assert.equal(catalog.length, 66);
+  assert.equal(catalog.length, 67);
+  assert.equal(byName.size, catalog.length);
+  assert.ok(byName.has("full_session"));
   assert.equal(byName.get("edit_files").annotations.readOnlyHint, false);
   assert.equal(byName.get("edit_files").annotations.destructiveHint, true);
   assert.equal(byName.get("fs_batch").annotations.readOnlyHint, true);

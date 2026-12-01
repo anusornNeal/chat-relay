@@ -35,8 +35,8 @@ test("isolated tasks preserve dirty main and each other, including restart and r
   const f=await fixture(t),one=f.make(),two=f.make();
   await fs.writeFile(path.join(f.repo,"tracked.txt"),"dirty main");
   const s=f.service();
-  const a=await s.ensure({principal,taskSessionId:one,attemptId:"a1",repoPath:f.repo});
-  const b=await s.ensure({principal,taskSessionId:two,attemptId:"a2",repoPath:f.repo});
+  const a=await s.ensure({principal,taskSessionId:one,attemptId:"a1",repoPath:f.repo,mode:"isolated"});
+  const b=await s.ensure({principal,taskSessionId:two,attemptId:"a2",repoPath:f.repo,mode:"isolated"});
   assert.notEqual(a.binding.rootRef,b.binding.rootRef);
   assert.notEqual(a.binding.branch,b.binding.branch);
   assert.equal(await fs.readFile(path.join(a.binding.rootRef,"tracked.txt"),"utf8"),"base");
@@ -92,7 +92,7 @@ test("non-code isolation uses owned artifact directory or no worktree; no forced
 });
 test("cleanup rejects active, dirty, ignored or unmerged work; succeeds only after explicit clean integration",async t=>{
   const f=await fixture(t),s=f.service(),taskSessionId=f.make();
-  const r=await s.ensure({principal,taskSessionId,attemptId:"create",repoPath:f.repo});
+  const r=await s.ensure({principal,taskSessionId,attemptId:"create",repoPath:f.repo,mode:"isolated"});
   const dir=r.binding.rootRef,cleanup=()=>s.cleanup({principal,taskSessionId,attemptId:"cleanup",confirmed:true});
   await assert.rejects(cleanup(),/full_workspace_cleanup_blocked/);
   f.finish(taskSessionId);
@@ -115,4 +115,18 @@ test("path escape and ambiguous pre-existing artifact fail without adoption",asy
   await fs.mkdir(plan.rootRef,{recursive:true});
   await assert.rejects(f.manager.assertOwnedFresh({...plan,workspaceId,workspaceKind:"git",mode:"isolated"}),/full_workspace_already_exists/);
   assert.ok((await fs.stat(plan.rootRef)).isDirectory());
+});
+
+test("default Git binding reuses the exact existing worktree for multiple sessions",async t=>{
+  const f=await fixture(t),s=f.service(),one=f.make(),two=f.make(),three=f.make();
+  const shared=path.join(f.repo,".workspace","shared-existing");
+  await fs.mkdir(path.dirname(shared),{recursive:true});git(f.repo,"worktree","add","-b","shared-existing",shared);
+  const before=git(f.repo,"worktree","list","--porcelain");
+  const a=await s.ensure({principal,taskSessionId:one,attemptId:"one",kind:"git",repoPath:f.repo});
+  const b=await s.ensure({principal,taskSessionId:two,attemptId:"two",kind:"git",repoPath:f.repo});
+  const c=await s.ensure({principal,taskSessionId:three,attemptId:"three",kind:"git",repoPath:shared});
+  assert.equal(a.binding.mode,"shared");assert.equal(b.binding.mode,"shared");
+  assert.equal(a.binding.rootRef,b.binding.rootRef);
+  assert.equal(c.binding.rootRef,await fs.realpath(shared));
+  assert.equal(git(f.repo,"worktree","list","--porcelain"),before);
 });

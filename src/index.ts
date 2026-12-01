@@ -7,6 +7,7 @@ import { Learning } from "./learning";
 import { AGENT_PROTOCOL_VERSION, agentConnectionGeneration, agentLiveness, appendAgentConnectionEvent, emptyAgentDiagnostics, isAuthoritativeAgentSocket, nextAgentConnectionGeneration, normalizeAgentHealth, normalizeAgentHello, normalizeAgentLifecycle, normalizeAgentText, readAgentAttachment, recordAgentProcessEpoch, selectLatestAgentSocket, writeAgentAttachment, type AgentConnectionEventType, type AgentDiagnostics, type AgentSocketAttachment } from "./agent-state";
 import workerApp, { publishDashboard } from "./worker-app";
 import { MAX_BYTES, error, hasPayload } from "./http-utils";
+import { validAutomaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { relayResultHeaders } from "./relay-result";
 import type { Env } from "./env";
 
@@ -668,7 +669,8 @@ export class Relay extends DurableObject {
         maxResponseBytes: isNativeScreenshot ? MAX_NATIVE_SCREENSHOT_RESPONSE_BYTES : MAX_BYTES,
       });
       try {
-        agent.send(JSON.stringify({ requestId, payload: body.payload }));
+        const autoSession = (body as any).autoSession;
+        agent.send(JSON.stringify({ requestId, payload: body.payload, ...(validAutomaticSessionContext(autoSession) ? {autoSession} : {}) }));
       } catch {
         this.disconnect(agent);
       }
