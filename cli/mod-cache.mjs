@@ -119,14 +119,19 @@ export async function verifyCacheEntry(directory, options) {
   return {...verified, directory, executablePath:path.join(directory,verified.entrypoint)};
 }
 export async function findCached(root, options) {
-  let names;
-  try { names=await fs.readdir(root); } catch(error) { if(error.code==="ENOENT") return null; throw error; }
+  let names,canonical;
+  try {
+    const stat=await fs.lstat(root);
+    requireMod(stat.isDirectory()&&!stat.isSymbolicLink(),"full_unsafe_cache");
+    canonical=await fs.realpath(root);
+    names=await fs.readdir(canonical);
+  } catch(error) { if(error.code==="ENOENT") return null; throw error; }
   const entries=names.filter(name=>/^[a-f0-9]{64}$/.test(name));
   requireMod(entries.length<=512,"full_cache_entry_limit");
   const compatible=[];
   let failure=null;
   for(const name of entries) {
-    try { compatible.push(await verifyCacheEntry(path.join(root,name),options)); }
+    try { compatible.push(await verifyCacheEntry(path.join(canonical,name),options)); }
     catch(error) {
       if(!["full_version_mismatch","full_core_incompatible","full_target_incompatible"].includes(error.code)) failure=error;
     }

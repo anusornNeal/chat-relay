@@ -33,7 +33,7 @@ function archive(entries){
   return Buffer.concat([...blocks,Buffer.alloc(1024)]);
 }
 async function fixture(t,{holdRequests=false}={}){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),"full-preparation-"));
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"full-preparation-")));
   const children=[],waiters=[];
   let forkSpy;
   t.after(async()=>{

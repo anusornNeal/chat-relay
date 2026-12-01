@@ -17,7 +17,7 @@ import {createAuthorizedFullInvocation,parseAuthorizedFullInvocation,parseRemote
 
 const git=(root,...args)=>execFileSync("git",["-C",root,...args],{encoding:"utf8",windowsHide:true,stdio:["ignore","pipe","pipe"]});
 async function fixture(t,{commit=true}={}){
-  const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-changes-"));
+  const directory=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-changes-")));
   const root=path.join(directory,"repo");await fs.mkdir(root);
   t.after(()=>fs.rm(directory,{recursive:true,force:true,maxRetries:3,retryDelay:100}));
   git(root,"init","-b","main");git(root,"config","user.name","Relay fixture");git(root,"config","user.email","relay@example.test");git(root,"config","core.autocrlf","false");

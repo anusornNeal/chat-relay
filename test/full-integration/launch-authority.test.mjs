@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {generateKeyPairSync} from "node:crypto";
-import {readFullReleaseSettings,localFullPrincipal} from "../../cli/full-launch.mjs";
+import {readFullReleaseSettings,localFullPrincipal,fullCacheRoot} from "../../cli/full-launch.mjs";
 import {takeFullBootstrap} from "../../agent/full-session-dispatch.mjs";
 
 test("GUI principal uses verified identity and exact current grant with local terminal opt-out",()=>{
@@ -32,4 +32,12 @@ test("GUI and headless pins stay separate; ambiguous release transport and insec
   await assert.rejects(readFullReleaseSettings({home:root}),{code:"full_invalid_release_configuration"});
   await write({...settings,guiSourceUrl:"http://release.example.test/gui"});
   await assert.rejects(readFullReleaseSettings({home:root,headless:false}),{code:"full_invalid_release_configuration"});
+});
+
+test("official versions isolate trust from local development caches and each other",()=>{
+  const home=path.resolve("fixture-home");
+  assert.equal(fullCacheRoot(home,{},"1.9.0"),path.join(home,"full-cache"));
+  assert.equal(fullCacheRoot(home,{official:true},"2.0.0"),path.join(home,"full-cache-official","2.0.0"));
+  assert.notEqual(fullCacheRoot(home,{official:true},"2.0.0"),fullCacheRoot(home,{official:true},"2.0.1"));
+  assert.throws(()=>fullCacheRoot(home,{official:true},"../escape"),{code:"full_invalid_release_configuration"});
 });

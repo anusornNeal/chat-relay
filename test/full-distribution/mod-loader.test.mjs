@@ -144,3 +144,21 @@ test("stream truncation, timeout and cache unavailable fail closed",async t=>{
   assert.equal(slow.ok,false);assert.equal(slow.error,"full_unavailable");assert.equal(slow.fallback,"explicit-lite-only");
   await assert.rejects(fs.stat(options.cacheRoot),{code:"ENOENT"});
 });
+
+test("cache parent aliases return identical verified canonical paths on install and offline reuse",async t=>{
+  const {root,options}=await setup(t);
+  const real=path.join(root,"real-parent"),alias=path.join(root,"alias-parent");
+  await fs.mkdir(real);
+  try{await fs.symlink(real,alias,process.platform==="win32"?"junction":"dir");}
+  catch(error){if(["EPERM","EACCES"].includes(error.code)){t.skip("link privilege unavailable");return;}throw error;}
+  const cacheRoot=path.join(alias,"cache");
+  const first=await resolveFullMod({...options,cacheRoot,provider:async()=>release()});
+  assert.equal(first.ok,true,JSON.stringify(first));
+  const second=await resolveFullMod({...options,cacheRoot});
+  assert.equal(second.ok,true,JSON.stringify(second));
+  assert.equal(first.artifact.directory,second.artifact.directory);
+  assert.equal(second.artifact.directory,path.join(await fs.realpath(cacheRoot),first.artifact.artifactId));
+  assert.equal(first.artifact.executablePath,second.artifact.executablePath);
+  const unsafe=await resolveFullMod({...options,cacheRoot:alias});
+  assert.equal(unsafe.reason,"full_unsafe_cache","cache root link remains forbidden");
+});

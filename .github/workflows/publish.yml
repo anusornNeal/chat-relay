@@ -32,6 +32,8 @@ jobs:
           version=$(node -p "require('./package.json').version")
           test "v$version" = "$GITHUB_REF_NAME"
           node -e 'if(process.platform!=="win32"||process.arch!=="x64")process.exit(1)'
+      - name: Full regression with real Windows path alias
+        run: node scripts/full-packaging/windows-path-smoke.mjs
       - name: Build and test Slint
         run: |
           cargo build --locked --release --manifest-path apps/full-desktop-native/Cargo.toml
@@ -43,7 +45,6 @@ jobs:
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          node --test test/full-distribution/*.test.mjs test/full-packaging/*.test.mjs test/full-desktop/*.test.mjs test/full-integration/launch-authority.test.mjs
           node scripts/full-packaging/pack.mjs --output .workspace/release-candidates --version "$version" --mode headless
           node scripts/full-packaging/pack.mjs --output .workspace/release-candidates --version "$version" --mode gui --binary apps/full-desktop-native/target/release/chat-relay-full-desktop.exe --guiRenderer slint-skia-software
           for dir in .workspace/release-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done

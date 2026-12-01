@@ -75,13 +75,20 @@ export function localFullPrincipal(config,authentication){
   require(scopes.includes("read"),"full_unauthorized");
   return {accountId,agentId:config.agentId,scopes};
 }
+// Official keys are release-specific; an unrelated development or previous
+// release cache must never block a verified upgrade or weaken signature checks.
+export function fullCacheRoot(home,settings,coreVersion){
+  if(!settings.official)return path.resolve(home,"full-cache");
+  require(typeof coreVersion==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(coreVersion),"full_invalid_release_configuration");
+  return path.resolve(home,"full-cache-official",coreVersion);
+}
 export async function prepareFullLaunch({settings,config,principal,home=configDir(),nodeVersion=process.versions.node,coreVersion=getAgentVersion(),signal}){
   require(supportedFullNode(nodeVersion),"full_node_unsupported");
   const headless=settings.headless!==false;
   if(!headless)require(principal?.agentId===config.agentId&&principal.scopes?.includes("read"),"full_unauthorized");
   const sessionDirectory=fullStateDirectory(home,config);
   const schemaVersion=await inspectFullSchema(sessionDirectory);
-  const artifact=await prepareFullArtifact({settings,cacheRoot:path.resolve(home,"full-cache"),schemaVersion,coreVersion,signal});
+  const artifact=await prepareFullArtifact({settings,cacheRoot:fullCacheRoot(home,settings,coreVersion),schemaVersion,coreVersion,signal});
   require(artifact.capabilities.includes("full.sessions"),"full_capability_unavailable");
   return {headless,coreRunnerId:randomUUID(),sessionDirectory,...(!headless?{localPrincipal:principal}:{}),artifact:{artifactId:artifact.artifactId,executablePath:artifact.executablePath,capabilities:[...artifact.capabilities]}};
 }
