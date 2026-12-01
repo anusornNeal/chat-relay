@@ -89,7 +89,8 @@ function spawnAgent(config, { tui = null, onConnectionState = null, fullBootstra
       CHAT_RELAY_UI: useTui ? "ipc" : "plain",
     },
     stdio: useTui || fullBootstrap ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
-    windowsHide: false,
+    // Full GUI owns the visible window; its Core must not allocate a console.
+    windowsHide: fullBootstrap?.headless === false,
   });
   if(fullBootstrap?.headless===false){
     const stopAuthorization=attachDesktopAuthorization(child,{principal:fullBootstrap.localPrincipal,authenticate:authorizeDesktop});

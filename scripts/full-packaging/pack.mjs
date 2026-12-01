@@ -141,8 +141,9 @@ async function verifyNativeBinary(file){
     checkNativeHeader(buf.subarray(0,bytesRead),process.platform,process.arch);
   }finally{await handle.close();}
 }
-export async function buildCandidate({output,version,mode="headless",binary,offline=false}){
+export async function buildCandidate({output,version,mode="headless",binary,offline=false,guiRenderer="tauri-webview"}){
   assert(["headless","gui"].includes(mode),"invalid_packaging_mode");
+  assert(["tauri-webview","slint-skia-software"].includes(guiRenderer),"invalid_gui_renderer");
   assert(typeof version==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$/.test(version),"invalid_packaging_version");
   const artifactVersion=version+(version.includes("-")?".":"-")+mode;
   assert(typeof output==="string"&&output.length>0,"output_required");
@@ -216,7 +217,7 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     assert(sourceCommit===git("rev-parse","HEAD").trim()&&sourceStatus===git("status","--porcelain","--untracked-files=normal")&&workingFingerprint===digest(Buffer.from(JSON.stringify(sourceAfter))),"source_changed_during_packaging");
     const binaries={};
     for(const name of [...(mode==="gui"?["gui/"+(process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop")]:[]),...(nativeJobs?[helperName]:[])])binaries[name]=digest(await fs.readFile(path.join(root,name)));
-    const metadata={version:artifactVersion,sourceFingerprint,sourceFingerprintScope:"tracked-runtime-and-contracts",sourceCommit,sourceDirty:!!sourceStatus.trim(),binaries,guiSourceProvenance:mode==="gui"?"externally-built-binary-requires-build-evidence":"not-applicable",guiRenderer:mode!=="gui"?"none":"tauri-webview",platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",parser:{name:"typescript",version:parser.version,integrity:lock.packages["node_modules/typescript"].integrity},prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:process.platform==="win32"?["Compatible Node.js with node:sqlite","Microsoft Edge WebView2 Runtime"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
+    const metadata={version:artifactVersion,sourceFingerprint,sourceFingerprintScope:"tracked-runtime-and-contracts",sourceCommit,sourceDirty:!!sourceStatus.trim(),binaries,guiSourceProvenance:mode==="gui"?"externally-built-binary-requires-build-evidence":"not-applicable",guiRenderer:mode!=="gui"?"none":guiRenderer,platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",parser:{name:"typescript",version:parser.version,integrity:lock.packages["node_modules/typescript"].integrity},prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:guiRenderer==="slint-skia-software"?["Compatible Node.js with node:sqlite",...(process.platform==="linux"?["X11 or Wayland","System tray support via StatusNotifierItem"]:[])]:process.platform==="win32"?["Compatible Node.js with node:sqlite","Microsoft Edge WebView2 Runtime"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
     if(linuxNativeMetadata)metadata.nativeJobProvider=linuxNativeMetadata;
     await fs.writeFile(path.join(root,"release-metadata.json"),JSON.stringify(metadata,null,2)+"\n");
     await checkInstalledClosure(root);
@@ -241,6 +242,6 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
   return result;
 }
 if(process.argv[1]&&pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url){
-  const {values}=parseArgs({options:{output:{type:"string"},version:{type:"string"},mode:{type:"string",default:"headless"},binary:{type:"string"},offline:{type:"boolean",default:false}}});
+  const {values}=parseArgs({options:{output:{type:"string"},version:{type:"string"},mode:{type:"string",default:"headless"},binary:{type:"string"},guiRenderer:{type:"string"},offline:{type:"boolean",default:false}}});
   console.log(JSON.stringify(await buildCandidate(values),null,2));
 }

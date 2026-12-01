@@ -1,0 +1,193 @@
+import { LineEdit, ListView, TextEdit, ComboBox, AboutSlint, Palette } from "std-widgets.slint";
+import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Regular.ttf";
+import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Bold.ttf";
+
+export struct Row { id: string, title: string, subtitle: string, trailing: string, tone: color }
+component SmallButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback clicked();
+    min-width: 56px; height: 30px; border-radius: 4px; forward-focus: focus;
+    accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    border-width: focus.has-focus ? 1px : 0px; border-color: #b2c2f4;
+    focus := FocusScope { width: 0px; enabled: root.enabled; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
+    background: !enabled ? transparent : active ? #293246 : area.has-hover ? #252831 : transparent;
+    Text { text: root.label; color: root.enabled ? #d4dceb : #626875; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+component Entry inherits Rectangle {
+    in property <Row> entry;
+    in property <bool> selected;
+    callback clicked();
+    height: 62px; border-radius: 5px; forward-focus: focus;
+    accessible-role: button; accessible-label: root.entry.title;
+    accessible-action-default => { root.clicked(); }
+    focus := FocusScope { width: 0px; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
+    background: selected ? #222837 : touch.has-hover ? #20232b : transparent;
+    border-width: selected || focus.has-focus ? 1px : 0px; border-color: focus.has-focus ? #b2c2f4 : #343e54;
+    HorizontalLayout {
+        padding: 10px; spacing: 9px;
+        Rectangle { width: 5px; height: 5px; border-radius: 3px; background: root.entry.tone; }
+        VerticalLayout {
+            spacing: 4px; horizontal-stretch: 1;
+            Text { text: root.entry.title; color: #e9ebf0; font-size: 14px; overflow: elide; }
+            Text { text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; }
+        }
+        Text { text: root.entry.trailing; color: #a0acc2; font-size: 11px; vertical-alignment: center; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+export component RelayTray inherits SystemTrayIcon {
+    icon: @image-url("../../full-desktop/src-tauri/icons/icon.png");
+    tooltip: "Chat Relay"; callback open(); callback quit-agent();
+    clicked => { root.open(); }
+    Menu {
+        MenuItem { title: "Open Chat Relay"; activated => { root.open(); } }
+        MenuItem { title: "Quit Chat Relay"; activated => { root.quit-agent(); } }
+    }
+}
+export component RelayWindow inherits Window {
+    title: "Chat Relay";
+    preferred-width: 1100px; preferred-height: 720px;
+    min-width: 760px; min-height: 440px;
+    background: #16171b; default-font-family: "LINE Seed Sans TH"; default-font-size: 13px;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    private property <bool> show-about: false;
+    in property <[Row]> sessions;
+    in property <[Row]> rows;
+    in property <[string]> jobs;
+    in property <int> job-index;
+    in property <string> selected-id;
+    in property <string> heading: "Select a session";
+    in property <string> metadata;
+    in property <string> connection: "Connecting";
+    in property <color> connection-color: #dfbb8d;
+    in property <string> notice;
+    in property <string> content;
+    in property <string> inspector;
+    in property <string> panel-caption;
+    in property <bool> has-next;
+    in property <bool> has-previous;
+    in property <bool> busy;
+    in property <bool> can-quit;
+    in-out property <int> tab: 0;
+    in-out property <bool> issues-only;
+    in-out property <bool> confirm-quit;
+    callback refresh(); callback select-session(string); callback select-tab(int); callback row-clicked(string);
+    callback session-search(string); callback activity-search(string); callback filter-issues(bool);
+    callback page(int); callback select-job(int); callback read-more(); callback show-details(); callback clear-details(); callback quit-agent();
+    VerticalLayout {
+        spacing: 0;
+        Rectangle {
+            height: 49px; background: #131418;
+            HorizontalLayout {
+                padding-left: 18px; padding-right: 16px; spacing: 12px;
+                Text { text: "Chat Relay"; font-weight: 700; font-size: 15px; color: #e9ebf0; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.connection-color; }
+                Text { text: root.connection; color: #acb5c5; font-size: 12px; vertical-alignment: center; }
+                SmallButton { label: "Refresh"; clicked => { root.refresh(); } }
+                SmallButton { label: "Details"; clicked => { root.show-details(); } }
+                SmallButton { label: "About"; clicked => { root.show-about = true; } }
+                SmallButton { label: "Quit"; enabled: root.can-quit; clicked => { root.confirm-quit = true; } }
+            }
+        }
+        Rectangle { height: 1px; background: #292c34; }
+        HorizontalLayout {
+            spacing: 0;
+            Rectangle {
+                width: 234px; background: #121317;
+                VerticalLayout {
+                    padding: 12px; spacing: 8px;
+                    Text { text: "Sessions"; color: #969ead; font-size: 12px; }
+                    LineEdit { font-family: "LINE Seed Sans TH"; placeholder-text: "Find a session"; edited(text) => { root.session-search(text); } }
+                    ListView {
+                        vertical-stretch: 1;
+                        for session in root.sessions: Entry { entry: session; selected: root.selected-id == session.id; clicked => { root.select-session(session.id); } }
+                    }
+                    if root.has-next || root.has-previous: HorizontalLayout {
+                        SmallButton { label: "Previous"; enabled: root.has-previous && !root.busy; clicked => { root.page(-1); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        SmallButton { label: "Next"; enabled: root.has-next && !root.busy; clicked => { root.page(1); } }
+                    }
+                }
+            }
+            Rectangle { width: 1px; background: #292c34; }
+            Rectangle {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 24px; spacing: 10px;
+                    Text { text: root.heading; color: #e9ebf0; font-size: 24px; font-weight: 700; overflow: elide; }
+                    Text { text: root.metadata; color: #969ead; font-size: 12px; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 14px;
+                        for label[index] in ["Activity", "Changes", "Output", "Evidence"]: SmallButton {
+                            label: label; active: root.tab == index; enabled: index == 0 || root.selected-id != "";
+                            clicked => { root.tab = index; root.select-tab(index); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Rectangle { height: 1px; background: #292c34; }
+                    if root.notice != "": Text { text: root.notice; color: #dfbb8d; wrap: word-wrap; font-size: 12px; }
+                    if root.tab == 0: HorizontalLayout {
+                        SmallButton { label: "All"; active: !root.issues-only; clicked => { root.issues-only = false; root.filter-issues(false); } }
+                        SmallButton { label: "Issues"; active: root.issues-only; clicked => { root.issues-only = true; root.filter-issues(true); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        LineEdit { width: 180px; font-family: "LINE Seed Sans TH"; placeholder-text: "Search activity"; edited(text) => { root.activity-search(text); } }
+                    }
+                    if root.tab == 2: HorizontalLayout {
+                        ComboBox { model: root.jobs; current-index: root.job-index; enabled: root.jobs.length > 0 && !root.busy; selected(value) => { root.select-job(self.current-index); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        SmallButton { label: "Read output"; enabled: !root.busy && root.jobs.length > 0; clicked => { root.read-more(); } }
+                    }
+                    if root.panel-caption != "": Text { text: root.panel-caption; color: #969ead; font-size: 12px; }
+                    if root.tab != 2: ListView {
+                        vertical-stretch: 1;
+                        for row in root.rows: Entry { entry: row; clicked => { root.row-clicked(row.id); } }
+                    }
+                    if root.tab == 2 || (root.tab == 1 && root.content != ""): Rectangle {
+                        background: #13161c; border-width: 1px; border-color: #292c34; border-radius: 5px; vertical-stretch: 2;
+                        TextEdit { text: root.content; read-only: true; font-family: "LINE Seed Sans TH"; font-size: 12px; }
+                    }
+                }
+            }
+            if root.inspector != "": Rectangle {
+                width: 260px; background: #14161a;
+                VerticalLayout {
+                    padding: 14px;
+                    HorizontalLayout { Text { text: "Details"; color: #969ead; vertical-alignment: center; } SmallButton { label: "Close"; clicked => { root.clear-details(); } } }
+                    TextEdit { text: root.inspector; read-only: true; font-family: "LINE Seed Sans TH"; vertical-stretch: 1; font-size: 12px; }
+                }
+            }
+        }
+    }
+    if root.show-about: Rectangle {
+        background: #0009; width: parent.width; height: parent.height;
+        TouchArea {}
+        Rectangle {
+            width: 360px; height: 200px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+            background: #191c23; border-radius: 10px;
+            VerticalLayout { padding: 18px; spacing: 8px;
+                Text { text: "About Chat Relay"; color: #e9ebf0; font-size: 18px; font-weight: 700; }
+                AboutSlint {}
+                SmallButton { label: "Close"; clicked => { root.show-about = false; } }
+            }
+        }
+    }
+    if root.confirm-quit: Rectangle {
+        background: #0009; width: parent.width; height: parent.height;
+        TouchArea {}
+        Rectangle {
+            width: 360px; height: 160px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+            background: #191c23; border-color: #3a4253; border-width: 1px; border-radius: 10px;
+            VerticalLayout {
+                padding: 20px; spacing: 8px;
+                Text { text: "Quit Chat Relay?"; font-size: 18px; font-weight: 700; color: #e9ebf0; }
+                Text { text: "The agent will stop. Active jobs may be interrupted."; wrap: word-wrap; color: #969ead; }
+                HorizontalLayout { Rectangle { horizontal-stretch: 1; } SmallButton { label: "Cancel"; clicked => { root.confirm-quit = false; } } SmallButton { label: "Quit agent"; enabled: root.can-quit; clicked => { root.confirm-quit = false; root.quit-agent(); } } }
+            }
+        }
+    }
+}
