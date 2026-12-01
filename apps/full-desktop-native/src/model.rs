@@ -1,6 +1,6 @@
 use crate::{transport, RelayWindow, Row};
 use serde_json::{json, Value};
-use slint::{Color, ModelRc, SharedString, VecModel};
+use slint::{Color, Model, ModelRc, SharedString, VecModel};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -45,7 +45,7 @@ fn label(status: &str) -> &str {
         "pending" => "Pending",
         "blocked" => "Blocked",
         "ready-for-review" => "Ready for review",
-        "completed" => "Completed",
+        "completed" | "done" => "Completed",
         "failed" => "Failed",
         "cancelled" => "Cancelled",
         "outcome-unknown" => "Outcome unknown",
@@ -84,16 +84,147 @@ fn row(id: &str, title: &str, subtitle: &str, trailing: &str, status: &str) -> R
         subtitle: bounded(subtitle, 1024).into(),
         trailing: bounded(trailing, 128).into(),
         tone: tone(status),
+        icon: SharedString::default(),
+        metrics: SharedString::default(),
+        failed: status == "failed" || status == "fail",
     }
 }
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
+}
+// Do not recreate delegates on every live event: a refresh during a click
+// must not remove the pressed row or reset the scroll position.
+fn same_rows(old: &ModelRc<Row>, new: &[Row]) -> bool {
+    old.row_count() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.id == b.id
+                && a.title == b.title
+                && a.subtitle == b.subtitle
+                && a.trailing == b.trailing
+                && a.tone == b.tone
+                && a.icon == b.icon
+                && a.metrics == b.metrics
+                && a.failed == b.failed
+        })
 }
 fn contains(query: &str, parts: &[&str]) -> bool {
     query.is_empty()
         || parts
             .iter()
             .any(|part| part.to_lowercase().contains(&query.to_lowercase()))
+}
+fn metric(v: &Value, key: &str) -> String {
+    v[key]
+        .as_u64()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "—".into())
+}
+fn activity_id(event: &Value, index: usize) -> String {
+    let id = text(event, "requestId");
+    if !id.is_empty() {
+        id.to_owned()
+    } else {
+        format!(
+            "legacy-{}-{}-{}",
+            text(event, "at"),
+            text(event, "action"),
+            index
+        )
+    }
+}
+fn activity_title(event: &Value) -> &str {
+    let operation = text(event, "operation");
+    if operation.is_empty() {
+        event_title(event)
+    } else {
+        operation
+    }
+}
+fn activity_icon(event: &Value) -> &'static str {
+    let action = text(event, "action").to_ascii_lowercase();
+    let title = activity_title(event).to_ascii_lowercase();
+    if action.starts_with("learn") {
+        "learn"
+    } else if action.contains("search") || action.contains("symbols") {
+        "search"
+    } else if action.starts_with("terminal.") || action.starts_with("full.job.") {
+        "terminal"
+    } else if action.starts_with("desktop.") || action.starts_with("full.desktop.") {
+        "desktop"
+    } else if title.starts_with("read ") || action.contains(".read") {
+        "read"
+    } else if title.starts_with("edit ")
+        || title.starts_with("write ")
+        || action.contains(".edit")
+        || action.contains(".write")
+        || action.contains(".delete")
+    {
+        "write"
+    } else if action.starts_with("fs.") || action.contains(".workspace.") {
+        "folder"
+    } else {
+        "activity"
+    }
+}
+fn byte_label(value: &Value) -> String {
+    let Some(n) = value.as_u64() else {
+        return "—".into();
+    };
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1048576 {
+        format!("{:.1} KB", n as f64 / 1024.)
+    } else {
+        format!("{:.1} MB", n as f64 / 1048576.)
+    }
+}
+fn duration_label(value: &Value) -> String {
+    let Some(n) = value.as_u64() else {
+        return String::new();
+    };
+    if n < 1000 {
+        format!("{n} ms")
+    } else {
+        format!("{:.1} s", n as f64 / 1000.)
+    }
+}
+fn activity_metrics(event: &Value) -> String {
+    if event["requestBytes"].is_u64() || event["responseBytes"].is_u64() {
+        format!(
+            "↑{}  ↓{}",
+            byte_label(&event["requestBytes"]),
+            byte_label(&event["responseBytes"])
+        )
+    } else {
+        duration_label(&event["durationMs"])
+    }
+}
+fn activity_detail(event: &Value) -> String {
+    let project = text(event, "project");
+    let path = if text(event, "detail").is_empty() {
+        text(event, "path")
+    } else {
+        text(event, "detail")
+    };
+    let error = text(event, "error");
+    let mut parts = Vec::new();
+    if !project.is_empty() {
+        parts.push(project);
+    }
+    if !path.is_empty() && !activity_title(event).contains(path) {
+        parts.push(path);
+    }
+    if event["ok"] == false {
+        if error.is_empty() {
+            parts.push("Failed");
+        } else {
+            parts.push(error);
+        }
+    }
+    if text(event, "status") == "running" {
+        parts.push("Running");
+    }
+    parts.join(" · ")
 }
 fn event_title(event: &Value) -> &'static str {
     let action = text(event, "action")
@@ -223,6 +354,9 @@ pub struct App {
     snapshot: Value,
     changes: Value,
     diff: String,
+    diff_path: Option<String>,
+    pending_diff: Option<String>,
+    inspector_id: Option<String>,
     output: String,
     next_seq: u64,
     output_job: String,
@@ -257,6 +391,9 @@ impl App {
             snapshot: Value::Null,
             changes: Value::Null,
             diff: String::new(),
+            diff_path: None,
+            pending_diff: None,
+            inspector_id: None,
             output: String::new(),
             next_seq: 0,
             output_job: String::new(),
@@ -321,17 +458,20 @@ impl App {
     fn clear_content(&mut self) {
         self.changes = Value::Null;
         self.diff.clear();
+        self.diff_path = None;
+        self.pending_diff = None;
+        self.clear_details();
         self.output.clear();
         self.output_job.clear();
         self.output_notice.clear();
         self.next_seq = 0;
-        self.inspector.clear();
         self.job_index = 0;
     }
     fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.busy = false;
         self.pending_refresh = false;
+        self.pending_diff = None;
         let _ = self.tx.send(None);
     }
     fn request(&mut self, op: Operation) {
@@ -424,6 +564,24 @@ impl App {
             })
         });
     }
+    pub fn overview(&mut self) {
+        if self.selected.is_none() {
+            self.refresh();
+            return;
+        }
+        self.cancel();
+        self.clear_content();
+        self.selected = None;
+        self.tab = 0;
+        self.activity_search.clear();
+        self.issues_only = false;
+        self.remember();
+        self.refresh();
+    }
+    pub fn clear_details(&mut self) {
+        self.inspector.clear();
+        self.inspector_id = None;
+    }
     pub fn select(&mut self, id: String) {
         if !transport::valid_id(&id)
             || !self.sessions().iter().any(|s| s["taskSessionId"] == id)
@@ -434,6 +592,9 @@ impl App {
         self.cancel();
         self.clear_content();
         self.selected = Some(id);
+        self.tab = 0;
+        self.activity_search.clear();
+        self.issues_only = false;
         self.remember();
         self.refresh();
     }
@@ -441,9 +602,14 @@ impl App {
         if !(0..=3).contains(&tab) || (tab != 0 && self.selected.is_none()) {
             return;
         }
+        if self.tab == tab {
+            return;
+        }
         self.cancel();
         self.tab = tab;
-        self.inspector.clear();
+        self.clear_details();
+        self.diff_path = None;
+        self.diff.clear();
         self.remember();
         self.load_tab();
         self.render();
@@ -515,42 +681,87 @@ impl App {
             json!({"taskSessionId":id,"jobId":job,"afterSeq":self.next_seq}),
         );
     }
+    fn open_diff(&mut self, path: String) {
+        let Some(selected) = self.selected.clone() else {
+            return;
+        };
+        if self.tab != 1 || self.diff_path.as_ref() != Some(&path) {
+            return;
+        }
+        if !self.available("changes.diff") {
+            self.diff = "Diff unavailable for this session.".into();
+            self.render();
+            return;
+        }
+        self.command(
+            "changes.diff",
+            json!({"taskSessionId":selected,"relativePath":path}),
+        );
+    }
     pub fn row(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
         if self.tab == 1 {
-            if let Some(selected) = self.selected.clone() {
-                if array(&self.changes["files"])
+            if self.selected.is_some()
+                && array(&self.changes["files"])
                     .iter()
                     .any(|f| f["path"] == id)
-                {
+            {
+                if self.diff_path.as_deref() == Some(id) {
+                    self.diff_path = None;
+                    self.pending_diff = None;
                     self.diff.clear();
-                    self.command(
-                        "changes.diff",
-                        json!({"taskSessionId":selected,"relativePath":id}),
-                    );
+                } else {
+                    self.diff_path = Some(id.to_owned());
+                    self.diff = "Loading diff…".into();
+                    if self.busy {
+                        self.pending_diff = Some(id.to_owned());
+                    } else {
+                        self.open_diff(id.to_owned());
+                    }
                 }
             }
+        } else if self.inspector_id.as_deref() == Some(id) {
+            self.clear_details();
         } else if self.tab == 3 {
             if let Some(e) = array(&self.detail()["evidence"])
                 .iter()
                 .find(|e| e["evidenceId"] == id)
             {
                 self.inspector=format!("Verification record\n{}\n\nCheck: {}\nKind: {}\nObserved: {}\nEvidence ID: {}\n\nRecorded result; current inputs may have changed.",verification(text(e,"outcome")),text(e,"checkId"),text(e,"kind"),text(e,"observedAt"),id);
+                self.inspector_id = Some(id.to_owned());
             }
         } else if self.tab == 0 {
-            if let Some(e) = self.events().iter().find(|e| e["requestId"] == id) {
+            if let Some(e) = self
+                .events()
+                .iter()
+                .enumerate()
+                .find_map(|(index, e)| (activity_id(e, index) == id).then_some(e))
+            {
                 self.inspector = format!(
-                    "{}\n\n{}\n{}\n{}\nRequest ID: {}",
-                    event_title(e),
+                    "{}\n\nAction: {}\nProject: {}\nTarget: {}\nTime: {}\nStatus: {}\nDuration: {}\nSent: {}\nReceived: {}\nError: {}\nRequest ID: {}",
+                    activity_title(e),
                     text(e, "action"),
-                    text(e, "path"),
+                    text(e, "project"),
+                    if text(e,"detail").is_empty(){text(e,"path")}else{text(e,"detail")},
                     text(e, "at"),
-                    id
+                    if e["ok"]==false { "Failed" } else if e["ok"]==true { "Completed" } else {label(text(e,"status"))},
+                    duration_label(&e["durationMs"]),
+                    byte_label(&e["requestBytes"]),byte_label(&e["responseBytes"]),text(e,"error"),
+                    text(e,"requestId")
                 );
+                self.inspector_id = Some(id.to_owned());
             }
         }
         self.render();
     }
     pub fn details(&mut self) {
+        if self.inspector_id.as_deref() == Some("agent-details") {
+            self.clear_details();
+            self.render();
+            return;
+        }
         let d = self.detail();
         self.inspector = if self.selected.is_some() && !d.is_null() {
             format!("{}\n{}\n\n{}\n\nProject: {}\nWorkspace: {} ({})\nCurrent job: {}\nSession ID: {}\n\n{}",text(d,"title"),label(text(d,"status")),text(d,"summary"),text(d,"project"),text(&d["workspace"],"label"),text(&d["workspace"],"mode"),job_label(&d["job"]),text(d,"taskSessionId"),array(&d["blockers"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
@@ -558,6 +769,7 @@ impl App {
             let m = &self.snapshot["monitor"];
             format!("Agent details\n\n{}\nVersion: {}\nRelay: {}\nConnection: {}\nCalls: {}\nErrors: {}\nActive: {}",text(m,"agentName"),text(m,"version"),text(m,"relayHost"),text(m,"connection"),m["calls"],m["errors"],m["active"])
         };
+        self.inspector_id = Some("agent-details".into());
         self.render();
     }
     pub fn quit(&mut self) {
@@ -598,6 +810,18 @@ impl App {
                     self.connection = "Agent unavailable".into();
                     self.notice = "Snapshot unavailable. Refresh to reconnect.".into();
                 } else {
+                    if let Operation::Command {
+                        action: "changes.diff",
+                        input,
+                    } = &intent.operation
+                    {
+                        if self.diff_path.as_deref() == input["relativePath"].as_str() {
+                            self.diff = format!(
+                                "Diff unavailable: {}",
+                                bounded(&code.replace('_', " "), 120)
+                            );
+                        }
+                    }
                     self.notice = format!(
                         "Action unavailable: {}",
                         bounded(&code.replace('_', " "), 120)
@@ -686,11 +910,14 @@ impl App {
                             && matches!(text(&value, "state"), "ready" | "unavailable") =>
                     {
                         self.changes = value;
-                        self.diff.clear();
+                        if self.diff_path.is_none() {
+                            self.diff.clear();
+                        }
                     }
                     "changes.diff"
                         if value["taskSessionId"] == input["taskSessionId"]
-                            && value["relativePath"] == input["relativePath"] =>
+                            && value["relativePath"] == input["relativePath"]
+                            && self.diff_path.as_deref() == input["relativePath"].as_str() =>
                     {
                         self.diff = if value["state"] != "ready" {
                             format!("Diff unavailable: {}", text(&value, "reason"))
@@ -726,9 +953,16 @@ impl App {
                             self.output_notice = "Output unavailable".into();
                         }
                     }
+                    "changes.diff" => { /* A superseded diff must not reopen its panel. */ }
                     _ => self.notice = "Invalid presentation response.".into(),
                 },
             },
+        }
+        if let Some(path) = self.pending_diff.take() {
+            self.open_diff(path);
+            if self.busy {
+                return;
+            }
         }
         self.render();
         if self.pending_refresh {
@@ -750,7 +984,7 @@ impl App {
             .unwrap_or(d);
         let s = if d.is_null() { session } else { d };
         let heading = if selected.is_empty() {
-            "Select a session"
+            "Overview"
         } else if text(s, "title").is_empty() {
             "Loading session…"
         } else {
@@ -758,11 +992,23 @@ impl App {
         };
         w.set_heading(heading.into());
         w.set_metadata(if selected.is_empty() {
-            SharedString::default()
+            text(&self.snapshot["monitor"], "agentName").into()
         } else {
             format!("{} · {}", text(s, "project"), label(text(s, "status"))).into()
         });
         w.set_selected_id(selected.into());
+        w.set_selected_row(
+            if self.tab == 1 {
+                self.diff_path.as_deref().unwrap_or("")
+            } else {
+                self.inspector_id.as_deref().unwrap_or("")
+            }
+            .into(),
+        );
+        let monitor = &self.snapshot["monitor"];
+        w.set_calls(metric(monitor, "calls").into());
+        w.set_active_calls(metric(monitor, "active").into());
+        w.set_errors(metric(monitor, "errors").into());
         w.set_tab(self.tab);
         w.set_issues_only(self.issues_only);
         w.set_connection(self.connection.as_str().into());
@@ -803,19 +1049,20 @@ impl App {
                 )
             })
             .collect::<Vec<_>>();
-        w.set_sessions(model(sessions));
+        if !same_rows(&w.get_sessions(), &sessions) {
+            w.set_sessions(model(sessions));
+        }
         let mut rows = vec![];
         let mut caption = String::new();
         if self.tab == 0 {
-            for e in self.events().iter().rev().take(100) {
-                let title = event_title(e);
-                let detail = if text(e, "path").is_empty() {
-                    text(e, "project")
-                } else {
-                    text(e, "path")
-                };
+            for (index, e) in self.events().iter().enumerate().rev().take(100) {
+                let title = activity_title(e);
+                let detail = activity_detail(e);
                 if (!self.issues_only || e["ok"] == false)
-                    && contains(&self.activity_search, &[title, detail, text(e, "project")])
+                    && contains(
+                        &self.activity_search,
+                        &[title, &detail, text(e, "project"), text(e, "action")],
+                    )
                 {
                     let status = if e["ok"] == false {
                         "failed"
@@ -824,13 +1071,16 @@ impl App {
                     } else {
                         text(e, "status")
                     };
-                    rows.push(row(
-                        text(e, "requestId"),
+                    let mut item = row(
+                        &activity_id(e, index),
                         title,
-                        detail,
+                        &detail,
                         text(e, "time"),
                         status,
-                    ));
+                    );
+                    item.icon = activity_icon(e).into();
+                    item.metrics = activity_metrics(e).into();
+                    rows.push(item);
                 }
             }
             if rows.is_empty() {
@@ -914,7 +1164,9 @@ impl App {
             }
             caption.push_str("Some details are not shown");
         }
-        w.set_rows(model(rows));
+        if !same_rows(&w.get_rows(), &rows) {
+            w.set_rows(model(rows));
+        }
         w.set_panel_caption(caption.into());
         w.set_content(if self.tab == 1 {
             self.diff.as_str().into()
@@ -929,13 +1181,76 @@ impl App {
             .enumerate()
             .map(|(i, j)| SharedString::from(format!("Job {} · {}", i + 1, job_label(j))))
             .collect::<Vec<_>>();
-        w.set_jobs(model(jobs));
+        if w.get_jobs().iter().ne(jobs.iter().cloned()) {
+            w.set_jobs(model(jobs));
+        }
         w.set_job_index(self.job_index);
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn app() -> App {
+        let (tx, _) = watch::channel(None);
+        let (quit_tx, _) = mpsc::channel(1);
+        App::new(tx, quit_tx)
+    }
+    #[test]
+    fn overview_uses_live_calls_without_session_and_details_toggle() {
+        let mut a = app();
+        a.snapshot = json!({"monitor":{"calls":3,"activity":[{"requestId":"monitor-1","operation":"Read Main.kt","action":"fs.read","project":"sample","ok":true},{"requestId":"monitor-2","operation":"Read Main.kt","action":"fs.read","project":"sample","ok":false}]}});
+        assert_eq!(metric(&a.snapshot["monitor"], "calls"), "3");
+        assert_eq!(a.events().len(), 2);
+        a.row("monitor-1");
+        assert!(a.inspector.contains("Read Main.kt"));
+        assert_eq!(a.inspector_id.as_deref(), Some("monitor-1"));
+        a.row("monitor-2");
+        assert!(a.inspector.contains("Failed"));
+        a.row("monitor-2");
+        assert!(a.inspector.is_empty());
+        assert!(a.inspector_id.is_none());
+    }
+    #[test]
+    fn changes_click_queues_during_refresh_and_same_click_collapses() {
+        let mut a = app();
+        a.selected = Some("s".into());
+        a.tab = 1;
+        a.busy = true;
+        a.changes = json!({"files":[{"path":"a.kt"},{"path":"b.kt"}]});
+        a.row("a.kt");
+        assert_eq!(a.pending_diff.as_deref(), Some("a.kt"));
+        assert_eq!(a.diff_path.as_deref(), Some("a.kt"));
+        a.row("b.kt");
+        assert_eq!(a.pending_diff.as_deref(), Some("b.kt"));
+        a.row("b.kt");
+        assert!(a.pending_diff.is_none());
+        assert!(a.diff.is_empty());
+        assert!(a.diff_path.is_none());
+    }
+    #[test]
+    fn evidence_row_toggles_without_changing_session() {
+        let mut a = app();
+        a.selected = Some("s".into());
+        a.tab = 3;
+        a.snapshot = json!({"detail":{"taskSessionId":"s","evidence":[{"evidenceId":"e","outcome":"pass","checkId":"test"}]}});
+        a.row("e");
+        assert!(a.inspector.contains("Passed"));
+        a.row("e");
+        assert!(a.inspector.is_empty());
+        assert_eq!(a.selected.as_deref(), Some("s"));
+    }
+    #[test]
+    fn call_metadata_and_icons_use_measured_values() {
+        let e = json!({"action":"full.workspace.read","operation":"Read 3 files","project":"sample","ok":false,"error":"full_workspace_unavailable","requestBytes":512,"responseBytes":2048,"durationMs":42});
+        assert_eq!(activity_icon(&e), "read");
+        assert_eq!(activity_metrics(&e), "↑512 B  ↓2.0 KB");
+        assert_eq!(activity_detail(&e), "sample · full_workspace_unavailable");
+        assert_eq!(activity_metrics(&json!({})), "");
+        assert_eq!(
+            activity_icon(&json!({"action":"fs.editMany","operation":"Edit 2 files"})),
+            "write"
+        );
+    }
     #[test]
     fn unicode_bounds_do_not_split_utf8() {
         assert_eq!(bounded("น้ำผึ้ง", 3), "น้ำ");

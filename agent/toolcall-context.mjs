@@ -210,7 +210,7 @@ export function describeToolActivity(payload = {}, allowedRoots = [], linkedCont
       operation = "Read " + count(payload.paths) + " files";
       break;
     case "fs.editMany":
-      operation = "Edit " + count(payload.operations) + " files";
+      operation = "Edit " + new Set((Array.isArray(payload.operations)?payload.operations:[]).map(item=>item?.path).filter(value=>typeof value==="string")).size + " files";
       break;
     case "fs.batch.compact":
     case "fs.batch":

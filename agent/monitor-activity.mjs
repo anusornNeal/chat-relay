@@ -9,6 +9,56 @@ const code=value=>typeof value==="string"&&/^[A-Za-z0-9_.:-]{1,100}$/.test(value
 const detailed=new Set(["fs.read","fs.write","fs.edit","fs.stat","fs.list","fs.readMany","fs.readMany.relative","fs.editMany","fs.batch","fs.batch.compact","terminal.exec","terminal.exec.compact","terminal.batch.start","terminal.batch.read","terminal.batch.read.compact","terminal.batch.status","terminal.read","terminal.read.compact","terminal.list"]);
 const learnLabels={learn_prepare:"Load relevant Learn context",learn_get:"Read Learn memories",learn_put:"Update Learn memory",learn_delete:"Delete Learn memory",learn_feedback:"Rate Learn memory",learn_usage_report:"Report Learn usage"};
 
+// Safe bounded metadata; never expose raw commands, search terms, edit bodies or output.
+export function describeFullMonitorActivity(action,input={}){
+  input=input&&typeof input==="object"?input:{};
+  const name=value=>clean((typeof value==="string"?value:"").replace(/\\/g,"/").split("/").filter(Boolean).at(-1),90);
+  const count=value=>Array.isArray(value)?value.length:0;
+  const files=(verb,values)=>{
+    const paths=Array.isArray(values)?[...new Set(values.filter(v=>typeof v==="string"&&v.length>0))]:[];
+    return paths.length===1?verb+" "+(name(paths[0])||"file"):paths.length?verb+" "+paths.length+" files":verb+" files";
+  };
+  switch(action){
+    case "full.workspace.read":return files("Read",input.relativePaths??[input.relativePath]);
+    case "full.workspace.edit":return files("Edit",(Array.isArray(input.operations)?input.operations:[]).map(o=>o?.relativePath??o?.path));
+    case "full.intelligence.refresh":return "Refresh code index";
+    case "full.intelligence.context":return "Read task context";
+    case "full.intelligence.acknowledge":return "Acknowledge task context";
+    case "full.intelligence.search":return "Search code index";
+    case "full.intelligence.symbols":return "Find code symbols";
+    case "full.intelligence.dependencies":return "Inspect dependencies";
+    case "full.intelligence.impact":return "Review affected code";
+    case "full.session.ensure":return "Prepare task session";
+    case "full.session.list":return "List task sessions";
+    case "full.session.snapshot":return "Read task session";
+    case "full.session.delete":return "Remove task session";
+    case "full.session.acknowledge":return "Acknowledge session history";
+    case "full.session.export":return "Export task session";
+    case "full.task.checkpoint":return "Save task checkpoint";
+    case "full.task.plan":return "Update task plan";
+    case "full.task.phase":return "Update task phase";
+    case "full.task.narrative":return "Update task progress";
+    case "full.task.status":return "Update task status";
+    case "full.workspace.ensure":return "Prepare task workspace";
+    case "full.job.start":return "Start background command";
+    case "full.job.read":return "Read job output";
+    case "full.job.status":return "Check job status";
+    case "full.job.cancel":return "Cancel job";
+    case "full.job.reconcile":return "Reconcile job state";
+    case "full.verification.plan":return "Plan verification";
+    case "full.verification.record":return "Record verification";
+    case "full.verification.assess":return "Assess verification";
+    case "full.desktop.step":return "Desktop actions · "+count(input.actions)+" steps";
+    case "full.desktop.windows":return "List open windows";
+    case "full.diagnostics.snapshot":return "Read task diagnostics";
+    case "full.diagnostics.mode":return "Change diagnostic mode";
+    case "full.diagnostics.export":return "Export diagnostics";
+    default:return humanizeToolCall({action});
+  }
+}
+const bytes=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+const safeError=value=>typeof value==="string"&&/^[a-z][a-z0-9_]{1,95}$/.test(value)?value:"";
+
 export function createMonitorActivity({now=()=>new Date()}={}){
   const rows=new Map(),running=new Set();
   const localTime=new Intl.DateTimeFormat("en-GB",{hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
@@ -25,16 +75,16 @@ export function createMonitorActivity({now=()=>new Date()}={}){
         // The TUI's descriptive operations are reused only for known routes
         // that do not embed arbitrary request data. Search/filter and unknown
         // arguments are deliberately not forwarded.
-        const label=action==="terminal.start"?"Start background task":detailed.has(action)?clean(payload.operation,128):humanizeToolCall({action});
-        remember(key,{...stamp(),action,category,icon:activityIcon({action,category,operation:label})||(category==="Full"?"⚙":"·"),operation:label||humanizeToolCall({action}),project:clean(payload.project,64),status:"running",ok:null,durationMs:null});
+        const label=action.startsWith("full.")?clean(payload.monitorOperation,128)||describeFullMonitorActivity(action):action==="terminal.start"?"Start background task":action.startsWith("fs.search.")?(action==="fs.search.start"?"Search project files":"Read search results"):detailed.has(action)?clean(payload.operation,128):humanizeToolCall({action});
+        remember(key,{requestId:"monitor-"+(++sequence),...stamp(),action,category,icon:activityIcon({action,category,operation:label})||(category==="Full"?"⚙":"·"),operation:label||humanizeToolCall({action}),project:clean(payload.project,64),status:"running",ok:null,durationMs:null,requestBytes:bytes(payload.requestBytes),responseBytes:null,error:"",detail:detailed.has(action)?clean(payload.detail,160):""});
       }else if(event==="tool:end"){
         const key=payload.requestId;if(!running.delete(key))return;
         if(payload.ok===false)errors++;
-        const row=rows.get(key);if(row)Object.assign(row,{status:payload.ok===false?"failed":"done",ok:payload.ok!==false,durationMs:Math.max(0,Math.min(86400000,Math.round(Number(payload.durationMs)||0)))});
+        const row=rows.get(key);if(row)Object.assign(row,{status:payload.ok===false?"failed":"done",ok:payload.ok!==false,durationMs:Math.max(0,Math.min(86400000,Math.round(Number(payload.durationMs)||0))),responseBytes:bytes(payload.responseBytes),error:safeError(payload.error)});
       }else if(event==="learn"){
         learnEvents++;
         const activity=payload.activity??{},tool=code(activity.tool);
-        remember("learn-"+(++sequence),{...stamp(),action:"learn",category:"Learn",icon:"🧠",operation:learnLabels[tool]||"Learn activity",project:clean(activity.projectKey??(activity.scope==="project"?activity.scopeKey:null),64),status:"done",ok:null,durationMs:null});
+        const rowId="learn-"+(++sequence);remember(rowId,{requestId:rowId,...stamp(),action:"learn",category:"Learn",icon:"🧠",operation:learnLabels[tool]||"Learn activity",project:clean(activity.projectKey??(activity.scope==="project"?activity.scopeKey:null),64),status:"done",ok:null,durationMs:null});
       }else return false;
       return true;
     },

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import {describeFullMonitorActivity} from "./monitor-activity.mjs";
 import {createReadStream} from "node:fs";
 import path from "node:path";
 import {spawn} from "node:child_process";
@@ -77,7 +78,8 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const taskSessionId=parsed.input?.taskSessionId??result?.result?.session?.taskSessionId;
     if(!id(taskSessionId))return true;
     const previous=activities.get(taskSessionId)??[];
-    previous.push({requestId:randomUUID(),at:new Date().toISOString(),type:"tool.completed",action:parsed.operation,ok:result?.ok===true});
+    const at=new Date();
+    previous.push({requestId:randomUUID(),at:at.toISOString(),time:at.toLocaleTimeString("en-GB",{hour12:false}),type:"tool.completed",action:parsed.operation,operation:redactPresentationText(describeFullMonitorActivity(parsed.operation,parsed.input),128),category:"Full",ok:result?.ok===true});
     if(previous.length>32)previous.shift();
     activities.delete(taskSessionId);activities.set(taskSessionId,previous);
     while(activities.size>32)activities.delete(activities.keys().next().value);
@@ -93,10 +95,12 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     // Local labels are bounded and redacted before crossing the presentation
     // boundary. On authority loss, retain counters but not task/project labels.
     const monitor=rawMonitor?{...rawMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-40).map(row=>({
-      at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
+      requestId:id(row.requestId)?row.requestId:"",at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
       category:text(row.category,32),icon:text(row.icon,8),operation:redactPresentationText(row.operation,128),
       project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,
-      durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null
+      durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null,
+      requestBytes:Number.isSafeInteger(row.requestBytes)&&row.requestBytes>=0?row.requestBytes:null,responseBytes:Number.isSafeInteger(row.responseBytes)&&row.responseBytes>=0?row.responseBytes:null,
+      error:text(row.error,96),detail:redactPresentationText(row.detail,160)
     }))}:null;
     try{await refreshAuthority(false,signal);}
     catch(error){

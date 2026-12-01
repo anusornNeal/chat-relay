@@ -2,7 +2,7 @@ import { LineEdit, ListView, TextEdit, ComboBox, AboutSlint, Palette } from "std
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Regular.ttf";
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Bold.ttf";
 
-export struct Row { id: string, title: string, subtitle: string, trailing: string, tone: color }
+export struct Row { id: string, title: string, subtitle: string, trailing: string, tone: color, icon: string, metrics: string, failed: bool }
 component SmallButton inherits Rectangle {
     in property <string> label;
     in property <bool> active;
@@ -15,29 +15,48 @@ component SmallButton inherits Rectangle {
     focus := FocusScope { width: 0px; enabled: root.enabled; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
     background: !enabled ? transparent : active ? #293246 : area.has-hover ? #252831 : transparent;
     Text { text: root.label; color: root.enabled ? #d4dceb : #626875; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    area := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; clicked => { root.clicked(); } }
 }
 component Entry inherits Rectangle {
     in property <Row> entry;
     in property <bool> selected;
     callback clicked();
-    height: 62px; border-radius: 5px; forward-focus: focus;
+    height: root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
     accessible-role: button; accessible-label: root.entry.title;
     accessible-action-default => { root.clicked(); }
     focus := FocusScope { width: 0px; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
     background: selected ? #222837 : touch.has-hover ? #20232b : transparent;
     border-width: selected || focus.has-focus ? 1px : 0px; border-color: focus.has-focus ? #b2c2f4 : #343e54;
     HorizontalLayout {
-        padding: 10px; spacing: 9px;
-        Rectangle { width: 5px; height: 5px; border-radius: 3px; background: root.entry.tone; }
-        VerticalLayout {
-            spacing: 4px; horizontal-stretch: 1;
-            Text { text: root.entry.title; color: #e9ebf0; font-size: 14px; overflow: elide; }
-            Text { text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; }
+        padding-left: 10px; padding-right: 10px; spacing: 9px;
+        Rectangle {
+            width: root.entry.icon != "" ? 24px : 7px;
+            if root.entry.icon == "": Rectangle { width: 5px; height: 5px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; border-radius: 3px; background: root.entry.tone; }
+            if root.entry.icon != "": Image {
+                width: 17px; height: 17px; x: 1px; y: (parent.height - self.height)/2;
+                colorize: root.entry.failed ? #e99ca5 : #969ead;
+                source: root.entry.icon == "read" ? @image-url("read.svg") :
+                        root.entry.icon == "write" ? @image-url("write.svg") :
+                        root.entry.icon == "search" ? @image-url("search.svg") :
+                        root.entry.icon == "terminal" ? @image-url("terminal.svg") :
+                        root.entry.icon == "folder" ? @image-url("folder.svg") :
+                        root.entry.icon == "learn" ? @image-url("learn.svg") :
+                        root.entry.icon == "desktop" ? @image-url("desktop.svg") : @image-url("activity.svg");
+            }
+            if root.entry.icon != "" && root.entry.failed: Rectangle { width: 4px; height: 4px; x: parent.width - 4px; y: (parent.height - self.height)/2; border-radius: 2px; background: #e99ca5; }
         }
-        Text { text: root.entry.trailing; color: #a0acc2; font-size: 11px; vertical-alignment: center; }
+        Rectangle {
+            horizontal-stretch: 1;
+            Text { x: 0px; width: parent.width; height: 19px; y: root.entry.subtitle == "" ? (parent.height - self.height)/2 : (parent.height - 34px)/2; text: root.entry.title; color: root.entry.failed ? #e99ca5 : #e9ebf0; font-size: 13px; overflow: elide; vertical-alignment: center; }
+            if root.entry.subtitle != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 34px)/2 + 19px; text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; vertical-alignment: center; }
+        }
+        Rectangle {
+            width: root.entry.icon != "" ? 112px : 78px;
+            Text { x: 0px; width: parent.width; height: 17px; y: root.entry.metrics == "" ? (parent.height - self.height)/2 : (parent.height - 32px)/2; text: root.entry.trailing; color: #a0acc2; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            if root.entry.metrics != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 32px)/2 + 17px; text: root.entry.metrics; color: #798393; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+        }
     }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 export component RelayTray inherits SystemTrayIcon {
     icon: @image-url("../../full-desktop/src-tauri/icons/icon.png");
@@ -60,7 +79,13 @@ export component RelayWindow inherits Window {
     in property <[string]> jobs;
     in property <int> job-index;
     in property <string> selected-id;
-    in property <string> heading: "Select a session";
+    in property <string> heading: "Overview";
+    in property <string> selected-row;
+    in property <string> calls: "—";
+    in property <string> active-calls: "—";
+    in property <string> errors: "—";
+    in property <string> agent-name;
+    callback overview();
     in property <string> metadata;
     in property <string> connection: "Connecting";
     in property <color> connection-color: #dfbb8d;
@@ -83,11 +108,11 @@ export component RelayWindow inherits Window {
         Rectangle {
             height: 49px; background: #131418;
             HorizontalLayout {
-                padding-left: 18px; padding-right: 16px; spacing: 12px;
-                Text { text: "Chat Relay"; font-weight: 700; font-size: 15px; color: #e9ebf0; vertical-alignment: center; }
+                padding-left: 18px; padding-right: 16px; padding-top: 9px; padding-bottom: 10px; spacing: 12px;
+                Text { text: "Chat Relay"; height: 30px; font-weight: 700; font-size: 15px; color: #e9ebf0; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
-                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.connection-color; }
-                Text { text: root.connection; color: #acb5c5; font-size: 12px; vertical-alignment: center; }
+                Rectangle { width: 6px; height: 30px; background: transparent; Rectangle { width: 6px; height: 6px; y: (parent.height - self.height)/2; border-radius: 3px; background: root.connection-color; } }
+                Text { text: root.connection; height: 30px; color: #acb5c5; font-size: 12px; vertical-alignment: center; }
                 SmallButton { label: "Refresh"; clicked => { root.refresh(); } }
                 SmallButton { label: "Details"; clicked => { root.show-details(); } }
                 SmallButton { label: "About"; clicked => { root.show-about = true; } }
@@ -101,7 +126,10 @@ export component RelayWindow inherits Window {
                 width: 234px; background: #121317;
                 VerticalLayout {
                     padding: 12px; spacing: 8px;
+                    SmallButton { label: "Overview"; active: root.selected-id == ""; clicked => { root.overview(); } }
+                    Rectangle { height: 1px; background: #292c34; }
                     Text { text: "Sessions"; color: #969ead; font-size: 12px; }
+                    if root.sessions.length == 0: Text { text: "No sessions"; color: #969ead; font-size: 12px; }
                     LineEdit { font-family: "LINE Seed Sans TH"; placeholder-text: "Find a session"; edited(text) => { root.session-search(text); } }
                     ListView {
                         vertical-stretch: 1;
@@ -121,7 +149,18 @@ export component RelayWindow inherits Window {
                     padding: 24px; spacing: 10px;
                     Text { text: root.heading; color: #e9ebf0; font-size: 24px; font-weight: 700; overflow: elide; }
                     Text { text: root.metadata; color: #969ead; font-size: 12px; overflow: elide; }
-                    HorizontalLayout {
+                    if root.selected-id == "": HorizontalLayout {
+                        spacing: 12px;
+                        for metric[index] in [root.calls, root.active-calls, root.errors]: Rectangle {
+                            height: 72px; background: #1b1e25; border-color: #292c34; border-width: 1px; border-radius: 5px;
+                            VerticalLayout { padding: 10px; spacing: 4px;
+                                Text { text: ["Calls", "Active", "Errors"][index]; color: #969ead; font-size: 12px; }
+                                Text { text: metric; color: #e9ebf0; font-size: 22px; font-weight: 700; }
+                            }
+                        }
+                    }
+                    if root.selected-id == "": Text { text: "Live activity"; font-weight: 700; color: #e9ebf0; font-size: 14px; }
+                    if root.selected-id != "": HorizontalLayout {
                         spacing: 14px;
                         for label[index] in ["Activity", "Changes", "Output", "Evidence"]: SmallButton {
                             label: label; active: root.tab == index; enabled: index == 0 || root.selected-id != "";
@@ -145,11 +184,11 @@ export component RelayWindow inherits Window {
                     if root.panel-caption != "": Text { text: root.panel-caption; color: #969ead; font-size: 12px; }
                     if root.tab != 2: ListView {
                         vertical-stretch: 1;
-                        for row in root.rows: Entry { entry: row; clicked => { root.row-clicked(row.id); } }
+                        for row in root.rows: Entry { entry: row; selected: root.selected-row == row.id; clicked => { root.row-clicked(row.id); } }
                     }
                     if root.tab == 2 || (root.tab == 1 && root.content != ""): Rectangle {
                         background: #13161c; border-width: 1px; border-color: #292c34; border-radius: 5px; vertical-stretch: 2;
-                        TextEdit { text: root.content; read-only: true; font-family: "LINE Seed Sans TH"; font-size: 12px; }
+                        TextEdit { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.content; read-only: true; font-family: "LINE Seed Sans TH"; font-size: 12px; }
                     }
                 }
             }

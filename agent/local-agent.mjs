@@ -20,7 +20,7 @@ import {
 } from "./lifecycle.mjs";
 import { humanizeToolCall } from "./toolcall-summary.mjs";
 import { describeToolActivity } from "./toolcall-context.mjs";
-import { createMonitorActivity } from "./monitor-activity.mjs";
+import { createMonitorActivity, describeFullMonitorActivity } from "./monitor-activity.mjs";
 import { toolErrorGuidance } from "./tool-error-guidance.mjs";
 import {
   HeartbeatAckWatchdog,
@@ -603,7 +603,7 @@ function connect() {
     const uiActivity = describeToolActivity(message.payload, files.getRoots(), recentToolProjects);
     const requestBytes = Buffer.byteLength(JSON.stringify(message), "utf8");
     emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes,
-      ...(action==="full.invoke"&&monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId?{monitorAction:message.payload.operation}: {}) });
+      ...(action==="full.invoke"&&monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId?{monitorAction:message.payload.operation,monitorOperation:describeFullMonitorActivity(message.payload.operation,message.payload.input)}: {}) });
     fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);
     let scheduleMeta = { lane: "unknown", queueWaitMs: 0, queueDepthAtStart: 0, activeAtStart: 0 };
     let handlerDurationMs = 0;

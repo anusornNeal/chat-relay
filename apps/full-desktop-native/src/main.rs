@@ -33,6 +33,7 @@ fn open(quit: bool) {
             return;
         };
         w.on_refresh(|| with_app(|a| a.refresh()));
+        w.on_overview(|| with_app(|a| a.overview()));
         w.on_select_session(|id| with_app(|a| a.select(id.to_string())));
         w.on_select_tab(|tab| with_app(|a| a.tab(tab)));
         w.on_row_clicked(|id| with_app(|a| a.row(id.as_str())));
@@ -60,7 +61,7 @@ fn open(quit: bool) {
         w.on_show_details(|| with_app(|a| a.details()));
         w.on_clear_details(|| {
             with_app(|a| {
-                a.inspector.clear();
+                a.clear_details();
                 a.render();
             })
         });
