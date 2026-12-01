@@ -7,6 +7,10 @@ import {presentationChangePath} from "./full-presentation-changes.mjs";
 
 const storage=new AsyncLocalStorage();
 const MAX_FILES=20,MAX_PAIR_BYTES=32*1024,MAX_CALL_BYTES=64*1024,MAX_LINES=400,MAX_DIFF_CHARS=12000;
+// Large-file edits already have before/after in memory. Scan a bounded amount,
+// retain only a compact exact diff, and keep the existing retained-byte budget.
+const MAX_SCAN_PAIR_BYTES=2*1024*1024,MAX_SCAN_CALL_BYTES=4*1024*1024;
+const MAX_SCAN_LINES=20000,MAX_EDIT_DISTANCE=256,MAX_DIFF_STEPS=1000000;
 const safeError=value=>typeof value==="string"&&/^[A-Za-z][A-Za-z0-9_:-]{1,95}$/.test(value)?value:"";
 const safeInteger=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 const decode=value=>{
@@ -56,7 +60,7 @@ export function captureActivityFor(payload){
   return detailActions.has(action)?createActivityCapture():null;
 }
 export function createActivityCapture(){
-  return {files:new Map(),bytes:0,closed:false};
+  return {files:new Map(),bytes:0,scanBytes:0,closed:false};
 }
 export function runActivityCapture(capture,work){
   return capture?storage.run(capture,work):work();
@@ -96,23 +100,125 @@ export function recordActivityEdit(index,requestedPath,before,after,kind,canonic
   try{
     const name=displayActivityPath(requestedPath);
     if(!name||!displayActivityPath(canonicalTarget))return;
-    const entry={path:name,kind,pair:null};
+    const entry={path:name,kind,pair:null,diffReason:"Text not captured"};
     context.files.set(index,entry);
     if(before===undefined||after===undefined)return;
     const size=(before===null?0:Buffer.byteLength(before))+(after===null?0:Buffer.byteLength(after));
-    if(size>MAX_PAIR_BYTES||context.bytes+size>MAX_CALL_BYTES)return;
+    const budget=Math.min(MAX_PAIR_BYTES,MAX_CALL_BYTES-context.bytes);
+    entry.diffReason="Change exceeds capture limit";
+    const large=size>budget;
+    if(budget<=128||size>MAX_SCAN_PAIR_BYTES||large&&(kind!=="modified"||context.scanBytes+size>MAX_SCAN_CALL_BYTES))return;
+    // Count attempted large scans, even when decoding or redaction rejects them.
+    if(large)context.scanBytes+=size;
     const a=decode(before),b=decode(after);
-    if(a===null||b===null||!a.isWellFormed()||!b.isWellFormed()||a.includes("\0")||b.includes("\0")||a.includes("\uFFFD")||b.includes("\uFFFD"))return;
-    if(redactPresentationText(a,a.length)!==a||redactPresentationText(b,b.length)!==b)return;
-    if(a.split("\n").length>MAX_LINES||b.split("\n").length>MAX_LINES)return;
-    entry.pair={before:a,after:b};
-    context.bytes+=size;
+    if(a===null||b===null||!a.isWellFormed()||!b.isWellFormed()||a.includes("\0")||b.includes("\0")||a.includes("\uFFFD")||b.includes("\uFFFD")){
+      entry.diffReason="Not valid text";return;
+    }
+    if(redactPresentationText(a,a.length)!==a||redactPresentationText(b,b.length)!==b){
+      entry.diffReason="Protected content";return;
+    }
+    if(size<=budget&&a.split("\n").length<=MAX_LINES&&b.split("\n").length<=MAX_LINES){
+      entry.pair={before:a,after:b};
+      context.bytes+=size;
+    }else if(kind==="modified"&&(large||context.scanBytes+size<=MAX_SCAN_CALL_BYTES)){
+      if(!large)context.scanBytes+=size;
+      const diff=compactHistoricalDiff(a,b,budget-128);
+      if(!diff)return;
+      entry.pair={diff};
+      context.bytes+=Buffer.byteLength(diff.text)+128;
+    }else return;
+    delete entry.diffReason;
   }catch{/* Optional monitor only. */}
 }
 // Exact bounded line edit script from the recorded pair. Retain newline
 // characters in the comparison so final-newline and CRLF changes are real.
 function splitLines(value){return value.match(/[^\n]*\n|[^\n]+$/g)??[];}
+function boundedLines(value){
+  const lines=[];
+  for(const match of value.matchAll(/[^\n]*\n|[^\n]+$/g)){
+    if(lines.length>=MAX_SCAN_LINES)return null;
+    lines.push(match[0]);
+  }
+  return lines;
+}
+// Bounded Myers edit script. Unlike a full-file LCS matrix, sparse edits in
+// large files have work proportional to the edit distance, including distant
+// changes. Store only the changed coordinates and a few surrounding lines.
+function compactHistoricalDiff(before,after,byteBudget){
+  const a=boundedLines(before),b=boundedLines(after);
+  if(!a||!b)return null;
+  let start=0,ae=a.length,be=b.length;
+  while(start<ae&&start<be&&a[start]===b[start])start++;
+  while(ae>start&&be>start&&a[ae-1]===b[be-1]){ae--;be--;}
+  const n=ae-start,m=be-start;
+  if(!n&&!m)return {state:"ready",additions:0,deletions:0,text:"No textual changes",truncated:false};
+  if(Math.abs(n-m)>MAX_EDIT_DISTANCE)return null;
+  const offset=MAX_EDIT_DISTANCE+1,v=new Int32Array(2*offset+1).fill(-1),trace=[];
+  v[offset+1]=0;
+  let distance=-1,steps=MAX_DIFF_STEPS;
+  for(let d=0;d<=MAX_EDIT_DISTANCE&&distance<0;d++){
+    trace.push(v.slice());
+    for(let k=-d;k<=d;k+=2){
+      if(--steps<0)return null;
+      let x=k===-d||k!==d&&v[offset+k-1]<v[offset+k+1]?v[offset+k+1]:v[offset+k-1]+1;
+      let y=x-k;
+      while(x<n&&y<m&&a[start+x]===b[start+y]){
+        if(--steps<0)return null;
+        x++;y++;
+      }
+      v[offset+k]=x;
+      if(x===n&&y===m){distance=d;break;}
+    }
+  }
+  if(distance<0)return null;
+  const edits=[];
+  let x=n,y=m,additions=0,deletions=0;
+  for(let d=distance;d>0;d--){
+    const prev=trace[d],k=x-y;
+    const pk=k===-d||k!==d&&prev[offset+k-1]<prev[offset+k+1]?k+1:k-1;
+    const px=prev[offset+pk],py=px-pk,op=pk===k+1?"+":"-";
+    const i=start+px,j=start+py,line=op==="+"?b[j]:a[i];
+    if(line===undefined||line.length>=MAX_DIFF_CHARS)return null;
+    edits.push({i,j,op});
+    if(op==="+")additions++;else deletions++;
+    x=px;y=py;
+  }
+  edits.reverse();
+  const parts=[];
+  let chars=0,bytes=0,truncated=false,shownChanges=0;
+  const emit=value=>{
+    if(truncated)return false;
+    const extra=parts.length?1:0,size=Buffer.byteLength(value)+extra;
+    if(chars+value.length+extra>MAX_DIFF_CHARS||bytes+size>byteBudget){truncated=true;return false;}
+    parts.push(value);chars+=value.length+extra;bytes+=size;return true;
+  };
+  const line=(op,value)=>emit(op+value.replace(/\r?\n$/,"")+(value.endsWith("\n")?"":"\n\\ No newline at end of file"));
+  const endOld=e=>e.i+(e.op==="-"?1:0),endNew=e=>e.j+(e.op==="+"?1:0);
+  for(let first=0;first<edits.length&&!truncated;){
+    let last=first;
+    while(last+1<edits.length&&edits[last+1].i-endOld(edits[last])<=6)last++;
+    const f=edits[first],l=edits[last],pre=Math.min(3,f.i,f.j);
+    let i=f.i-pre,j=f.j-pre;
+    const post=Math.min(3,a.length-endOld(l),b.length-endNew(l));
+    const stopI=endOld(l)+post,stopJ=endNew(l)+post,oldCount=stopI-i,newCount=stopJ-j;
+    emit("@@ -"+(oldCount?i+1:i)+","+oldCount+" +"+(newCount?j+1:j)+","+newCount+" @@");
+    for(let k=first;k<=last&&!truncated;k++){
+      const e=edits[k];
+      while(i<e.i&&!truncated){line(" ",a[i++]);j++;}
+      if(e.op==="+"){if(line("+",b[j++]))shownChanges++;}
+      else if(line("-",a[i++]))shownChanges++;
+    }
+    while(i<stopI&&!truncated){line(" ",a[i++]);j++;}
+    first=last+1;
+  }
+  if(!shownChanges)return null;
+  return {state:"ready",additions,deletions,text:parts.join("\n"),truncated};
+}
 export function historicalDiff(pair,{includeText=true,maxCells=Infinity}={}){
+  if(pair?.diff){
+    const {state,additions,deletions}=pair.diff;
+    return includeText?pair.diff:{state,additions,deletions};
+  }
   if(!pair)return {state:"unavailable",reason:"No captured text for this call",additions:null,deletions:null,text:""};
   const a=splitLines(pair.before),b=splitLines(pair.after);
   if(a.length>MAX_LINES||b.length>MAX_LINES)return {state:"unavailable",reason:"Change exceeds capture limit",additions:null,deletions:null,text:""};
@@ -158,7 +264,8 @@ export function finishActivityCapture(capture,payload,result){
     if(files.length>=MAX_FILES){omitted++;return;}
     const captured=capture.files.get(index),name=captured?.path||displayActivityPath(source);
     if(!name){omitted++;return;}
-    files.push({fileId:String(index),path:name,kind:captured?.kind??kind,outcome,error:safeError(error),pair:outcome==="completed"?captured?.pair??null:null});
+    files.push({fileId:String(index),path:name,kind:captured?.kind??kind,outcome,error:safeError(error),pair:outcome==="completed"?captured?.pair??null:null,
+      ...(outcome==="completed"&&captured?.diffReason?{diffReason:captured.diffReason}:{})});
   };
   const edit=action==="fs.editMany"||action==="full.workspace.edit";
   if(edit){

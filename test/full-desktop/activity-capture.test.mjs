@@ -54,6 +54,92 @@ test("capture is bounded, excludes credentials and does not expose raw commands"
   const terminal=finishActivityCapture(createActivityCapture(),{action:"terminal.exec",command:"secret command"},{stdout:"private result",exitCode:1});
   assert.equal(terminal.exitCode,1);assert.ok(!JSON.stringify(terminal).includes("secret"));
 });
+test("large source edits retain compact historical hunks without retaining whole files",async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-large-edit-")));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const files=new FileManager(root),target=path.join(root,"large.kt");
+  const before=Array.from({length:2400},(_,i)=>"val field"+i+" = "+i+" // existing source text\r\n").join("");
+  await fs.writeFile(target,before);
+  const single={action:"fs.edit",path:target,oldText:"val field1200 = 1200",newText:"val field1200 = 9999"};
+  const capture= captureActivityFor(single);
+  const result=await runActivityCapture(capture,()=>files.edit(single.path,single.oldText,single.newText));
+  const details=finishActivityCapture(capture,single,result);
+  const projected=projectActivityDetails(details).files[0];
+  assert.deepEqual([projected.diffAvailable,projected.additions,projected.deletions],[true,1,1]);
+  assert.ok(details.files[0].pair.diff);
+  assert.ok(!("before" in details.files[0].pair));
+  assert.ok(capture.bytes<2048);
+  const firstDiff=historicalDiff(details.files[0].pair);
+  assert.match(firstDiff.text,/-val field1200 = 1200.*\n\+val field1200 = 9999/);
+  assert.match(firstDiff.text,/@@ -1198,7 \+1198,7 @@/);
+  assert.ok(!firstDiff.text.includes("field2000"));
+  // Multiple distant edits, insertion and deletion, with real line numbering.
+  const batch={action:"fs.editMany",basePath:root,operations:[{op:"edit",path:"large.kt",edits:[
+    {oldText:"val field10 = 10 // existing source text\n",newText:"val insertedA = 1\nval insertedB = 2\n"},
+    {oldText:"val field2000 = 2000 // existing source text\n",newText:""}
+  ]}]};
+  const next=captureActivityFor(batch);
+  const edited=await runActivityCapture(next,()=>files.editMany(batch.operations,root));
+  assert.equal(edited.ok,true);
+  const changed=finishActivityCapture(next,batch,edited),diff=historicalDiff(changed.files[0].pair);
+  assert.deepEqual([diff.additions,diff.deletions,diff.truncated],[2,2,false]);
+  assert.match(diff.text,/@@ -8,7 \+8,8 @@/);
+  assert.match(diff.text,/@@ -1998,7 \+1999,6 @@/);
+  assert.match(diff.text,/-val field2000 = 2000/);
+  assert.ok(!diff.text.includes("field1200"));
+  assert.ok(next.bytes<4096);
+  const monitor=createMonitorActivity();
+  monitor.accept("tool:start",{requestId:"large",action:"fs.editMany",operation:"Edit large.kt"});
+  monitor.accept("tool:end",{requestId:"large",ok:true,activityDetails:changed});
+  await fs.writeFile(target,"later unrelated change\n");
+  assert.deepEqual(monitor.detail("monitor-1","0"),{activityId:"monitor-1",fileId:"0",...diff});
+  assert.equal(monitor.detail("monitor-1").files[0].diffAvailable,true);
+  assert.equal(monitor.snapshot().activity[0].additions,2);
+  assert.ok(!JSON.stringify(monitor.snapshot()).includes("insertedA"));
+});
+test("large diff fallback respects privacy and rewrite limits",()=>{
+  const capture=createActivityCapture(),prefix=Array.from({length:600},(_,i)=>"const field"+i+" = "+i+";\n").join("");
+  runActivityCapture(capture,()=>{
+    recordActivityEdit(0,"safe.kt",prefix+"password = 'hidden'\nold\n",prefix+"password = 'hidden'\nnew\n","modified","safe.kt");
+    recordActivityEdit(1,"rewrite.kt",prefix,prefix.replaceAll("field","other"),"modified","rewrite.kt");
+    recordActivityEdit(2,"noop.kt",prefix,prefix,"modified","noop.kt");
+  });
+  assert.equal(capture.files.get(0).pair,null);
+  assert.equal(capture.files.get(0).diffReason,"Protected content");
+  assert.equal(capture.files.get(1).pair,null);
+  assert.equal(capture.files.get(1).diffReason,"Change exceeds capture limit");
+  assert.deepEqual(historicalDiff(capture.files.get(2).pair),{state:"ready",additions:0,deletions:0,text:"No textual changes",truncated:false});
+  assert.ok(capture.bytes<2048);
+});
+test("compact hunks reconstruct sparse edits even with repeated lines",()=>{
+  let seed=7123;
+  const random=n=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%n;};
+  const prefix=Array.from({length:450},(_,i)=>"prefix"+i+"\n").join(""),suffix="end of file\n";
+  for(let trial=0;trial<80;trial++){
+    const old=Array.from({length:30},()=>String(random(7))+"\n"),updated=old.slice();
+    for(let k=0;k<6;k++)updated.splice(random(updated.length+1),random(3),String(random(7))+"\n");
+    const before=prefix+old.join("")+suffix,after=prefix+updated.join("")+suffix;
+    const capture=createActivityCapture();
+    runActivityCapture(capture,()=>recordActivityEdit(0,"large.kt",before,after,"modified","large.kt"));
+    const diff=historicalDiff(capture.files.get(0).pair),expected=historicalDiff({before:old.join(""),after:updated.join("")});
+    assert.deepEqual([diff.state,diff.additions,diff.deletions,diff.truncated],["ready",expected.additions,expected.deletions,false]);
+    if(!diff.additions&&!diff.deletions){assert.equal(before,after);continue;}
+    const input=before.trimEnd().split("\n"),out=[];
+    let i=0;
+    for(const line of diff.text.split("\n")){
+      if(line.startsWith("@@")){
+        const m=line.match(/^@@ -(\d+),(\d+) \+/);
+        const start=Number(m[1])-(Number(m[2])?1:0);
+        assert.ok(start>=i);
+        out.push(...input.slice(i,start));i=start;
+      }else if(line.startsWith(" ")){assert.equal(input[i++],line.slice(1));out.push(line.slice(1));}
+      else if(line.startsWith("-"))assert.equal(input[i++],line.slice(1));
+      else if(line.startsWith("+"))out.push(line.slice(1));
+    }
+    out.push(...input.slice(i));
+    assert.equal(out.join("\n")+"\n",after);
+  }
+});
 test("read results distinguish failure, successful and omitted entries",()=>{
  const payload={action:"fs.readMany.relative",paths:["a.kt","b.kt","c.kt"]};
  const d=finishActivityCapture(createActivityCapture(),payload,{files:[{ok:true},{ok:false,error:"ENOENT"}],nextIndex:2});

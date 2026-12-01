@@ -189,7 +189,7 @@ fn activity_summary(monitor: &Value, elapsed_seconds: u64) -> String {
         .as_u64()
         .map(|n| uptime_label(n.saturating_add(elapsed_seconds)));
     match (calls, uptime) {
-        (Some(calls), Some(uptime)) => format!("{calls} · {uptime}"),
+        (Some(calls), Some(uptime)) => format!("{calls}  ·  {uptime}"),
         (Some(calls), None) => calls,
         (None, Some(uptime)) => uptime,
         (None, None) => String::new(),
@@ -1683,6 +1683,13 @@ impl App {
             };
             let subtitle = if outcome == "failed" {
                 display_error(text(file, "error"))
+            } else if outcome == "completed" && kind != "read" && file["diffAvailable"] != true {
+                let reason = text(file, "diffReason");
+                if reason.is_empty() {
+                    "Diff not captured".into()
+                } else {
+                    reason.into()
+                }
             } else {
                 parent.into()
             };
@@ -1959,30 +1966,6 @@ impl App {
         let monitor = &self.snapshot["monitor"];
         self.update_activity_summary();
         w.set_errors(metric(monitor, "errors").into());
-        let mut running = self
-            .events()
-            .iter()
-            .rev()
-            .filter(|e| e["status"] == "running");
-        if let Some(event) = running.next() {
-            let more = running.count();
-            let title = if more > 0 {
-                format!("{} · {} active", activity_title(event), more + 1)
-            } else {
-                activity_title(event).to_owned()
-            };
-            w.set_running_title(title.into());
-            let elapsed = self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            w.set_running_metrics(activity_metrics(event, elapsed).into());
-        } else {
-            let active = monitor["active"].as_u64().unwrap_or(0);
-            w.set_running_title(if selected.is_empty() && active > 0 {
-                format!("{active} active calls").into()
-            } else {
-                SharedString::default()
-            });
-            w.set_running_metrics(SharedString::default());
-        }
         w.set_tab(self.tab);
         w.set_issues_only(self.issues_only);
         w.set_connection(self.connection.as_str().into());
@@ -2150,12 +2133,12 @@ mod tests {
     #[test]
     fn uptime_uses_agent_lifetime_and_advances_during_idle() {
         let monitor = json!({"calls":264,"active":0,"uptimeSeconds":8040});
-        assert_eq!(activity_summary(&monitor, 0), "264 calls · Up 2h 14m");
-        assert_eq!(activity_summary(&monitor, 59), "264 calls · Up 2h 14m");
-        assert_eq!(activity_summary(&monitor, 60), "264 calls · Up 2h 15m");
+        assert_eq!(activity_summary(&monitor, 0), "264 calls  ·  Up 2h 14m");
+        assert_eq!(activity_summary(&monitor, 59), "264 calls  ·  Up 2h 14m");
+        assert_eq!(activity_summary(&monitor, 60), "264 calls  ·  Up 2h 15m");
         assert_eq!(
             activity_summary(&json!({"calls":1,"uptimeSeconds":0}), 1),
-            "1 call · Up <1m"
+            "1 call  ·  Up <1m"
         );
         assert_eq!(
             activity_summary(&json!({"uptimeSeconds":90061}), 0),
