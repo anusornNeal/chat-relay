@@ -1,7 +1,7 @@
 use crate::{transport, RelayWindow, Row};
 use serde_json::{json, Value};
 use slint::{Color, Model, ModelRc, SharedString, VecModel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Clone, Debug)]
@@ -87,6 +87,14 @@ fn row(id: &str, title: &str, subtitle: &str, trailing: &str, status: &str) -> R
         icon: SharedString::default(),
         metrics: SharedString::default(),
         failed: status == "failed" || status == "fail",
+        running: status == "running",
+        kind: SharedString::default(),
+        depth: 0,
+        interactive: true,
+        expandable: false,
+        expanded: false,
+        added: SharedString::default(),
+        removed: SharedString::default(),
     }
 }
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -95,17 +103,57 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 // Do not recreate delegates on every live event: a refresh during a click
 // must not remove the pressed row or reset the scroll position.
 fn same_rows(old: &ModelRc<Row>, new: &[Row]) -> bool {
-    old.row_count() == new.len()
-        && old.iter().zip(new).all(|(a, b)| {
-            a.id == b.id
-                && a.title == b.title
-                && a.subtitle == b.subtitle
-                && a.trailing == b.trailing
-                && a.tone == b.tone
-                && a.icon == b.icon
-                && a.metrics == b.metrics
-                && a.failed == b.failed
-        })
+    old.row_count() == new.len() && old.iter().zip(new).all(|(a, b)| same_row(&a, b))
+}
+fn same_row(a: &Row, b: &Row) -> bool {
+    a.id == b.id
+        && a.title == b.title
+        && a.subtitle == b.subtitle
+        && a.trailing == b.trailing
+        && a.tone == b.tone
+        && a.icon == b.icon
+        && a.metrics == b.metrics
+        && a.failed == b.failed
+        && a.running == b.running
+        && a.kind == b.kind
+        && a.depth == b.depth
+        && a.interactive == b.interactive
+        && a.expandable == b.expandable
+        && a.expanded == b.expanded
+        && a.added == b.added
+        && a.removed == b.removed
+}
+// Reconcile stable identities rather than replacing the entire ListView model
+// on each event/elapsed-time tick. Preserve existing delegates where possible.
+fn update_rows(old: &ModelRc<Row>, new: &[Row]) -> bool {
+    if same_rows(old, new) {
+        return true;
+    }
+    let Some(vec) = old.as_any().downcast_ref::<VecModel<Row>>() else {
+        return false;
+    };
+    for (i, item) in new.iter().enumerate() {
+        if vec.row_data(i).is_some_and(|r| r.id == item.id) {
+            if !vec.row_data(i).is_some_and(|r| same_row(&r, item)) {
+                vec.set_row_data(i, item.clone());
+            }
+        } else if let Some(j) =
+            (i..vec.row_count()).find(|&j| vec.row_data(j).is_some_and(|r| r.id == item.id))
+        {
+            for _ in i..j {
+                vec.remove(i);
+            }
+            if !vec.row_data(i).is_some_and(|r| same_row(&r, item)) {
+                vec.set_row_data(i, item.clone());
+            }
+        } else {
+            vec.insert(i, item.clone());
+        }
+    }
+    while vec.row_count() > new.len() {
+        vec.remove(new.len());
+    }
+    true
 }
 fn contains(query: &str, parts: &[&str]) -> bool {
     query.is_empty()
@@ -145,6 +193,9 @@ fn activity_icon(event: &Value) -> &'static str {
     let title = activity_title(event).to_ascii_lowercase();
     if action.starts_with("learn") {
         "learn"
+    } else if action.starts_with("agent.lifecycle.") || action == "ping" || action == "agent.config"
+    {
+        "lifecycle"
     } else if action.contains("search") || action.contains("symbols") {
         "search"
     } else if action.starts_with("terminal.") || action.starts_with("full.job.") {
@@ -166,18 +217,6 @@ fn activity_icon(event: &Value) -> &'static str {
         "activity"
     }
 }
-fn byte_label(value: &Value) -> String {
-    let Some(n) = value.as_u64() else {
-        return "—".into();
-    };
-    if n < 1024 {
-        format!("{n} B")
-    } else if n < 1048576 {
-        format!("{:.1} KB", n as f64 / 1024.)
-    } else {
-        format!("{:.1} MB", n as f64 / 1048576.)
-    }
-}
 fn duration_label(value: &Value) -> String {
     let Some(n) = value.as_u64() else {
         return String::new();
@@ -188,16 +227,120 @@ fn duration_label(value: &Value) -> String {
         format!("{:.1} s", n as f64 / 1000.)
     }
 }
-fn activity_metrics(event: &Value) -> String {
-    if event["requestBytes"].is_u64() || event["responseBytes"].is_u64() {
-        format!(
-            "↑{}  ↓{}",
-            byte_label(&event["requestBytes"]),
-            byte_label(&event["responseBytes"])
-        )
-    } else {
-        duration_label(&event["durationMs"])
+fn activity_metrics(event: &Value, elapsed: u64) -> String {
+    if event["status"] == "running" {
+        return event["elapsedMs"]
+            .as_u64()
+            .map(|ms| {
+                format!(
+                    "{} · Running",
+                    duration_label(&json!(ms.saturating_add(elapsed).min(86400000)))
+                )
+            })
+            .unwrap_or_else(|| "Running…".into());
     }
+    duration_label(&event["durationMs"])
+}
+fn activity_status(event: &Value) -> &str {
+    if event["status"] == "cancelled" {
+        "cancelled"
+    } else if event["ok"] == false {
+        "failed"
+    } else if event["ok"] == true {
+        "completed"
+    } else {
+        text(event, "status")
+    }
+}
+fn display_error(code: &str) -> String {
+    match code {
+        "" => "Failed".into(),
+        "partial_failure" | "batch_edit_partial_failure" => "Some files failed".into(),
+        "not_found" | "file_not_found" | "ENOENT" => "File not found".into(),
+        "target_changed" => "File changed during edit".into(),
+        _ if code.starts_with("replacement_count_mismatch") => {
+            "Text to replace did not match".into()
+        }
+        _ => bounded(&code.replace('_', " "), 150),
+    }
+}
+fn passive(id: &str, title: &str, trailing: &str, status: &str, kind: &str) -> Row {
+    let mut item = row(id, title, "", trailing, status);
+    item.kind = kind.into();
+    item.depth = 1;
+    item.interactive = false;
+    item
+}
+fn advanced_row(open: bool) -> Row {
+    let mut item = row("inline-advanced", "Advanced details", "", "", "");
+    item.kind = "advanced".into();
+    item.depth = 1;
+    item.expandable = true;
+    item.expanded = open;
+    item
+}
+fn file_kind(kind: &str) -> &str {
+    match kind {
+        "added" => "Added",
+        "modified" => "Modified",
+        "deleted" => "Deleted",
+        "read" => "Read",
+        "written" => "Written",
+        _ => "File",
+    }
+}
+fn diff_rows(value: &Value) -> Vec<Row> {
+    if value.is_null() {
+        return vec![passive(
+            "diff-wait",
+            "Loading recorded diff…",
+            "",
+            "",
+            "meta",
+        )];
+    }
+    if value["state"] != "ready" {
+        let reason = text(value, "reason");
+        return vec![passive(
+            "diff-unavailable",
+            if reason.is_empty() {
+                "Recorded diff unavailable"
+            } else {
+                reason
+            },
+            "",
+            "",
+            "meta",
+        )];
+    }
+    let diff = text(value, "text");
+    let mut rows = Vec::new();
+    let mut clipped = false;
+    for (i, line) in diff.lines().take(180).enumerate() {
+        let kind = if line.starts_with("@@") {
+            "diff-hunk"
+        } else if line.starts_with('+') {
+            "diff-add"
+        } else if line.starts_with('-') {
+            "diff-del"
+        } else {
+            "diff-context"
+        };
+        if line.chars().count() > 96 {
+            clipped = true;
+        }
+        rows.push(passive(&format!("call-diff-{i}"), line, "", "", kind));
+    }
+    if value["truncated"] == true || diff.lines().count() > 180 || clipped {
+        rows.push(passive(
+            "diff-limit",
+            "Bounded preview · long lines may be clipped",
+            "",
+            "",
+            "meta",
+        ));
+    }
+    rows
 }
 fn activity_detail(event: &Value) -> String {
     let project = text(event, "project");
@@ -214,17 +357,19 @@ fn activity_detail(event: &Value) -> String {
     if !path.is_empty() && !activity_title(event).contains(path) {
         parts.push(path);
     }
-    if event["ok"] == false {
-        if error.is_empty() {
-            parts.push("Failed");
-        } else {
-            parts.push(error);
+    let mut detail = parts.join(" · ");
+    let status = activity_status(event);
+    if status == "failed" || status == "cancelled" {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
         }
+        detail.push_str(&if status == "cancelled" {
+            "Cancelled".into()
+        } else {
+            display_error(error)
+        });
     }
-    if text(event, "status") == "running" {
-        parts.push("Running");
-    }
-    parts.join(" · ")
+    detail
 }
 fn event_title(event: &Value) -> &'static str {
     let action = text(event, "action")
@@ -357,6 +502,13 @@ pub struct App {
     diff_path: Option<String>,
     pending_diff: Option<String>,
     inspector_id: Option<String>,
+    inline_data: Value,
+    inline_file: Option<String>,
+    inline_diff: Value,
+    pending_inline: Option<(String, Option<String>)>,
+    inline_advanced: bool,
+    snapshot_at: Instant,
+    tick_scheduled: bool,
     output: String,
     next_seq: u64,
     output_job: String,
@@ -394,6 +546,13 @@ impl App {
             diff_path: None,
             pending_diff: None,
             inspector_id: None,
+            inline_data: Value::Null,
+            inline_file: None,
+            inline_diff: Value::Null,
+            pending_inline: None,
+            inline_advanced: false,
+            snapshot_at: Instant::now(),
+            tick_scheduled: false,
             output: String::new(),
             next_seq: 0,
             output_job: String::new(),
@@ -581,6 +740,11 @@ impl App {
     pub fn clear_details(&mut self) {
         self.inspector.clear();
         self.inspector_id = None;
+        self.inline_data = Value::Null;
+        self.inline_file = None;
+        self.inline_diff = Value::Null;
+        self.pending_inline = None;
+        self.inline_advanced = false;
     }
     pub fn select(&mut self, id: String) {
         if !transport::valid_id(&id)
@@ -698,6 +862,88 @@ impl App {
             json!({"taskSessionId":selected,"relativePath":path}),
         );
     }
+    fn request_inline(&mut self, activity: String, file: Option<String>) {
+        if self.tab != 0 || self.inspector_id.as_ref() != Some(&activity) {
+            return;
+        }
+        if let Some(ref id) = file {
+            if self.inline_file.as_ref() != Some(id) {
+                return;
+            }
+        }
+        let action = if file.is_some() {
+            "activity.diff"
+        } else {
+            "activity.detail"
+        };
+        if !self.available(action) {
+            if file.is_some() {
+                self.inline_diff =
+                    json!({"state":"unavailable","reason":"Call diff unavailable in this runtime"});
+            } else {
+                self.inline_data = json!({"available":false});
+            }
+            return;
+        }
+        if self.busy {
+            self.pending_inline = Some((activity, file));
+            return;
+        }
+        let input = if let Some(id) = file {
+            json!({"activityId":activity,"fileId":id})
+        } else {
+            json!({"activityId":activity})
+        };
+        self.request(Operation::Command { action, input });
+    }
+    fn current_event(&self, id: &str) -> Option<&Value> {
+        self.events()
+            .iter()
+            .enumerate()
+            .find_map(|(index, e)| (activity_id(e, index) == id).then_some(e))
+    }
+    fn sync_inline(&mut self) {
+        if self.tab != 0 {
+            return;
+        }
+        let Some(id) = self.inspector_id.clone() else {
+            return;
+        };
+        if id == "agent-details" {
+            return;
+        }
+        let Some(event) = self.current_event(&id) else {
+            self.clear_details();
+            return;
+        };
+        if event["hasDetails"] != true {
+            self.inline_data = Value::Null;
+            self.inline_file = None;
+            self.inline_diff = Value::Null;
+            self.pending_inline = None;
+        } else if self.inline_data.is_null() && !self.busy && self.pending_inline.is_none() {
+            self.request_inline(id, None);
+        }
+    }
+    fn schedule_tick(&mut self) {
+        if self.tick_scheduled
+            || !self.visible()
+            || self.tab != 0
+            || !self.events().iter().any(|e| e["status"] == "running")
+        {
+            return;
+        }
+        self.tick_scheduled = true;
+        slint::Timer::single_shot(Duration::from_millis(500), || {
+            crate::with_app(|a| {
+                a.tick_scheduled = false;
+                if a.visible() && a.tab == 0 {
+                    a.render();
+                    a.schedule_tick();
+                }
+            })
+        });
+    }
     pub fn row(&mut self, id: &str) {
         if id.is_empty() {
             return;
@@ -722,36 +968,54 @@ impl App {
                     }
                 }
             }
+        } else if matches!(self.tab, 0 | 3)
+            && id == "inline-advanced"
+            && self
+                .inspector_id
+                .as_deref()
+                .is_some_and(|id| id != "agent-details")
+        {
+            self.inline_advanced = !self.inline_advanced;
+        } else if self.tab == 0 && id.starts_with("inline-file:") {
+            let file_id = &id["inline-file:".len()..];
+            if self.inline_file.as_deref() == Some(file_id) {
+                self.inline_file = None;
+                self.inline_diff = Value::Null;
+                self.pending_inline = None;
+            } else if let Some(file) = array(&self.inline_data["files"])
+                .iter()
+                .find(|f| f["fileId"] == file_id && f["kind"] != "read")
+            {
+                let available = file["diffAvailable"] == true;
+                self.inline_file = Some(file_id.into());
+                self.inline_diff = Value::Null;
+                self.pending_inline = None;
+                if available {
+                    if let Some(activity) = self.inspector_id.clone() {
+                        self.request_inline(activity, Some(file_id.into()));
+                    }
+                } else {
+                    self.inline_diff =
+                        json!({"state":"unavailable","reason":"No captured text for this call"});
+                }
+            }
         } else if self.inspector_id.as_deref() == Some(id) {
             self.clear_details();
-        } else if self.tab == 3 {
-            if let Some(e) = array(&self.detail()["evidence"])
+        } else if self.tab == 3
+            && array(&self.detail()["evidence"])
                 .iter()
-                .find(|e| e["evidenceId"] == id)
-            {
-                self.inspector=format!("Verification record\n{}\n\nCheck: {}\nKind: {}\nObserved: {}\nEvidence ID: {}\n\nRecorded result; current inputs may have changed.",verification(text(e,"outcome")),text(e,"checkId"),text(e,"kind"),text(e,"observedAt"),id);
-                self.inspector_id = Some(id.to_owned());
-            }
+                .any(|e| e["evidenceId"] == id)
+        {
+            self.clear_details();
+            self.inspector_id = Some(id.into());
         } else if self.tab == 0 {
-            if let Some(e) = self
-                .events()
-                .iter()
-                .enumerate()
-                .find_map(|(index, e)| (activity_id(e, index) == id).then_some(e))
-            {
-                self.inspector = format!(
-                    "{}\n\nAction: {}\nProject: {}\nTarget: {}\nTime: {}\nStatus: {}\nDuration: {}\nSent: {}\nReceived: {}\nError: {}\nRequest ID: {}",
-                    activity_title(e),
-                    text(e, "action"),
-                    text(e, "project"),
-                    if text(e,"detail").is_empty(){text(e,"path")}else{text(e,"detail")},
-                    text(e, "at"),
-                    if e["ok"]==false { "Failed" } else if e["ok"]==true { "Completed" } else {label(text(e,"status"))},
-                    duration_label(&e["durationMs"]),
-                    byte_label(&e["requestBytes"]),byte_label(&e["responseBytes"]),text(e,"error"),
-                    text(e,"requestId")
-                );
-                self.inspector_id = Some(id.to_owned());
+            if let Some(event) = self.current_event(id) {
+                let available = event["hasDetails"] == true;
+                self.clear_details();
+                self.inspector_id = Some(id.into());
+                if available {
+                    self.request_inline(id.into(), None);
+                }
             }
         }
         self.render();
@@ -762,6 +1026,7 @@ impl App {
             self.render();
             return;
         }
+        self.clear_details();
         let d = self.detail();
         self.inspector = if self.selected.is_some() && !d.is_null() {
             format!("{}\n{}\n\n{}\n\nProject: {}\nWorkspace: {} ({})\nCurrent job: {}\nSession ID: {}\n\n{}",text(d,"title"),label(text(d,"status")),text(d,"summary"),text(d,"project"),text(&d["workspace"],"label"),text(&d["workspace"],"mode"),job_label(&d["job"]),text(d,"taskSessionId"),array(&d["blockers"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
@@ -822,6 +1087,18 @@ impl App {
                             );
                         }
                     }
+                    if let Operation::Command { action, input } = &intent.operation {
+                        if self.inspector_id.as_deref() == input["activityId"].as_str() {
+                            if *action == "activity.detail" {
+                                self.inline_data = json!({"available":false});
+                            }
+                            if *action == "activity.diff"
+                                && self.inline_file.as_deref() == input["fileId"].as_str()
+                            {
+                                self.inline_diff = json!({"state":"unavailable","reason":"Recorded diff unavailable"});
+                            }
+                        }
+                    }
                     self.notice = format!(
                         "Action unavailable: {}",
                         bounded(&code.replace('_', " "), 120)
@@ -869,6 +1146,7 @@ impl App {
                             self.clear_content();
                         }
                         self.snapshot = value;
+                        self.snapshot_at = Instant::now();
                         self.connection = if !authorized {
                             "Access unavailable"
                         } else {
@@ -905,6 +1183,24 @@ impl App {
                     }
                 }
                 Operation::Command { action, input } => match action {
+                    "activity.detail" => {
+                        if self.tab == 0
+                            && self.inspector_id.as_deref() == input["activityId"].as_str()
+                            && value["activityId"] == input["activityId"]
+                        {
+                            self.inline_data = value;
+                        }
+                    }
+                    "activity.diff" => {
+                        if self.tab == 0
+                            && self.inspector_id.as_deref() == input["activityId"].as_str()
+                            && self.inline_file.as_deref() == input["fileId"].as_str()
+                            && value["activityId"] == input["activityId"]
+                            && value["fileId"] == input["fileId"]
+                        {
+                            self.inline_diff = value;
+                        }
+                    }
                     "changes.list"
                         if value["taskSessionId"] == input["taskSessionId"]
                             && matches!(text(&value, "state"), "ready" | "unavailable") =>
@@ -958,6 +1254,17 @@ impl App {
                 },
             },
         }
+        if let Some((id, file)) = self.pending_inline.take() {
+            self.request_inline(id, file);
+            if self.busy {
+                return;
+            }
+        }
+        self.sync_inline();
+        if self.busy {
+            return;
+        }
+        self.schedule_tick();
         if let Some(path) = self.pending_diff.take() {
             self.open_diff(path);
             if self.busy {
@@ -968,6 +1275,169 @@ impl App {
         if self.pending_refresh {
             self.pending_refresh = false;
             self.refresh();
+        }
+    }
+    fn append_inline_activity(&self, event: &Value, rows: &mut Vec<Row>, elapsed: u64) {
+        let status = activity_status(event);
+        let files = array(&self.inline_data["files"]);
+        let mut summary = label(status).to_owned();
+        if !files.is_empty() {
+            summary.push_str(&format!(" · {} files", files.len()));
+        }
+        let omitted = self.inline_data["omitted"].as_u64().unwrap_or(0);
+        if omitted > 0 {
+            summary.push_str(&format!(" · {omitted} omitted"));
+        }
+        let duration = activity_metrics(event, elapsed);
+        rows.push(passive(
+            "inline-summary",
+            &summary,
+            &duration,
+            status,
+            "meta",
+        ));
+        let error = text(event, "error");
+        if status == "failed" && !error.is_empty() {
+            rows.push(passive(
+                "inline-error",
+                &display_error(error),
+                "",
+                "failed",
+                "meta",
+            ));
+        }
+        if let Some(code) = self.inline_data["exitCode"].as_i64() {
+            rows.push(passive(
+                "inline-exit",
+                &format!("Exit code: {code}"),
+                "",
+                "",
+                "meta",
+            ));
+        }
+        if let Some(count) = self.inline_data["resultCount"].as_u64() {
+            rows.push(passive(
+                "inline-results",
+                &format!("{count} results"),
+                "",
+                "",
+                "meta",
+            ));
+        }
+        if self.inline_data.is_null() && event["hasDetails"] == true {
+            rows.push(passive(
+                "inline-wait",
+                "Loading call details…",
+                "",
+                "",
+                "meta",
+            ));
+        } else if self.inline_data["available"] == false {
+            rows.push(passive(
+                "inline-unavailable",
+                "Recorded details unavailable",
+                "",
+                "",
+                "meta",
+            ));
+        }
+        for file in files.iter().take(20) {
+            let id = text(file, "fileId");
+            let path = text(file, "path");
+            if id.is_empty() || path.is_empty() {
+                continue;
+            }
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let kind = text(file, "kind");
+            let outcome = text(file, "outcome");
+            let status = if outcome == "failed" {
+                "Failed"
+            } else if outcome == "unknown" {
+                "Unknown"
+            } else {
+                file_kind(kind)
+            };
+            let subtitle = if outcome == "failed" {
+                display_error(text(file, "error"))
+            } else {
+                parent.into()
+            };
+            let mut item = row(
+                &format!("inline-file:{id}"),
+                name,
+                &subtitle,
+                status,
+                outcome,
+            );
+            item.kind = "file".into();
+            item.depth = 1;
+            item.icon = "file".into();
+            item.interactive = kind != "read";
+            item.expandable = item.interactive;
+            item.expanded = self.inline_file.as_deref() == Some(id);
+            if let Some(n) = file["additions"].as_u64() {
+                item.added = format!("+{n}").into();
+            }
+            if let Some(n) = file["deletions"].as_u64() {
+                item.removed = format!("−{n}").into();
+            }
+            rows.push(item);
+            if self.inline_file.as_deref() == Some(id) {
+                rows.extend(diff_rows(&self.inline_diff));
+            }
+        }
+        let target = if text(event, "detail").is_empty() {
+            text(event, "path")
+        } else {
+            text(event, "detail")
+        };
+        if files.is_empty() && !target.is_empty() {
+            rows.push(passive("inline-target", target, "", "", "meta"));
+        }
+        rows.push(advanced_row(self.inline_advanced));
+        if self.inline_advanced {
+            for (id, key, title) in [
+                ("inline-action", "action", "Action"),
+                ("inline-at", "at", "Time"),
+                ("inline-id", "requestId", "Activity ID"),
+            ] {
+                let value = text(event, key);
+                if !value.is_empty() {
+                    rows.push(passive(id, &format!("{title}: {value}"), "", "", "meta"));
+                }
+            }
+        }
+    }
+    fn append_inline_evidence(&self, event: &Value, rows: &mut Vec<Row>) {
+        let status = text(event, "outcome");
+        rows.push(passive(
+            "evidence-summary",
+            verification(status),
+            "",
+            status,
+            "meta",
+        ));
+        for (id, key, title) in [
+            ("evidence-kind", "kind", "Kind"),
+            ("evidence-time", "observedAt", "Observed"),
+        ] {
+            let value = text(event, key);
+            if !value.is_empty() {
+                rows.push(passive(id, &format!("{title}: {value}"), "", "", "meta"));
+            }
+        }
+        rows.push(advanced_row(self.inline_advanced));
+        if self.inline_advanced {
+            let id = text(event, "evidenceId");
+            if !id.is_empty() {
+                rows.push(passive(
+                    "evidence-id",
+                    &format!("Evidence ID: {id}"),
+                    "",
+                    "",
+                    "meta",
+                ));
+            }
         }
     }
     pub fn render(&self) {
@@ -1049,38 +1519,40 @@ impl App {
                 )
             })
             .collect::<Vec<_>>();
-        if !same_rows(&w.get_sessions(), &sessions) {
+        if !update_rows(&w.get_sessions(), &sessions) {
             w.set_sessions(model(sessions));
         }
         let mut rows = vec![];
         let mut caption = String::new();
         if self.tab == 0 {
             for (index, e) in self.events().iter().enumerate().rev().take(100) {
-                let title = activity_title(e);
+                let base_title = activity_title(e);
+                let status = activity_status(e);
+                let title = if status == "failed" && !base_title.to_lowercase().contains("failed") {
+                    format!("{base_title} failed")
+                } else {
+                    base_title.to_owned()
+                };
                 let detail = activity_detail(e);
                 if (!self.issues_only || e["ok"] == false)
                     && contains(
                         &self.activity_search,
-                        &[title, &detail, text(e, "project"), text(e, "action")],
+                        &[&title, &detail, text(e, "project"), text(e, "action")],
                     )
                 {
-                    let status = if e["ok"] == false {
-                        "failed"
-                    } else if e["ok"] == true {
-                        "completed"
-                    } else {
-                        text(e, "status")
-                    };
-                    let mut item = row(
-                        &activity_id(e, index),
-                        title,
-                        &detail,
-                        text(e, "time"),
-                        status,
-                    );
+                    let id = activity_id(e, index);
+                    let mut item = row(&id, &title, &detail, text(e, "time"), status);
                     item.icon = activity_icon(e).into();
-                    item.metrics = activity_metrics(e).into();
+                    let elapsed =
+                        self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    item.metrics = activity_metrics(e, elapsed).into();
+                    item.expandable = true;
+                    item.expanded = self.inspector_id.as_deref() == Some(&id);
+                    let expanded = item.expanded;
                     rows.push(item);
+                    if expanded {
+                        self.append_inline_activity(e, &mut rows, elapsed);
+                    }
                 }
             }
             if rows.is_empty() {
@@ -1138,13 +1610,22 @@ impl App {
             };
         } else if self.tab == 3 {
             for e in array(&d["evidence"]).iter().take(16) {
-                rows.push(row(
-                    text(e, "evidenceId"),
+                let id = text(e, "evidenceId");
+                let mut item = row(
+                    id,
                     text(e, "checkId"),
                     text(e, "kind"),
                     verification(text(e, "outcome")),
                     text(e, "outcome"),
-                ));
+                );
+                item.icon = "activity".into();
+                item.expandable = true;
+                item.expanded = self.inspector_id.as_deref() == Some(id);
+                let expanded = item.expanded;
+                rows.push(item);
+                if expanded {
+                    self.append_inline_evidence(e, &mut rows);
+                }
             }
             if rows.is_empty() {
                 caption = "No verification recorded".into();
@@ -1164,7 +1645,7 @@ impl App {
             }
             caption.push_str("Some details are not shown");
         }
-        if !same_rows(&w.get_rows(), &rows) {
+        if !update_rows(&w.get_rows(), &rows) {
             w.set_rows(model(rows));
         }
         w.set_panel_caption(caption.into());
@@ -1202,10 +1683,15 @@ mod tests {
         assert_eq!(metric(&a.snapshot["monitor"], "calls"), "3");
         assert_eq!(a.events().len(), 2);
         a.row("monitor-1");
-        assert!(a.inspector.contains("Read Main.kt"));
+        assert!(a.inspector.is_empty());
+        let mut rows = vec![];
+        a.append_inline_activity(a.current_event("monitor-1").unwrap(), &mut rows, 0);
+        assert_eq!(rows[0].title.as_str(), "Completed");
         assert_eq!(a.inspector_id.as_deref(), Some("monitor-1"));
         a.row("monitor-2");
-        assert!(a.inspector.contains("Failed"));
+        let mut rows = vec![];
+        a.append_inline_activity(a.current_event("monitor-2").unwrap(), &mut rows, 0);
+        assert_eq!(rows[0].title.as_str(), "Failed");
         a.row("monitor-2");
         assert!(a.inspector.is_empty());
         assert!(a.inspector_id.is_none());
@@ -1234,7 +1720,9 @@ mod tests {
         a.tab = 3;
         a.snapshot = json!({"detail":{"taskSessionId":"s","evidence":[{"evidenceId":"e","outcome":"pass","checkId":"test"}]}});
         a.row("e");
-        assert!(a.inspector.contains("Passed"));
+        let mut rows = vec![];
+        a.append_inline_evidence(&a.detail()["evidence"][0], &mut rows);
+        assert_eq!(rows[0].title.as_str(), "Passed");
         a.row("e");
         assert!(a.inspector.is_empty());
         assert_eq!(a.selected.as_deref(), Some("s"));
@@ -1243,13 +1731,41 @@ mod tests {
     fn call_metadata_and_icons_use_measured_values() {
         let e = json!({"action":"full.workspace.read","operation":"Read 3 files","project":"sample","ok":false,"error":"full_workspace_unavailable","requestBytes":512,"responseBytes":2048,"durationMs":42});
         assert_eq!(activity_icon(&e), "read");
-        assert_eq!(activity_metrics(&e), "↑512 B  ↓2.0 KB");
-        assert_eq!(activity_detail(&e), "sample · full_workspace_unavailable");
-        assert_eq!(activity_metrics(&json!({})), "");
+        assert_eq!(activity_metrics(&e, 0), "42 ms");
+        assert_eq!(
+            activity_metrics(&json!({"status":"running","elapsedMs":1000}), 500),
+            "1.5 s · Running"
+        );
+        assert_eq!(activity_detail(&e), "sample · full workspace unavailable");
+        assert_eq!(activity_metrics(&json!({}), 0), "");
         assert_eq!(
             activity_icon(&json!({"action":"fs.editMany","operation":"Edit 2 files"})),
             "write"
         );
+    }
+    #[test]
+    fn inline_files_and_recorded_diff_toggle_independently() {
+        let mut a = app();
+        a.snapshot = json!({"monitor":{"activity":[{"requestId":"monitor-1","operation":"Edit 2 files","status":"done","ok":true,"hasDetails":true}]}});
+        a.row("monitor-1");
+        a.inline_data = json!({"available":true,"files":[{"fileId":"0","path":"src/ภาษาไทย.kt","kind":"modified","outcome":"completed","diffAvailable":true,"additions":2,"deletions":1},{"fileId":"1","path":"src/b.kt","kind":"modified","outcome":"failed","diffAvailable":false,"error":"target_changed"}]});
+        a.row("inline-file:0");
+        a.inline_diff = json!({"state":"ready","text":"@@ -1 +1,2 @@\n-old\n+new\n+ไทย","additions":2,"deletions":1});
+        let mut rows = vec![];
+        a.append_inline_activity(a.current_event("monitor-1").unwrap(), &mut rows, 0);
+        assert!(rows
+            .iter()
+            .any(|r| r.title.as_str() == "ภาษาไทย.kt" && r.added.as_str() == "+2"));
+        assert!(rows
+            .iter()
+            .any(|r| r.kind.as_str() == "diff-add" && r.title.as_str() == "+ไทย"));
+        assert!(rows.iter().any(|r| r.title.as_str() == "b.kt" && r.failed));
+        a.row("inline-file:0");
+        assert!(a.inline_file.is_none());
+        assert_eq!(a.inspector_id.as_deref(), Some("monitor-1"));
+        a.row("monitor-1");
+        assert!(a.inline_data.is_null());
+        assert!(a.inline_diff.is_null());
     }
     #[test]
     fn unicode_bounds_do_not_split_utf8() {

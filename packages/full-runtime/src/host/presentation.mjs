@@ -75,7 +75,7 @@ export async function createPresentationEndpoint({ownerEpoch,directory,snapshot,
           // Closing a disposable view cancels its reads and releases their IPC
           // lifetime. An accepted Quit command belongs to the agent lifecycle
           // and must still complete after its renderer or socket disappears.
-          const readOnly=message.kind==="snapshot"||["job.output","changes.list","changes.diff"].includes(message.action);
+          const readOnly=message.kind==="snapshot"||["job.output","changes.list","changes.diff","activity.detail","activity.diff"].includes(message.action);
           const disconnected=readOnly?new Promise((_,reject)=>{
             onDisconnect=()=>{controller.abort();reject(new Error("full_cancelled_before_start"));};
             socket.once("close",onDisconnect);

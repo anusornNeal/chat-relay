@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { deduplicateSearchPreviews } from "./fs-batch-preview.mjs";
+import {recordActivityEdit} from "./activity-capture.mjs";
 
 const MAX_READ_BYTES = 256 * 1024;
 const DEFAULT_READ_RESPONSE_BYTES = 32 * 1024;
@@ -497,6 +498,7 @@ export class FileManager {
           updated = utf8Bytes(text, MAX_WRITE_BYTES * 8);
         }
         await this.#commitBatchFile(target, original, updated, mode, base);
+        recordActivityEdit(row.index,row.path,original,updated,create?"added":"modified",target);
         results.push({ ...row, ok: true, op: operation.op, bytes: updated.length, ...(create ? {} : { replacements }) });
       } catch (error) {
         results.push({ ...row, ok: false, op: operation.op, error: editError(error) });
@@ -581,6 +583,7 @@ export class FileManager {
     const updated = parts.join(newText);
     if (Buffer.byteLength(updated, "utf8") > MAX_WRITE_BYTES * 8) throw new Error("file_too_large");
     await fs.writeFile(target, updated, "utf8");
+    recordActivityEdit(0,input,text,updated,"modified",target);
     return { path: target, replacements: matches };
   }
 

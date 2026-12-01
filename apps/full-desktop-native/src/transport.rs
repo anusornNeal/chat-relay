@@ -194,6 +194,16 @@ fn command_input(action: &str, input: &Value) -> bool {
                 && has_id("jobId")
                 && input["afterSeq"].as_u64().is_some()
         }
+        "activity.detail" => exact(&["activityId"]) && has_id("activityId"),
+        "activity.diff" => {
+            exact(&["activityId", "fileId"])
+                && has_id("activityId")
+                && input["fileId"].as_str().is_some_and(|s| {
+                    s.parse::<u8>()
+                        .ok()
+                        .is_some_and(|n| n < 20 && n.to_string() == s)
+                })
+        }
         "changes.list" => exact(&["taskSessionId"]) && has_id("taskSessionId"),
         "changes.diff" => {
             exact(&["taskSessionId", "relativePath"])
@@ -210,7 +220,16 @@ pub async fn command(
     action: &str,
     input: Value,
 ) -> std::result::Result<Value, String> {
-    if !["job.output", "changes.list", "changes.diff", "agent.quit"].contains(&action) {
+    if ![
+        "job.output",
+        "changes.list",
+        "changes.diff",
+        "activity.detail",
+        "activity.diff",
+        "agent.quit",
+    ]
+    .contains(&action)
+    {
         return Err("full_presentation_permission_denied".into());
     }
     if !command_input(action, &input) {

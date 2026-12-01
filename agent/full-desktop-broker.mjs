@@ -14,21 +14,14 @@ const record=v=>v!==null&&typeof v==="object"&&!Array.isArray(v);
 const exact=(v,keys)=>record(v)&&Object.keys(v).every(k=>keys.includes(k));
 const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const text=(v,n=512)=>typeof v==="string"?v.slice(0,n).toWellFormed():"";
-export function redactPresentationText(value,max=12000){
-  // Best-effort display redaction, not a claim to recognize arbitrary secrets.
-  return text(value,max).replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,"[private key redacted]")
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+\/-]+/gi,"$1[redacted]")
-    .replace(/\b((?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,"$1[redacted]")
-    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,})\b/g,"[credential redacted]")
-    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi,"$1[redacted]@")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,"");
-}
+import {redactPresentationText} from "./presentation-redaction.mjs";
+export {redactPresentationText};
 const jobView=job=>job?{jobId:job.jobId,state:job.state,exitCode:job.exitCode??null,signal:job.signal??null}:null;
 const safeSession=s=>({taskSessionId:s.taskSessionId,title:redactPresentationText(s.title,200),project:redactPresentationText(s.projectKey,200),status:s.status,revision:s.revision,
   createdAt:text(s.createdAt,40),updatedAt:text(s.updatedAt,40),activity:[],changes:[]});
 
 /** Account-bound local monitor. Owned output/Git display reads and confirmed local Quit only. */
-export function createDesktopService({principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot=()=>null,requestQuit,readChanges}){
+export function createDesktopService({principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot=()=>null,monitorDetails,requestQuit,readChanges}){
   require(principal&&id(principal.accountId)&&id(principal.agentId)&&Array.isArray(principal.scopes)&&principal.scopes.includes("read")&&typeof dispatch==="function","full_invalid_presentation_configuration");
   principal={accountId:principal.accountId,agentId:principal.agentId,scopes:[...principal.scopes]};
   const activities=new Map(),lastObservedJobs=new Map();
@@ -66,6 +59,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       "job.output":{available:terminal,reason:terminal?null:"Local terminal permission unavailable"},
       "changes.list":{available:currentScopes.includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
       "changes.diff":{available:currentScopes.includes("read")&&typeof readChanges==="function",reason:typeof readChanges==="function"?null:"Changes are unavailable in this runtime"},
+      ...(typeof monitorDetails==="function"?{"activity.detail":{available:currentScopes.includes("read")},"activity.diff":{available:currentScopes.includes("read")}}:{}),
       "agent.quit":{available:typeof requestQuit==="function",reason:typeof requestQuit==="function"?null:"Local agent lifecycle unavailable"}
     };
   }
@@ -95,10 +89,10 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     // Local labels are bounded and redacted before crossing the presentation
     // boundary. On authority loss, retain counters but not task/project labels.
     const monitor=rawMonitor?{...rawMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-40).map(row=>({
-      requestId:id(row.requestId)?row.requestId:"",at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
+      requestId:id(row.requestId)?row.requestId:"",taskSessionId:id(row.taskSessionId)?row.taskSessionId:null,hasDetails:row.hasDetails===true,at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
       category:text(row.category,32),icon:text(row.icon,8),operation:redactPresentationText(row.operation,128),
       project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,
-      durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null,
+      durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null,elapsedMs:Number.isFinite(row.elapsedMs)?Math.max(0,row.elapsedMs):null,
       requestBytes:Number.isSafeInteger(row.requestBytes)&&row.requestBytes>=0?row.requestBytes:null,responseBytes:Number.isSafeInteger(row.responseBytes)&&row.responseBytes>=0?row.responseBytes:null,
       error:text(row.error,96),detail:redactPresentationText(row.detail,160)
     }))}:null;
@@ -136,7 +130,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       while(lastObservedJobs.size>32)lastObservedJobs.delete(lastObservedJobs.keys().next().value);
       detail={...safeSession(source.session),workspace:source.workspace?{workspaceId:source.workspace.workspaceId,kind:source.workspace.workspaceKind,mode:source.workspace.mode,state:source.workspace.state,label:redactPresentationText(source.workspace.branch,200)}:null,
         job:jobView(currentJob),jobs,
-        activity:(activities.get(input.selectedId)??[]).slice(-32),
+        activity:(monitor?.activity?.some(row=>row.taskSessionId===input.selectedId)?monitor.activity.filter(row=>row.taskSessionId===input.selectedId):(activities.get(input.selectedId)??[])).slice(-32),
         changes:(facts.changedFiles??[]).slice(0,100).map(p=>redactPresentationText(p,512)),
         evidence:(facts.evidence??[]).slice(-16).map(e=>({evidenceId:e.evidenceId,checkId:e.checkId,kind:e.kind,outcome:e.outcome,observedAt:e.observedAt})),
         blockers:(facts.blockers??[]).slice(0,8).map(p=>redactPresentationText(p,512)),
@@ -167,6 +161,14 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     await refreshAuthority(true,signal);
     const commands=commandAvailability();
     require(Object.hasOwn(commands,action)&&commands[action].available,"full_presentation_permission_denied");
+    if(action==="activity.detail"||action==="activity.diff"){
+      require(exact(input,action==="activity.detail"?["activityId"]:["activityId","fileId"])&&id(input.activityId)&&(action==="activity.detail"||typeof input.fileId==="string"&&/^(?:[0-9]|1[0-9])$/.test(input.fileId)),"full_invalid_presentation_input");
+      require(!signal?.aborted,"full_cancelled_before_start");
+      require(typeof monitorDetails==="function","full_invalid_presentation_input");
+      const value=monitorDetails(input.activityId,input.fileId);
+      require(value?.activityId===input.activityId&&Buffer.byteLength(JSON.stringify(value))<=48000,"full_invalid_presentation_result");
+      return value;
+    }
     if(action==="changes.list"||action==="changes.diff"){
       require(exact(input,action==="changes.list"?["taskSessionId"]:["taskSessionId","relativePath"])&&id(input.taskSessionId)&&
         (action==="changes.list"||typeof input.relativePath==="string"),"full_invalid_presentation_input");
@@ -193,7 +195,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
   return Object.freeze({snapshot,command,completed,forgetSession,scopeId,authorize:({signal}={})=>refreshAuthority(true,signal),get commands(){return commandAvailability();}});
 }
 
-export async function createFullDesktopBroker({host,artifact,sessionDirectory,principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot,requestQuit,readChanges}){
+export async function createFullDesktopBroker({host,artifact,sessionDirectory,principal,dispatch,allowTerminal=false,authorizePrincipal,monitorSnapshot,monitorDetails,requestQuit,readChanges}){
   require(host?.available&&artifact&&typeof artifact.executablePath==="string"&&path.isAbsolute(sessionDirectory),"full_invalid_presentation_configuration");
   const root=path.resolve(path.dirname(artifact.executablePath),"../../../..");
   const binary=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
@@ -215,7 +217,7 @@ export async function createFullDesktopBroker({host,artifact,sessionDirectory,pr
   const initialDigest=await binaryDigest();
   const {createPresentationEndpoint}=await import(pathToFileURL(path.join(root,"packages/full-runtime/src/host/presentation.mjs")).href);
   require(typeof authorizePrincipal==="function","full_presentation_permission_denied");
-  const service=createDesktopService({principal,dispatch,allowTerminal,authorizePrincipal,monitorSnapshot,requestQuit,readChanges});
+  const service=createDesktopService({principal,dispatch,allowTerminal,authorizePrincipal,monitorSnapshot,monitorDetails,requestQuit,readChanges});
   const boundAccountId=principal.accountId;
   const presentation=await createPresentationEndpoint({ownerEpoch:host.ownerEpoch,directory:path.join(sessionDirectory,"presentation"),snapshot:service.snapshot,command:service.command});
   let child,closed=false,exitResult=null,state="closed",opening=null,openController=null,closing=null;

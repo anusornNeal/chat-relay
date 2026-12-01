@@ -2,7 +2,7 @@ import { LineEdit, ListView, TextEdit, ComboBox, AboutSlint, Palette } from "std
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Regular.ttf";
 import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Bold.ttf";
 
-export struct Row { id: string, title: string, subtitle: string, trailing: string, tone: color, icon: string, metrics: string, failed: bool }
+export struct Row { id: string, title: string, subtitle: string, trailing: string, tone: color, icon: string, metrics: string, failed: bool, running: bool, kind: string, depth: int, interactive: bool, expandable: bool, expanded: bool, added: string, removed: string }
 component SmallButton inherits Rectangle {
     in property <string> label;
     in property <bool> active;
@@ -21,29 +21,30 @@ component Entry inherits Rectangle {
     in property <Row> entry;
     in property <bool> selected;
     callback clicked();
-    height: root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
-    accessible-role: button; accessible-label: root.entry.title;
-    accessible-action-default => { root.clicked(); }
-    focus := FocusScope { width: 0px; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
-    background: selected ? #222837 : touch.has-hover ? #20232b : transparent;
+    height: root.entry.kind == "file" ? 43px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px; border-radius: 5px; forward-focus: focus;
+    accessible-role: button; accessible-label: root.entry.title; accessible-enabled: root.entry.interactive;
+    accessible-action-default => { if root.entry.interactive { root.clicked(); } }
+    focus := FocusScope { width: 0px; enabled: root.entry.interactive; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; } return reject; } }
+    background: selected || root.entry.expanded ? #222837 : touch.has-hover && root.entry.interactive ? #20232b : root.entry.depth > 0 ? #191c23 : transparent;
     border-width: selected || focus.has-focus ? 1px : 0px; border-color: focus.has-focus ? #b2c2f4 : #343e54;
     HorizontalLayout {
-        padding-left: 10px; padding-right: 10px; spacing: 9px;
+        padding-left: 10px + root.entry.depth * 18px; padding-right: 10px; spacing: 9px;
         Rectangle {
             width: root.entry.icon != "" ? 24px : 7px;
-            if root.entry.icon == "": Rectangle { width: 5px; height: 5px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; border-radius: 3px; background: root.entry.tone; }
+            if root.entry.icon == "" && root.entry.kind == "": Rectangle { width: 5px; height: 5px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; border-radius: 3px; background: root.entry.tone; }
             if root.entry.icon != "": Image {
                 width: 17px; height: 17px; x: 1px; y: (parent.height - self.height)/2;
-                colorize: root.entry.failed ? #e99ca5 : #969ead;
+                colorize: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #969ead;
                 source: root.entry.icon == "read" ? @image-url("read.svg") :
                         root.entry.icon == "write" ? @image-url("write.svg") :
                         root.entry.icon == "search" ? @image-url("search.svg") :
                         root.entry.icon == "terminal" ? @image-url("terminal.svg") :
                         root.entry.icon == "folder" ? @image-url("folder.svg") :
-                        root.entry.icon == "learn" ? @image-url("learn.svg") :
+                        root.entry.icon == "learn" ? @image-url("brain.svg") :
+                        root.entry.icon == "lifecycle" ? @image-url("lifecycle.svg") :
+                        root.entry.icon == "file" ? @image-url("file.svg") :
                         root.entry.icon == "desktop" ? @image-url("desktop.svg") : @image-url("activity.svg");
             }
-            if root.entry.icon != "" && root.entry.failed: Rectangle { width: 4px; height: 4px; x: parent.width - 4px; y: (parent.height - self.height)/2; border-radius: 2px; background: #e99ca5; }
         }
         Rectangle {
             horizontal-stretch: 1;
@@ -51,12 +52,45 @@ component Entry inherits Rectangle {
             if root.entry.subtitle != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 34px)/2 + 19px; text: root.entry.subtitle; color: #969ead; font-size: 11px; overflow: elide; vertical-alignment: center; }
         }
         Rectangle {
-            width: root.entry.icon != "" ? 112px : 78px;
+            width: root.entry.kind == "file" ? 73px : root.entry.icon != "" ? 110px : 78px;
             Text { x: 0px; width: parent.width; height: 17px; y: root.entry.metrics == "" ? (parent.height - self.height)/2 : (parent.height - 32px)/2; text: root.entry.trailing; color: #a0acc2; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
-            if root.entry.metrics != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 32px)/2 + 17px; text: root.entry.metrics; color: #798393; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            if root.entry.metrics != "": Text { x: 0px; width: parent.width; height: 15px; y: (parent.height - 32px)/2 + 17px; text: root.entry.metrics; color: root.entry.failed ? #e99ca5 : root.entry.running ? #9bb3ed : #929baa; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+        }
+        if root.entry.added != "" || root.entry.removed != "": HorizontalLayout {
+            spacing: 6px;
+            Text { text: root.entry.added; color: #87c6a3; font-size: 11px; vertical-alignment: center; }
+            Text { text: root.entry.removed; color: #e99ca5; font-size: 11px; vertical-alignment: center; }
+        }
+        if root.entry.expandable: Rectangle {
+            width: 13px;
+            Image { width: 13px; height: 13px; y: (parent.height - self.height)/2; source: root.entry.expanded ? @image-url("chevrondown.svg") : @image-url("chevron.svg"); }
         }
     }
-    touch := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    touch := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; enabled: root.entry.interactive; mouse-cursor: root.entry.interactive ? pointer : default; clicked => { root.clicked(); } }
+}
+component InlineItem inherits Rectangle {
+    in property <Row> entry;
+    in property <bool> selected;
+    callback clicked();
+    height: root.entry.kind == "meta" ? 29px : root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk" ? 23px : root.entry.kind == "file" ? 43px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px;
+    if root.entry.kind == "meta": Rectangle {
+        x: 26px; width: parent.width - 26px; height: parent.height; background: #191c23;
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px; spacing: 8px;
+            Text { text: root.entry.title; color: root.entry.failed ? #e99ca5 : #aab3c2; font-size: 12px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+            Text { text: root.entry.trailing; color: #969ead; font-size: 11px; vertical-alignment: center; }
+        }
+    }
+    if root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk": Rectangle {
+        x: 44px; width: parent.width - 44px; height: parent.height;
+        background: root.entry.kind == "diff-add" ? #172a23 : root.entry.kind == "diff-del" ? #2b1c24 : #14171d;
+        Text {
+            x: 8px; width: parent.width - 16px; height: parent.height;
+            text: root.entry.title; font-family: "Cascadia Mono"; font-size: 12px; vertical-alignment: center; overflow: elide;
+            color: root.entry.kind == "diff-add" ? #9dd5b5 : root.entry.kind == "diff-del" ? #e8a0a0 : root.entry.kind == "diff-hunk" ? #8daddd : #b2bdce;
+        }
+    }
+    if root.entry.kind == "" || root.entry.kind == "file" || root.entry.kind == "advanced": Entry { height: parent.height; entry: root.entry; selected: root.selected; clicked => { root.clicked(); } }
 }
 export component RelayTray inherits SystemTrayIcon {
     icon: @image-url("../../full-desktop/src-tauri/icons/icon.png");
@@ -184,7 +218,7 @@ export component RelayWindow inherits Window {
                     if root.panel-caption != "": Text { text: root.panel-caption; color: #969ead; font-size: 12px; }
                     if root.tab != 2: ListView {
                         vertical-stretch: 1;
-                        for row in root.rows: Entry { entry: row; selected: root.selected-row == row.id; clicked => { root.row-clicked(row.id); } }
+                        for row in root.rows: InlineItem { entry: row; selected: root.selected-row == row.id; clicked => { root.row-clicked(row.id); } }
                     }
                     if root.tab == 2 || (root.tab == 1 && root.content != ""): Rectangle {
                         background: #13161c; border-width: 1px; border-color: #292c34; border-radius: 5px; vertical-stretch: 2;

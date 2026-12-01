@@ -20,7 +20,7 @@ export function takeFullBootstrap(env=process.env){
   }
   return data;
 }
-export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspaceBroker,authorizePrincipal,monitorSnapshot,requestQuit}){
+export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspaceBroker,authorizePrincipal,monitorSnapshot,monitorDetails,requestQuit}){
   if(!bootstrap)return null;
   const {startFullHost}=await import("./full-host.mjs");
   // Presentation runs in Core and calls the same authorized dispatcher. The
@@ -63,7 +63,7 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
       require(bootstrap.localPrincipal?.agentId===agentId,"full_unauthorized");
       const {createFullDesktopBroker}=await import("./full-desktop-broker.mjs");
       desktop=await createFullDesktopBroker({host,artifact:bootstrap.artifact,sessionDirectory:bootstrap.sessionDirectory,
-        principal:bootstrap.localPrincipal,dispatch,authorizePrincipal,readChanges:workspace?.presentationChanges?readChanges:undefined,allowTerminal:workspaceBroker?.terminalEnabled===true,monitorSnapshot,requestQuit});
+        principal:bootstrap.localPrincipal,dispatch,authorizePrincipal,readChanges:workspace?.presentationChanges?readChanges:undefined,allowTerminal:workspaceBroker?.terminalEnabled===true,monitorSnapshot,monitorDetails,requestQuit});
     }
   }catch(error){
     try{await desktop?.close();desktopActions?.close();await workspace?.close();diagnostics?.close();}finally{await host.dispose();}

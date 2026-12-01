@@ -1,0 +1,145 @@
+import {AsyncLocalStorage} from "node:async_hooks";
+import path from "node:path";
+import {redactPresentationText} from "./presentation-redaction.mjs";
+import {presentationChangePath} from "./full-presentation-changes.mjs";
+
+const storage=new AsyncLocalStorage();
+const MAX_FILES=20,MAX_PAIR_BYTES=32*1024,MAX_CALL_BYTES=64*1024,MAX_LINES=400,MAX_DIFF_CHARS=12000;
+const safeError=value=>typeof value==="string"&&/^[A-Za-z][A-Za-z0-9_:-]{1,95}$/.test(value)?value:"";
+const safeInteger=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+const decode=value=>{
+  if(value===null)return "";
+  if(typeof value==="string")return value;
+  if(!Buffer.isBuffer(value))return null;
+  try{return new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(value);}catch{return null;}
+};
+export function displayActivityPath(value){
+  if(typeof value!=="string"||!value||value.length>4096)return "";
+  const normalized=value.replace(/\\/g,"/");
+  const absolute=path.isAbsolute(value)||/^[A-Za-z]:\//.test(normalized)||normalized.startsWith("/");
+  const parts=normalized.split("/").filter(Boolean);
+  // Never reveal credential file names or private path components. Worktree
+  // roots themselves may contain .workspace, but display only the leaf of an
+  // absolute path (relative request paths retain their project context).
+  for(const p of parts){
+    if(p===".workspace"&&absolute)continue;
+    if(/^[A-Za-z]:$/.test(p)&&absolute)continue;
+    if(!presentationChangePath(p))return "";
+  }
+  const result=absolute?parts.at(-1):normalized;
+  return result&&result.length<=512&&presentationChangePath(result)&&redactPresentationText(result,512)===result?result:"";
+}
+const detailActions=new Set(["fs.editMany","full.workspace.edit","fs.edit","fs.write","fs.delete","fs.read","full.workspace.read","fs.readMany","fs.readMany.relative","fs.batch","fs.batch.compact","fs.search.results","terminal.exec","terminal.exec.compact","terminal.read","terminal.read.compact","full.job.read"]);
+export function captureActivityFor(payload){
+  const action=payload?.action==="full.invoke"?payload.operation:payload?.action;
+  return detailActions.has(action)?createActivityCapture():null;
+}
+export function createActivityCapture(){
+  return {files:new Map(),bytes:0,closed:false};
+}
+export function runActivityCapture(capture,work){
+  return capture?storage.run(capture,work):work();
+}
+export function recordActivityEdit(index,requestedPath,before,after,kind,canonicalTarget){
+  const context=storage.getStore();
+  if(!context||context.closed||context.files.size>=MAX_FILES)return;
+  // Observation must never turn a successful write into a failed write.
+  try{
+    const name=displayActivityPath(requestedPath);
+    if(!name||!displayActivityPath(canonicalTarget))return;
+    const entry={path:name,kind,pair:null};
+    context.files.set(index,entry);
+    if(before===undefined||after===undefined)return;
+    const size=(before===null?0:Buffer.byteLength(before))+(after===null?0:Buffer.byteLength(after));
+    if(size>MAX_PAIR_BYTES||context.bytes+size>MAX_CALL_BYTES)return;
+    const a=decode(before),b=decode(after);
+    if(a===null||b===null||a.includes("\0")||b.includes("\0")||a.includes("\uFFFD")||b.includes("\uFFFD"))return;
+    if(redactPresentationText(a,a.length)!==a||redactPresentationText(b,b.length)!==b)return;
+    if(a.split("\n").length>MAX_LINES||b.split("\n").length>MAX_LINES)return;
+    entry.pair={before:a,after:b};
+    context.bytes+=size;
+  }catch{/* Optional monitor only. */}
+}
+// Exact bounded line edit script from the recorded pair. Retain newline
+// characters in the comparison so final-newline and CRLF changes are real.
+function splitLines(value){return value.match(/[^\n]*\n|[^\n]+$/g)??[];}
+export function historicalDiff(pair,{includeText=true}={}){
+  if(!pair)return {state:"unavailable",reason:"No captured text for this call",additions:null,deletions:null,text:""};
+  const a=splitLines(pair.before),b=splitLines(pair.after);
+  if(a.length>MAX_LINES||b.length>MAX_LINES)return {state:"unavailable",reason:"Change exceeds capture limit",additions:null,deletions:null,text:""};
+  // Strip unchanged prefix/suffix before allocating the bounded LCS table.
+  // Typical targeted edits need only a few cells instead of 400 x 400.
+  let start=0,ae=a.length,be=b.length;
+  while(start<ae&&start<be&&a[start]===b[start])start++;
+  while(ae>start&&be>start&&a[ae-1]===b[be-1]){ae--;be--;}
+  const width=be-start+1,dp=new Uint16Array((ae-start+1)*width);
+  const cell=(i,j)=>(i-start)*width+j-start;
+  for(let i=ae-1;i>=start;i--)for(let j=be-1;j>=start;j--)dp[cell(i,j)]=a[i]===b[j]?1+dp[cell(i+1,j+1)]:Math.max(dp[cell(i+1,j)],dp[cell(i,j+1)]);
+  const lines=includeText?a.slice(0,start).map(line=>[" ",line]):[];
+  let i=start,j=start,additions=0,deletions=0;
+  while(i<ae||j<be){
+    if(i<ae&&j<be&&a[i]===b[j]){if(includeText)lines.push([" ",a[i]]);i++;j++;}
+    else if(i<ae&&(j===be||dp[cell(i+1,j)]>=dp[cell(i,j+1)])){if(includeText)lines.push(["-",a[i]]);i++;deletions++;}
+    else{if(includeText)lines.push(["+",b[j]]);j++;additions++;}
+  }
+  if(includeText)for(const line of a.slice(ae))lines.push([" ",line]);
+  if(!includeText)return {state:"ready",additions,deletions};
+  if(!additions&&!deletions)return {state:"ready",additions,deletions,text:"No textual changes",truncated:false};
+  // One bounded hunk with genuine context; never substitute current Git diff.
+  const first=lines.findIndex(l=>l[0]!==" "),last=lines.findLastIndex(l=>l[0]!==" ");
+  const from=Math.max(0,first-3),to=Math.min(lines.length,last+4);
+  let oldStart=1,newStart=1;
+  for(const [op] of lines.slice(0,from)){if(op!=="+")oldStart++;if(op!=="-")newStart++;}
+  const hunk=lines.slice(from,to),oldCount=hunk.filter(l=>l[0]!=="+").length,newCount=hunk.filter(l=>l[0]!=="-").length;
+  const format=([op,line])=>op+line.replace(/\r?\n$/,"")+(line.endsWith("\n")?"":"\n\\ No newline at end of file");
+  const raw="@@ -"+(oldCount?oldStart:oldStart-1)+","+oldCount+" +"+(newCount?newStart:newStart-1)+","+newCount+" @@\n"+hunk.map(format).join("\n");
+  const text=raw.slice(0,MAX_DIFF_CHARS).toWellFormed();
+  return {state:"ready",additions,deletions,text,truncated:text.length<raw.length};
+}
+export function finishActivityCapture(capture,payload,result){
+  if(!capture)return null;
+  capture.closed=true;
+  const action=payload?.action==="full.invoke"?payload.operation:payload?.action;
+  const input=payload?.action==="full.invoke"?payload.input??{}:payload??{};
+  const output=payload?.action==="full.invoke"?result?.result:result;
+  const files=[];let omitted=0;
+  const add=(source,index,outcome,kind,error)=>{
+    if(files.length>=MAX_FILES){omitted++;return;}
+    const captured=capture.files.get(index),name=captured?.path||displayActivityPath(source);
+    if(!name){omitted++;return;}
+    files.push({fileId:String(index),path:name,kind:captured?.kind??kind,outcome,error:safeError(error),pair:outcome==="completed"?captured?.pair??null:null});
+  };
+  const edit=action==="fs.editMany"||action==="full.workspace.edit";
+  if(edit){
+    const operations=Array.isArray(input.operations)?input.operations:[];
+    omitted=Math.max(0,operations.length-MAX_FILES);
+    for(const [index,op] of operations.slice(0,MAX_FILES).entries()){
+      const row=Array.isArray(output?.results)?output.results.find(r=>r.index===index):null;
+      add(op?.relativePath??op?.path,index,row?.ok===true?"completed":row?.ok===false||result?.ok===false?"failed":"unknown",op?.op==="create"?"added":"modified",row?.error);
+    }
+  }else if(action==="fs.edit"||action==="fs.write"||action==="fs.delete"){
+    add(input.path,0,result?.ok===false?"failed":"completed",action==="fs.delete"?"deleted":action==="fs.write"?"written":"modified",result?.error);
+  }else if(action==="fs.read"||action==="full.workspace.read"||action==="fs.readMany"||action==="fs.readMany.relative"||action==="fs.batch"||action==="fs.batch.compact"){
+    const sources=Array.isArray(input.paths)?input.paths:Array.isArray(input.relativePaths)?input.relativePaths:Array.isArray(input.operations)?input.operations:[input.relativePath??input.path];
+    omitted=Math.max(0,sources.length-MAX_FILES);
+    for(const [index,source] of sources.slice(0,MAX_FILES).entries()){
+      if(source?.op&&source.op!=="read")continue;
+      const list=output?.files??output?.reads??output?.results;
+      const row=Array.isArray(list)?(output?.results?list.find(r=>r.index===index):list[index]):null;
+      const single=action==="fs.read"||action==="full.workspace.read"&&!Array.isArray(input.relativePaths);
+      add(typeof source==="string"?source:source?.path,index,row?.ok===true||single&&result?.ok!==false?"completed":row?.ok===false||result?.ok===false?"failed":"unknown","read",row?.error??result?.error);
+    }
+  }
+  // Only bounded, selected non-content metadata. No raw commands, output,
+  // search queries, Learn values, credentials or arbitrary response objects.
+  const details={files,omitted,exitCode:Number.isInteger(output?.exitCode)?output.exitCode:null,resultCount:safeInteger(output?.totalResults??output?.total),error:safeError(result?.error)};
+  return details;
+}
+export function projectActivityDetails(details){
+  if(!details)return {files:[],available:false};
+  return {available:true,omitted:details.omitted??0,exitCode:details.exitCode,resultCount:details.resultCount,error:details.error,
+    files:details.files.map(({pair,...file})=>{
+      const stats=historicalDiff(pair,{includeText:false});
+      return {...file,diffAvailable:stats.state==="ready",additions:stats.additions,deletions:stats.deletions};
+    })};
+}

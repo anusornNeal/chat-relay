@@ -1,9 +1,10 @@
 import {humanizeToolCall} from "./toolcall-summary.mjs";
 import {activityIcon} from "./toolcall-context.mjs";
+import {historicalDiff,projectActivityDetails} from "./activity-capture.mjs";
 
 // The local monitor reuses Core's TUI activity projection. One bounded row per
 // request (not one per start/end); never retain raw request bodies or output.
-const MAX_ROWS=40;
+const MAX_ROWS=40,DETAIL_TTL_MS=15*60*1000;
 const clean=(value,n)=>typeof value==="string"?value.replace(/[\u0000-\u001f\u007f]/g," ").replace(/\s+/g," ").trim().slice(0,n).toWellFormed():"";
 const code=value=>typeof value==="string"&&/^[A-Za-z0-9_.:-]{1,100}$/.test(value)?value:"tool";
 const detailed=new Set(["fs.read","fs.write","fs.edit","fs.stat","fs.list","fs.readMany","fs.readMany.relative","fs.editMany","fs.batch","fs.batch.compact","terminal.exec","terminal.exec.compact","terminal.batch.start","terminal.batch.read","terminal.batch.read.compact","terminal.batch.status","terminal.read","terminal.read.compact","terminal.list"]);
@@ -60,11 +61,12 @@ const bytes=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 const safeError=value=>typeof value==="string"&&/^[a-z][a-z0-9_]{1,95}$/.test(value)?value:"";
 
 export function createMonitorActivity({now=()=>new Date()}={}){
-  const rows=new Map(),running=new Set();
+  const rows=new Map(),running=new Set(),details=new Map();
   const localTime=new Intl.DateTimeFormat("en-GB",{hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
   let calls=0,errors=0,learnEvents=0,sequence=0;
-  const remember=(key,row)=>{rows.set(key,row);while(rows.size>MAX_ROWS)rows.delete(rows.keys().next().value);};
+  const remember=(key,row)=>{rows.set(key,row);while(rows.size>MAX_ROWS){const first=rows.keys().next().value;details.delete(rows.get(first).requestId);rows.delete(first);}};
   const stamp=()=>{const at=now();return {at:at.toISOString(),time:localTime.format(at)};};
+  const prune=()=>{const cutoff=now().getTime()-DETAIL_TTL_MS;for(const row of rows.values())if(Date.parse(row.at)<cutoff)details.delete(row.requestId);};
   return {
     accept(event,payload={}){
       if(event==="tool:start"){
@@ -76,18 +78,34 @@ export function createMonitorActivity({now=()=>new Date()}={}){
         // that do not embed arbitrary request data. Search/filter and unknown
         // arguments are deliberately not forwarded.
         const label=action.startsWith("full.")?clean(payload.monitorOperation,128)||describeFullMonitorActivity(action):action==="terminal.start"?"Start background task":action.startsWith("fs.search.")?(action==="fs.search.start"?"Search project files":"Read search results"):detailed.has(action)?clean(payload.operation,128):humanizeToolCall({action});
-        remember(key,{requestId:"monitor-"+(++sequence),...stamp(),action,category,icon:activityIcon({action,category,operation:label})||(category==="Full"?"⚙":"·"),operation:label||humanizeToolCall({action}),project:clean(payload.project,64),status:"running",ok:null,durationMs:null,requestBytes:bytes(payload.requestBytes),responseBytes:null,error:"",detail:detailed.has(action)?clean(payload.detail,160):""});
+        remember(key,{requestId:"monitor-"+(++sequence),...stamp(),action,category,icon:activityIcon({action,category,operation:label})||(category==="Full"?"⚙":"·"),operation:label||humanizeToolCall({action}),project:clean(payload.project,64),taskSessionId:typeof payload.monitorTaskSessionId==="string"?code(payload.monitorTaskSessionId):null,status:"running",ok:null,durationMs:null,requestBytes:bytes(payload.requestBytes),responseBytes:null,error:"",detail:detailed.has(action)?clean(payload.detail,160):""});
       }else if(event==="tool:end"){
         const key=payload.requestId;if(!running.delete(key))return;
         if(payload.ok===false)errors++;
-        const row=rows.get(key);if(row)Object.assign(row,{status:payload.ok===false?"failed":"done",ok:payload.ok!==false,durationMs:Math.max(0,Math.min(86400000,Math.round(Number(payload.durationMs)||0))),responseBytes:bytes(payload.responseBytes),error:safeError(payload.error)});
+        const row=rows.get(key);if(row){
+          if(payload.activityDetails)details.set(row.requestId,payload.activityDetails);
+          Object.assign(row,{status:payload.status==="cancelled"?"cancelled":payload.ok===false?"failed":"done",ok:payload.ok!==false,durationMs:bytes(payload.durationMs)===null?null:Math.min(86400000,payload.durationMs),responseBytes:bytes(payload.responseBytes),error:safeError(payload.error)});
+        }
       }else if(event==="learn"){
         learnEvents++;
         const activity=payload.activity??{},tool=code(activity.tool);
-        const rowId="learn-"+(++sequence);remember(rowId,{requestId:rowId,...stamp(),action:"learn",category:"Learn",icon:"🧠",operation:learnLabels[tool]||"Learn activity",project:clean(activity.projectKey??(activity.scope==="project"?activity.scopeKey:null),64),status:"done",ok:null,durationMs:null});
+        const rowId="learn-"+(++sequence);remember(rowId,{requestId:rowId,...stamp(),action:"learn",category:"Learn",icon:"🧠",operation:learnLabels[tool]||"Learn activity",project:clean(activity.projectKey??(activity.scope==="project"?activity.scopeKey:null),64),status:"done",ok:true,durationMs:null});
       }else return false;
       return true;
     },
-    snapshot(){return {calls,errors,active:running.size,learnEvents,activity:[...rows.values()].slice(-MAX_ROWS).map(row=>({...row}))};}
+    snapshot(){prune();const current=now().getTime();return {calls,errors,active:running.size,learnEvents,activity:[...rows.values()].slice(-MAX_ROWS).map(row=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-Date.parse(row.at)):null,hasDetails:details.has(row.requestId)}))};},
+    forgetSession(taskSessionId){
+      for(const [key,row] of rows){if(row.taskSessionId===taskSessionId){details.delete(row.requestId);rows.delete(key);}}
+    },
+    detail(activityId,fileId){
+      prune();
+      const row=[...rows.values()].find(item=>item.requestId===activityId);
+      const detail=row?details.get(activityId):null;
+      if(fileId!==undefined){
+        const file=detail?.files.find(f=>f.fileId===fileId);
+        return {activityId,fileId,...historicalDiff(file?.pair)};
+      }
+      return {activityId,...projectActivityDetails(detail)};
+    }
   };
 }
