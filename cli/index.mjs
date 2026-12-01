@@ -40,7 +40,7 @@ function help() {
   console.log(`Chat Relay
 
 Usage:
-  chat-relay remote [options]   Connect this computer to ChatGPT
+  chat-relay remote [options]   Connect in Lite mode (interactive TUI by default)
   chat-relay demo [options]     Preview the real TUI offline with sample activity
   chat-relay login [options]    Sign in and register this computer
   chat-relay status             Show account and connection status
@@ -58,7 +58,7 @@ Options:
   --agent-id <id>               Stable agent identifier
   --desktop                     Enable Windows desktop screenshot/input access
   --no-desktop                  Disable desktop access (default)
-  --full                        Request the optional Full runtime (requires a supported Mod)
+  --full                        Start Full with its desktop GUI (requires a supported Mod)
   --headless                    Use Full without its desktop companion
   --plain                       Foreground logs (also for Full diagnostics)
   --tui                         Force interactive terminal UI in Lite

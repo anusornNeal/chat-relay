@@ -13,7 +13,10 @@ test("Windows Full GUI replaces the TUI; explicit foreground and headless bypass
   assert.equal(shouldLaunchFullBackground({...full,headless:true},win),false);
   assert.equal(shouldLaunchFullBackground(full,{...win,managed:true}),false);
   assert.equal(shouldLaunchFullBackground(full,{...win,platform:"linux"}),false);
-  assert.equal(shouldLaunchFullBackground({launchArgs:[]},win),false);
+  const lite={launchArgs:["remote"]};
+  assert.equal(shouldLaunchFullBackground(lite,win),false);
+  assert.equal(shouldUseTui(lite,{isTTY:true}),true);
+  assert.equal(shouldUseTui({...full,headless:true},{isTTY:true}),false);
   assert.equal(shouldUseTui({...full,tuiEnabled:true}),false);
 });
 test("detached handoff survives launcher IPC disconnect",async t=>{

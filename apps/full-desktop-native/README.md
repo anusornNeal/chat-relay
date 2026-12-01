@@ -16,7 +16,9 @@ node scripts/full-packaging/pack.mjs --output .workspace/native-candidate --vers
 The binary requires the authenticated Full broker (do not launch it directly
 for production). On Windows double-click `start-chat-relay.vbs` or invoke it
 with `wscript.exe start-chat-relay.vbs`. The default starts
-`npx --yes @anusornneal/chat-relay@latest remote --full`. For a local
+`npx --yes @anusornneal/chat-relay@latest remote --full`. The ordinary
+`npx @anusornneal/chat-relay@latest remote` remains Lite with its interactive
+TUI; `remote --full --headless` starts Full without a GUI. For a local
 unpublished candidate, pass the supported Node executable, actual
 `npx-cli.js` path, and the local npm tarball as three arguments. This launcher
 does not open a separate terminal; it launches Full in its background
