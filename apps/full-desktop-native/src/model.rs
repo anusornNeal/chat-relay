@@ -1889,7 +1889,6 @@ impl App {
         );
         let monitor = &self.snapshot["monitor"];
         w.set_calls(metric(monitor, "calls").into());
-        w.set_active_calls(metric(monitor, "active").into());
         w.set_errors(metric(monitor, "errors").into());
         let mut running = self
             .events()

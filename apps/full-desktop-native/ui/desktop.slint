@@ -140,7 +140,6 @@ export component RelayWindow inherits Window {
     in property <string> heading: "Overview";
     in property <string> selected-row;
     in property <string> calls: "—";
-    in property <string> active-calls: "—";
     in property <string> errors: "—";
     in property <string> agent-name;
     callback overview();
@@ -208,16 +207,6 @@ export component RelayWindow inherits Window {
                     padding: root.editor-open ? 12px : 18px; spacing: 8px;
                     Text { text: root.heading; color: #e9ebf0; font-size: 24px; font-weight: 700; overflow: elide; }
                     Text { text: root.metadata; color: #969ead; font-size: 12px; overflow: elide; }
-                    if root.selected-id == "": HorizontalLayout {
-                        spacing: 14px;
-                        for metric[index] in [root.calls, root.active-calls, root.errors]: Rectangle {
-                            height: 50px; horizontal-stretch: 1;
-                            VerticalLayout { padding-top: 3px; spacing: 2px;
-                                Text { text: ["Calls", "Active", "Errors"][index]; color: #969ead; font-size: 12px; }
-                                Text { text: metric; color: index == 1 && metric != "0" && metric != "—" ? #9bb3ed : index == 2 && metric != "0" && metric != "—" ? #e99ca5 : #e9ebf0; font-size: 22px; font-weight: 700; }
-                            }
-                        }
-                    }
                     if root.tab == 0 && root.running-title != "": Rectangle {
                         height: 32px; background: #1c2330; border-radius: 4px;
                         HorizontalLayout {
@@ -239,10 +228,17 @@ export component RelayWindow inherits Window {
                     if root.notice != "": Text { text: root.notice; color: #dfbb8d; wrap: word-wrap; font-size: 12px; }
                     if root.tab == 0: HorizontalLayout {
                         if root.selected-id == "": Text { text: "Activity"; font-weight: 700; font-size: 14px; color: #e9ebf0; vertical-alignment: center; }
+                        if root.selected-id == "" && root.calls != "—": Text { text: root.calls + (root.calls == "1" ? " call" : " calls"); font-size: 11px; color: #969ead; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
                         if root.activity-y < -8px: SmallButton { label: "Latest"; clicked => { root.activity-y = 0px; } }
                         SmallButton { label: "All"; active: !root.issues-only; clicked => { root.issues-only = false; root.filter-issues(false); } }
-                        SmallButton { label: "Issues"; active: root.issues-only; clicked => { root.issues-only = true; root.filter-issues(true); } }
+                        SmallButton {
+                            private property <bool> has-errors: root.selected-id == "" && root.errors != "—" && root.errors != "0";
+                            label: self.has-errors ? "Issues · " + root.errors : "Issues";
+                            min-width: self.has-errors ? 96px : 56px;
+                            active: root.issues-only;
+                            clicked => { root.issues-only = true; root.filter-issues(true); }
+                        }
                     }
                     if root.tab == 2: HorizontalLayout {
                         ComboBox { model: root.jobs; current-index: root.job-index; enabled: root.jobs.length > 0 && !root.busy; selected(value) => { root.select-job(self.current-index); } }
