@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { configDir } from "../cli/config.mjs";
+import { REMOTE_FULL_OPERATIONS } from "../packages/full-contracts/remote-session.mjs";
 
 export const RECENT_CALL_CAPACITY = 1000;
 const RETENTION_DAYS = 30;
@@ -9,7 +10,9 @@ const DAY_MS = 86400000;
 const MAX_PAGE_BYTES = 48 * 1024;
 const MAX_FILE_BYTES = 1024 * 1024;
 const FLUSH_MS = 30_000;
+const FULL_ACTIONS = new Set(REMOTE_FULL_OPERATIONS);
 const ACTIONS = new Set([
+  ...FULL_ACTIONS,
   "ping", "agent.config", "agent.recentCalls", "agent.usageStats",
   "agent.lifecycle.status", "agent.lifecycle.drain", "agent.lifecycle.resume",
   "agent.lifecycle.restart", "agent.lifecycle.upgrade",
@@ -138,6 +141,11 @@ export class LocalUsageHistory {
 
   record(entry, payload = {}, result = null) {
     const seq = this.nextSeq++;
+    // Count only allowlisted operations from executed Full invocations, not
+    // advertised capabilities, guidance, or arbitrary caller-provided names.
+    if (entry.action === "full.invoke" && payload?.action === "full.invoke" && FULL_ACTIONS.has(payload.operation)) {
+      entry = { ...entry, action: payload.operation };
+    }
     this.ring[(seq - 1) % RECENT_CALL_CAPACITY] = {
       ...entry, seq, action: String(entry.action || "other").slice(0, 100),
       summary: String(entry.summary || "").slice(0, 160),

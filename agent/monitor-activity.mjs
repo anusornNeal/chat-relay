@@ -35,6 +35,7 @@ export function describeFullMonitorActivity(action,input={}){
     case "full.intelligence.symbols":return "Find code symbols";
     case "full.intelligence.dependencies":return "Inspect dependencies";
     case "full.intelligence.impact":return "Review affected code";
+    case "full.coding.prepare":return "Prepare coding context";
     case "full.session.ensure":return "Prepare task session";
     case "full.session.list":return "List task sessions";
     case "full.session.snapshot":return "Read task session";

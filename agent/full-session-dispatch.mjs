@@ -1,5 +1,6 @@
 import {fullUnavailable,FullContractError} from "../packages/full-contracts/index.mjs";
-import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_SESSION_LIFECYCLE_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,REMOTE_FULL_CAPABILITIES,DIAGNOSTICS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS,REMOTE_DESKTOP_OPERATIONS} from "../packages/full-contracts/remote-session.mjs";
+import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_SESSION_LIFECYCLE_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,WORKSPACE_BROKER_OPERATIONS,REMOTE_FULL_CAPABILITIES,DIAGNOSTICS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS,REMOTE_DESKTOP_OPERATIONS,CODING_PREPARE_OPERATION} from "../packages/full-contracts/remote-session.mjs";
+import {prepareCodingTask} from "./full-coding-prepare.mjs";
 import path from "node:path";
 import {performance} from "node:perf_hooks";
 
@@ -96,7 +97,13 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
       // deletion rejects busy tasks and fences new calls for this exact owner.
       leaveTask=enterTask(parsed);
       let response;
-      if(parsed.operation==="full.session.delete"){
+      if(parsed.operation===CODING_PREPARE_OPERATION){
+        require(workspace?.capabilities.includes(CODING_PREPARE_OPERATION),"full_capability_unavailable");
+        require(parsed.input.taskContext.detail===undefined||workspace.capabilities.includes("full.intelligence.task-context.expand"),"full_capability_unavailable");
+        // Compose locally: child dispatches retain their own authority, task
+        // ownership and resource admission. Never replay a failed write.
+        result=await prepareCodingTask(parsed,dispatch);
+      }else if(parsed.operation==="full.session.delete"){
         const owner={accountId:parsed.principal.accountId,agentId:parsed.principal.agentId,taskSessionId:parsed.input.taskSessionId};
         const admission=workspaceBroker?.scheduler?.fullAdmission;
         require(!admission||admission.snapshot({owner}).claims.length===0,"full_session_busy");
@@ -122,7 +129,7 @@ export async function startRemoteFull({bootstrap,agentId,onUnavailable,workspace
         require(workspace,"full_capability_unavailable");
         response=await workspace.dispatch(payload,parsed);
       }else response=await host.request(parsed.operation,payload,{taskSessionId:parsed.input.taskSessionId,timeoutMs:15000});
-      result={ok:true,result:response};
+      if(!result)result={ok:true,result:response};
     }catch(error){result={ok:false,error:typeof error?.code==="string"&&/^full_[a-z0-9_]+$/.test(error.code)?error.code:"full_operation_failed"};}
     finally{pending--;}
     if(parsed&&parsed.operation!=="full.session.delete"){

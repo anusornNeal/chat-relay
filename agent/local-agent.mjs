@@ -686,6 +686,12 @@ function connect() {
         const terminal=observedTerminalResult(action,result);
         if(terminal)activityDetails={...(activityDetails??{files:[],omitted:0}),terminal};
       }
+      if(ownedFull&&message.payload.operation==="full.coding.prepare"&&result?.result?.taskSessionId){
+        monitorActivity?.bindSession(message.requestId,result.result.taskSessionId);
+      }
+      if(ownedFull&&message.payload.operation==="full.session.ensure"&&result?.ok===true&&result.result?.session?.taskSessionId){
+        monitorActivity?.bindSession(message.requestId,result.result.session.taskSessionId);
+      }
       const partialFailure=activityDetails?.files?.some(file=>file.outcome==="failed")||ownedFull&&result?.result?.ok===false;
       emitUi("tool:end", {
         requestId: message.requestId,

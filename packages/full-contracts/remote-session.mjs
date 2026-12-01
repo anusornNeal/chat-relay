@@ -7,6 +7,8 @@ const record=value=>value!==null&&typeof value==="object"&&!Array.isArray(value)
 const require=(condition,code)=>{if(!condition)throw new FullContractError(code);};
 const exact=(value,fields)=>record(value)&&Object.keys(value).every(key=>fields.includes(key));
 const relativePath=relative=>typeof relative==="string"&&relative.length>0&&relative.length<=512&&relative.split("/").every(part=>part.length>0&&part!=="."&&part!==".."&&![".git",".workspace",".relay-workspace-owner.json"].includes(part.toLowerCase())&&!/[\\:\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+// Core-only composition of existing authorized Full operations, not a host operation.
+export const CODING_PREPARE_OPERATION="full.coding.prepare";
 const descriptors={
   "full.session.ensure":{fields:["intent","taskSessionId","idempotencyKey","title","projectKey"],write:true},
   "full.session.list":{fields:["after","limit","monitorSessionIds"]},
@@ -40,6 +42,7 @@ const descriptors={
   "full.diagnostics.export":{fields:["taskSessionId","confirmed"],session:true},
   "full.desktop.windows":{fields:["taskSessionId","limit"],session:true,desktopRead:true},
   "full.desktop.step":{fields:["taskSessionId","idempotencyKey","actions","settleMs"],session:true,write:true,desktopControl:true},
+  [CODING_PREPARE_OPERATION]:{fields:["taskSessionId","idempotencyKey","title","projectKey","repoPath","taskContext"],write:true},
   "full.session.export":{fields:["taskSessionId","confirmed","cursor"],session:true},
   "full.session.delete":{fields:["taskSessionId","confirmed","expectedRevision"],session:true,write:true}
 };
@@ -80,6 +83,21 @@ export function parseRemoteFullRequest(value){
     require(["create","ensure","resume","new-attempt"].includes(input.intent)&&id(input.idempotencyKey),"full_invalid_intent");
     if(["resume","new-attempt"].includes(input.intent))require(id(input.taskSessionId),"full_invalid_session_id");
     if(input.intent==="create")require(!Object.hasOwn(input,"taskSessionId"),"full_invalid_session_id");
+  }
+  if(operation===CODING_PREPARE_OPERATION){
+    const existing=Object.hasOwn(input,"taskSessionId"),creating=Object.hasOwn(input,"idempotencyKey");
+    require(existing!==creating,"full_coding_session_identity_required");
+    if(existing)require(input.title===undefined&&input.projectKey===undefined,"full_invalid_remote_input");
+    else {
+      require(id(input.idempotencyKey)&&input.repoPath!==undefined,"full_invalid_remote_input");
+      require(input.title===undefined||typeof input.title==="string"&&input.title.length<=256&&input.title.isWellFormed(),"full_invalid_remote_input");
+      require(input.projectKey===undefined||typeof input.projectKey==="string"&&input.projectKey.length<=200&&input.projectKey.isWellFormed(),"full_invalid_remote_input");
+    }
+    // Existing sessions may reuse their already verified binding without a path.
+    // Supplying a path permits shared checkout binding only, never provisioning.
+    if(input.repoPath!==undefined)parseRemoteFullRequest({operation:"full.workspace.ensure",input:{taskSessionId:"validation",kind:"git",repoPath:input.repoPath}});
+    require(Object.hasOwn(input,"taskContext"),"full_invalid_task_context");
+    parseRemoteFullRequest({operation:"full.intelligence.refresh",input:{taskSessionId:"validation",taskContext:input.taskContext}});
   }
   if(operation==="full.session.export"){
     require(input.confirmed===true,"full_export_confirmation_required");

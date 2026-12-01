@@ -160,6 +160,13 @@ test("real MCP registration and real local agent over loopback WebSocket, with f
   assert.equal(denied.isError, true);
   assert.equal(denied.payload.error, "permission_denied");
   assert.equal(wireCalls, before, "read-only grant must not send write action");
+  const codingArgs={operation:"full.coding.prepare",input:{idempotencyKey:"coding-test",repoPath:root,taskContext:{consumerId:"fixture",query:"Implement feature"}}};
+  const fullDenied=await call(reader,"full_session",codingArgs,true);
+  assert.equal(fullDenied.payload.error,"permission_denied");
+  assert.equal(wireCalls,before,"read-only grant cannot create a coding session");
+  const unavailable=await call(owner,"full_session",codingArgs,true);
+  assert.equal(unavailable.payload.error,"full_unavailable");
+  assert.equal(wireCalls,before+1,"Lite rejects one Full request without executing legacy effects");
   await assert.rejects(fs.stat(path.join(root, "forbidden.txt")), { code: "ENOENT" });
 
   let invalidRead;

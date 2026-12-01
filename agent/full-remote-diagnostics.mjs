@@ -52,7 +52,7 @@ export async function createRemoteDiagnostics({host,artifact,scheduler}){
   function completed(parsed,response,start,metadata={}){
     if(REMOTE_DIAGNOSTICS_OPERATIONS.includes(parsed.operation)||parsed.operation==="full.session.delete")return;
     const observedStart=performance.now();
-    const taskSessionId=parsed.input.taskSessionId??response.result?.session?.taskSessionId;
+    const taskSessionId=parsed.input.taskSessionId??response.result?.session?.taskSessionId??(parsed.operation==="full.coding.prepare"?response.result?.taskSessionId:undefined);
     if(!taskSessionId)return;
     // A successful host/broker operation authorizes this task. Denied attempts
     // may only enter an already authorized own-task ring, never seed one from

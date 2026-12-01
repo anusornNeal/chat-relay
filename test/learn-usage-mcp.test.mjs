@@ -164,6 +164,8 @@ try {
   assert.ok(waitTool?.inputSchema?.properties?.waitMs, "terminal_read must advertise optional waitMs");
   assert.match(waitTool.description, /Durable Object/);
   assert.ok(prepareTool, "MCP tools/list must expose prepare");
+  assert.deepEqual(prepareTool.inputSchema.properties.codingComplexity.enum,["simple","complex"]);
+  assert.ok(catalog.tools.find(tool=>tool.name==="full_session").inputSchema.properties.operation.enum.includes("full.coding.prepare"));
   assert.ok(reportTool, "MCP tools/list must expose the report for plugin sync");
   assert.ok(reportTool.inputSchema.properties.receiptId);
   assert.ok(reportTool.inputSchema.properties.appliedMemoryIds);
@@ -263,6 +265,14 @@ try {
     assert.equal(empty.usageReceiptId, null);
     assert.match(empty.guidance, /Do not call learn_usage_report/);
     assert.equal(empty.preparedContext.items.length, 0);
+    assert.equal(empty.codingRoute,undefined);
+    const complex=parseTool(await emptyClient.callTool({name:"learn_prepare",arguments:{query:"Implement feature across multiple files",phase:"implement",codingComplexity:"complex",projectKey:"fixture",agentId:"fixture-agent",cwd:"C:/Projects/fixture"}}));
+    assert.equal(complex.usageReceiptId,null);
+    assert.equal(complex.codingRoute.operation,"full.coding.prepare");
+    assert.equal(complex.codingRoute.agentId,"fixture-agent");
+    assert.equal(complex.codingRoute.repoPathHint,"C:/Projects/fixture");
+    const simple=parseTool(await emptyClient.callTool({name:"learn_prepare",arguments:{query:"Implement tiny feature change",phase:"implement",codingComplexity:"simple",projectKey:"fixture",agentId:"fixture-agent"}}));
+    assert.equal(simple.codingRoute,undefined);
   } finally {
     await emptyClient.close();
     await emptyServer.close();
