@@ -158,7 +158,7 @@ async function ready(){
   return ["full.sessions","full.workspace.isolated","full.jobs","full.verification"].every(cap=>current.protocol?.capabilities?.includes(cap))?current:null;
 }
 function cli(){
-  const child=spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
+  const child=spawn(process.execPath,[path.join(repo,"scripts","full-packaging","fixture-remote.mjs"),"remote","--full","--plain"],{
     cwd:repo,env:{...childEnvironment,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},
     stdio:["ignore","pipe","pipe","ipc"],windowsHide:true});
   const row={step,pid:child.pid,stdout:"",stderr:"",dropped:{stdout:0,stderr:0},droppingLine:{stdout:false,stderr:false}};
@@ -259,7 +259,7 @@ try{
   const {privateKey,publicKey}=generateKeyPairSync("ed25519"),payload=Buffer.from(JSON.stringify(manifest));
   await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
   await fs.writeFile(path.join(source,"artifact.tar"),archive);
-  await fs.writeFile(path.join(home,"full-release.json"),JSON.stringify({guiVersion:manifest.version,guiSourceDirectory:source,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})}}));
+  await fs.writeFile(path.join(home,"fixture-release.json"),JSON.stringify({guiVersion:manifest.version,guiSourceDirectory:source,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})}}));
   await fs.writeFile(path.join(allowed,".gitignore"),".workspace/\nqa-*\n");
   await fs.writeFile(path.join(allowed,"fixture.txt"),"before-rel61\n");
   await fs.writeFile(path.join(allowed,"fixture-job.mjs"),[

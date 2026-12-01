@@ -244,7 +244,7 @@ async function logout() {
   return 0;
 }
 
-export async function runCli(argv = process.argv.slice(2)) {
+export async function runCli(argv = process.argv.slice(2), dependencies) {
   const command = (argv[0] || "remote").toLowerCase();
   const { options } = parseOptions(argv.slice(1));
 
@@ -273,7 +273,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (command === "restart") return lifecycleAction("restart");
   if (command === "upgrade") return lifecycleAction("upgrade");
   if (command === "remote") {
-    const remoteCode = (await remote({...options,launchArgs:argv})) || 0;
+    const remoteCode = (await remote({...options,launchArgs:argv},dependencies)) || 0;
     if (remoteCode === AGENT_UPGRADE_EXIT_CODE) {
       const relaunched = launchLatestRemote(options);
       if (!relaunched.ok) {

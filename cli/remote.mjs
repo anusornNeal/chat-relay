@@ -138,13 +138,13 @@ function openDesktopOnChild(child, accountId) {
   });
 }
 
-export async function remote(options = {}) {
+export async function remote(options = {}, {loadReleaseSettings} = {}) {
   const background=createBackgroundHandoff();
   let fullSettings=null, prepareFullLaunch=null, localFullPrincipal=null;
   if (options.full === true) {
     try {
       const full=await import("./full-launch.mjs");
-      fullSettings=await full.readFullReleaseSettings({headless:options.headless===true});
+      fullSettings=await (loadReleaseSettings??full.readFullReleaseSettings)({headless:options.headless===true});
       if(!full.supportedFullNode())throw Object.assign(new Error("Unsupported Node.js"),{code:"full_node_unsupported"});
       prepareFullLaunch=full.prepareFullLaunch;
       localFullPrincipal=full.localFullPrincipal;

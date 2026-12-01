@@ -70,7 +70,7 @@ await fs.mkdir(scratch,{recursive:true});
 const root=await fs.mkdtemp(path.join(scratch,"p-"));
 // An identical fixture-only entry adapter lets parent IPC request the existing
 // SIGTERM lifecycle for Lite as well as Full; production CLI is unchanged.
-const entry=path.join(root,"runner-entry.mjs"),cli=path.join(repo,"bin/chat-relay.js");
+const entry=path.join(root,"runner-entry.mjs"),cli=path.join(repo,"scripts/full-packaging/fixture-remote.mjs");
 await fs.writeFile(entry,"process.argv.splice(1,1,"+JSON.stringify(cli)+");\n"+
   "process.once('disconnect',()=>process.emit('SIGTERM'));\n"+
   "await import("+JSON.stringify(pathToFileURL(cli).href)+");\n");
@@ -224,7 +224,7 @@ try{
     const config={relayUrl:base,user:creds.user,agentId,agentName:"Performance fixture",allowedRoots:allowed,terminalEnabled:true,desktopEnabled:false,credentialStorage:"file"};
     await fs.writeFile(path.join(home,"config.json"),JSON.stringify(config));
     await fs.writeFile(path.join(home,"secrets.json"),JSON.stringify({userToken:creds.userToken,agentToken:creds.agentToken}),{mode:0o600});
-    await fs.writeFile(path.join(home,"full-release.json"),JSON.stringify({headlessVersion:headless.raw.version,sourceDirectory:headless.source,trustedKeys,
+    await fs.writeFile(path.join(home,"fixture-release.json"),JSON.stringify({headlessVersion:headless.raw.version,sourceDirectory:headless.source,trustedKeys,
       ...(gui?{guiVersion:gui.raw.version,guiSourceDirectory:gui.source}:{})}));
     const direct=async payload=>{
       const response=await fetch(base+"/relay?agentId="+agentId,{method:"POST",headers:{authorization:"Bearer "+creds.userToken,"content-type":"application/json"},

@@ -129,7 +129,7 @@ try{
   const payload=Buffer.from(JSON.stringify(raw));
   await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
   await fs.copyFile(path.join(candidate,"artifact.tar"),path.join(source,"artifact.tar"));
-  await fs.writeFile(path.join(home,"full-release.json"),JSON.stringify({headlessVersion:raw.version,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})},sourceDirectory:source}));
+  await fs.writeFile(path.join(home,"fixture-release.json"),JSON.stringify({headlessVersion:raw.version,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})},sourceDirectory:source}));
   const port=await allocatePort(),base="http://127.0.0.1:"+port;
   worker=spawn(process.execPath,[path.join(repo,"node_modules/wrangler/bin/wrangler.js"),"dev","--local","--ip","127.0.0.1","--port",String(port),"--persist-to",path.join(root,"worker"),"--var","AGENT_TOKEN:test-agent","--var","CALLER_TOKEN:test-caller","--var","ADMIN_TOKEN:test-admin","--var","OPENAI_APPS_CHALLENGE:test-openai-apps-challenge"],{cwd:repo,env:childEnv,stdio:["ignore","pipe","pipe"],windowsHide:true});
   for(const stream of [worker.stdout,worker.stderr])stream.on("data",chunk=>{workerLogs=(workerLogs+chunk).slice(-6000);});
@@ -141,7 +141,7 @@ try{
   await fs.writeFile(path.join(home,"config.json"),JSON.stringify(config));
   await fs.writeFile(path.join(home,"secrets.json"),JSON.stringify({userToken:owner,agentToken:creds.agentToken}),{mode:0o600});
   dbFile=path.join(fullStateDirectory(home,config),"sessions.sqlite");
-  const runnerArgs=[path.join(repo,"bin/chat-relay.js"),"remote","--full","--headless","--plain"];
+  const runnerArgs=[path.join(repo,"scripts/full-packaging/fixture-remote.mjs"),"remote","--full","--headless","--plain"];
   const runnerEnv={...childEnv,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"};
   runner=spawn(process.execPath,runnerArgs,{cwd:repo,env:runnerEnv,stdio:["ignore","pipe","pipe","ipc"],windowsHide:true});
   for(const stream of [runner.stdout,runner.stderr])stream.on("data",chunk=>{runnerLogs=(runnerLogs+chunk).slice(-6000);});

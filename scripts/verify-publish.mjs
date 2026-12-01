@@ -42,7 +42,7 @@ for (const file of requiredLocalFiles) {
   }
 }
 
-const forbiddenPrefixes = [".dev.vars", "src/", "test/", ".github/", ".git/"];
+const forbiddenPrefixes = [".dev.vars", "src/", "test/", "scripts/", ".github/", ".git/"];
 for (const file of packedFiles) {
   if (forbiddenPrefixes.some((prefix) => file === prefix || file.startsWith(prefix))) {
     throw new Error(`Forbidden file included in npm package: ${file}`);

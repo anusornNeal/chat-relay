@@ -4,10 +4,8 @@ import {createHash,randomUUID} from "node:crypto";
 import {configDir} from "./config.mjs";
 import {getAgentVersion} from "../agent/protocol.mjs";
 import {prepareFullArtifact} from "./full-prepare.mjs";
-import {regularFile,readBounded} from "./full-release-files.mjs";
-import {releaseSourceUrl} from "./full-release-source.mjs";
-import {officialFullSettings} from "./full-release-official.mjs";
-import {ModError,MAX_MANIFEST_BYTES} from "./mod-manifest.mjs";
+import {regularFile} from "./full-release-files.mjs";
+import {ModError} from "./mod-manifest.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new ModError(code);};
 export function supportedFullNode(version=process.versions.node){
@@ -17,24 +15,8 @@ export function supportedFullNode(version=process.versions.node){
   const atLeast=(m,p)=>minor>m||minor===m&&patch>=p;
   return major===22&&atLeast(23,4)||major===24&&atLeast(22,1)||major===26&&atLeast(12,1)||major>26;
 }
-export async function readFullReleaseSettings({home=configDir(),headless=true}={}){
-  // Explicit local configuration overrides the immutable npm release pin.
-  // No release URL, key or version from relay payloads.
-  let raw;
-  try{raw=JSON.parse((await readBounded(path.join(home,"full-release.json"),MAX_MANIFEST_BYTES)).toString("utf8"));}
-  catch(error){if(error.code==="ENOENT")return officialFullSettings({headless});throw new ModError("full_invalid_release_configuration");}
-  require(raw&&typeof raw==="object"&&!Array.isArray(raw)&&Object.keys(raw).every(k=>["headlessVersion","guiVersion","trustedKeys","sourceDirectory","guiSourceDirectory","sourceUrl","guiSourceUrl"].includes(k)),"full_invalid_release_configuration");
-  const requestedVersion=headless?raw.headlessVersion:raw.guiVersion;
-  require(typeof requestedVersion==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$/.test(requestedVersion)&&requestedVersion.length<=64,"full_invalid_release_configuration");
-  const entries=Object.entries(raw.trustedKeys??{});
-  require(raw.trustedKeys&&typeof raw.trustedKeys==="object"&&!Array.isArray(raw.trustedKeys)&&entries.length>=1&&entries.length<=8&&entries.every(([key,value])=>/^[A-Za-z0-9_-]{1,64}$/.test(key)&&typeof value==="string"&&value.length<=1024&&value.includes("BEGIN PUBLIC KEY")),"full_invalid_release_configuration");
-  for(const value of [raw.sourceDirectory,raw.guiSourceDirectory])require(value===undefined||typeof value==="string"&&path.isAbsolute(value),"full_invalid_release_configuration");
-  for(const url of [raw.sourceUrl,raw.guiSourceUrl])if(url!==undefined)releaseSourceUrl(url);
-  const sourceDirectory=headless?raw.sourceDirectory:raw.guiSourceDirectory??(raw.guiSourceUrl?undefined:raw.sourceDirectory);
-  const sourceUrl=headless?raw.sourceUrl:raw.guiSourceUrl??(raw.guiSourceDirectory?undefined:raw.sourceUrl);
-  require(!(sourceDirectory&&sourceUrl),"full_invalid_release_configuration");
-  return {headless,requestedVersion,trustedKeys:new Map(entries),sourceDirectory,sourceUrl};
-}
+// The public launcher uses only the release-specific pin bundled with Core.
+export {officialFullSettings as readFullReleaseSettings} from "./full-release-official.mjs";
 export function fullStateDirectory(home,{relayUrl,agentId}){
   require(typeof relayUrl==="string"&&typeof agentId==="string"&&/^[a-z0-9_-]{1,64}$/.test(agentId),"full_invalid_host_configuration");
   const normalized=new URL(relayUrl);

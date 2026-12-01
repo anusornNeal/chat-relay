@@ -134,7 +134,7 @@ async function ready(){
   return value;
 }
 async function launch(){
-  runner=spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
+  runner=spawn(process.execPath,[path.join(repo,"scripts","full-packaging","fixture-remote.mjs"),"remote","--full","--plain"],{
     cwd:repo,env:{...childEnvironment,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},
     stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
   const status=await waitFor("verified GUI CLI",ready,60000),tree=await processTreeSnapshot(runner.pid);
@@ -232,7 +232,7 @@ async function reopenCompanion(which){
     assert.equal(which==="legacy"?beforeJob.status:beforeJob.state,"running");
     if(which!=="legacy")assert.equal(beforeJob.liveOwner,true);
   }
-  companionRequest=spawn(process.execPath,[path.join(repo,"bin","chat-relay.js"),"remote","--full","--plain"],{
+  companionRequest=spawn(process.execPath,[path.join(repo,"scripts","full-packaging","fixture-remote.mjs"),"remote","--full","--plain"],{
     cwd:repo,env:{...childEnvironment,CHAT_RELAY_HOME:home,CHAT_RELAY_SECRET_STORE:"file",CHAT_RELAY_USAGE_DISABLED:"1"},
     stdio:["ignore","ignore","ignore","ipc"],windowsHide:true});
   await waitFor("explicit existing-owner GUI reopen",()=>!alive(companionRequest),15000);
@@ -605,7 +605,7 @@ try{
   const {privateKey,publicKey}=generateKeyPairSync("ed25519"),payload=Buffer.from(JSON.stringify(raw));
   await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
   await fs.writeFile(path.join(source,"artifact.tar"),archive);
-  await fs.writeFile(path.join(home,"full-release.json"),JSON.stringify({guiVersion:raw.version,guiSourceDirectory:source,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})}}));
+  await fs.writeFile(path.join(home,"fixture-release.json"),JSON.stringify({guiVersion:raw.version,guiSourceDirectory:source,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})}}));
   await fs.writeFile(path.join(allowed,".gitignore"),".workspace/\n");
   await fs.writeFile(path.join(allowed,"fixture.txt"),"GUI fixture\n");
   await fs.writeFile(path.join(allowed,"demo-job.mjs"),[
