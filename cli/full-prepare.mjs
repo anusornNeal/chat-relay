@@ -42,7 +42,7 @@ export function validatePreparationRequest(value){
     names.add(entry[0]);
   }
   const source=value.source;
-  check(exact(source,["kind"])&&source.kind==="cache-only"||
+  check(exact(source,["kind"])&&["cache-only","official"].includes(source.kind)||
     exact(source,["kind","directory"])&&source.kind==="directory"&&absolute(source.directory)||
     exact(source,["kind","url"])&&source.kind==="url"&&typeof source.url==="string"&&source.url.length<=8192);
   return value;
@@ -84,8 +84,8 @@ function childExecArgv(){
 }
 function requestFor({settings,cacheRoot,coreVersion,schemaVersion}){
   check(settings&&settings.trustedKeys instanceof Map);
-  check(!(settings.sourceDirectory&&settings.sourceUrl));
-  const source=settings.sourceDirectory?{kind:"directory",directory:settings.sourceDirectory}:
+  check(!(settings.sourceDirectory&&settings.sourceUrl)&&!(settings.official&&(settings.sourceDirectory||settings.sourceUrl)));
+  const source=settings.official?{kind:"official"}:settings.sourceDirectory?{kind:"directory",directory:settings.sourceDirectory}:
     settings.sourceUrl?{kind:"url",url:settings.sourceUrl}:{kind:"cache-only"};
   return validatePreparationRequest({kind:"full.prepare",version:1,requestId:randomUUID(),
     target:{cacheRoot,requestedVersion:settings.requestedVersion,coreVersion,

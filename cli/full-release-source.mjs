@@ -15,18 +15,18 @@ async function boundedBytes(response,maximum){
   for await(const chunk of response.body){size+=chunk.byteLength;require(size<=maximum,"full_artifact_too_large");chunks.push(Buffer.from(chunk));}
   return Buffer.concat(chunks,size);
 }
-// Explicit local release configuration only; no request-controlled URLs,
-// credentials, cookies, redirects, package scripts or mutable version aliases.
+// Explicit configured sources never follow redirects. Archive retrieval remains lazy.
 export async function fetchFullRelease(source,signal,fetcher=fetch){
   const base=releaseSourceUrl(source);
+  return fetchReleasePair(name=>new URL(name,base),signal,fetcher);
+}
+export async function fetchReleasePair(assetUrl,signal,fetcher=fetch){
   const options={signal,redirect:"error",credentials:"omit"};
-  const response=await fetcher(new URL("manifest.json",base),options);
+  const response=await fetcher(assetUrl("manifest.json"),options);
   const bytes=await boundedBytes(response,MAX_MANIFEST_BYTES*2);
   let envelope;try{envelope=JSON.parse(bytes.toString("utf8"));}catch{throw new ModError("full_invalid_signed_manifest");}
-  // Delay the archive GET until the resolver has verified the manifest's
-  // signature, exact version, target and schema compatibility.
   async function* artifact(){
-    const response=await fetcher(new URL("artifact.tar",base),options);
+    const response=await fetcher(assetUrl("artifact.tar"),options);
     require(response.ok&&response.body,"full_download_failed");
     const advertised=response.headers.get("content-length");
     require(advertised===null||/^\d+$/.test(advertised)&&Number(advertised)<=MAX_ARTIFACT_BYTES,"full_artifact_too_large");

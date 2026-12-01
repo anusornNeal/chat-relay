@@ -1,6 +1,7 @@
 import {resolveFullMod} from "./mod-loader.mjs";
 import {localRelease} from "./full-release-files.mjs";
 import {fetchFullRelease,releaseSourceUrl} from "./full-release-source.mjs";
+import {fetchOfficialFullRelease} from "./full-release-official.mjs";
 import {REMOTE_FULL_CAPABILITIES} from "../packages/full-contracts/remote-session.mjs";
 import {validatePreparationRequest,validatePreparationResult} from "./full-prepare.mjs";
 
@@ -25,7 +26,8 @@ process.on("message",message=>{
       const result=await resolveFullMod({full:true,...target,trustedKeys:new Map(target.trustedKeys),
         supportedCapabilities:[...REMOTE_FULL_CAPABILITIES],
         ...(source.kind==="directory"?{provider:({signal})=>localRelease(source.directory,signal)}:
-          source.kind==="url"?{provider:({signal})=>fetchFullRelease(source.url,signal)}:{})});
+          source.kind==="url"?{provider:({signal})=>fetchFullRelease(source.url,signal)}:
+          source.kind==="official"?{provider:({signal})=>fetchOfficialFullRelease(target,signal)}:{})});
       response={kind:"full.prepare.result",version:1,requestId:request.requestId,ok:result.ok,
         ...(result.ok?{artifact:{artifactId:result.artifact.artifactId,entrypoint:result.artifact.entrypoint,
           capabilities:[...result.artifact.capabilities]}}:{error:result.reason??"full_unavailable"})};

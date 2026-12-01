@@ -332,3 +332,9 @@ Project aliases are account-scoped mappings stored in the Learning Durable Objec
 
 No new Cloudflare storage, dependencies or additional routine relay round trips
 are needed for these improvements.
+
+## Chat Relay Full (2.0)
+
+Windows x64 with supported Node.js: `npx @anusornneal/chat-relay@latest remote --full` opens the native Slint monitor; add `--headless` for Full without the window. Ordinary `remote` remains Lite and downloads no Full artifact. The published Core carries a release-specific Ed25519 public key; the exact-version signed GUI/headless archive is downloaded lazily from the matching GitHub Release, verified and cached locally. This release does not claim OS code signing or Full public support on other targets.
+
+Existing explicit `full-release.json` settings override the public default. To migrate from a local development candidate, stop the agent gracefully, back up only that settings file and move it aside, then launch 2.0. Keep existing login and session data. To roll back, restore the settings file and launch the exact previous Core version. An incompatible or unavailable Full artifact never silently starts Lite.

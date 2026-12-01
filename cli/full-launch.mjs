@@ -6,6 +6,7 @@ import {getAgentVersion} from "../agent/protocol.mjs";
 import {prepareFullArtifact} from "./full-prepare.mjs";
 import {regularFile,readBounded} from "./full-release-files.mjs";
 import {releaseSourceUrl} from "./full-release-source.mjs";
+import {officialFullSettings} from "./full-release-official.mjs";
 import {ModError,MAX_MANIFEST_BYTES} from "./mod-manifest.mjs";
 
 const require=(ok,code)=>{if(!ok)throw new ModError(code);};
@@ -17,11 +18,11 @@ export function supportedFullNode(version=process.versions.node){
   return major===22&&atLeast(23,4)||major===24&&atLeast(22,1)||major===26&&atLeast(12,1)||major>26;
 }
 export async function readFullReleaseSettings({home=configDir(),headless=true}={}){
-  // Local explicit trust only. No release URL, key or version from relay
-  // payloads, and no attempt to contact a server before configuration.
+  // Explicit local configuration overrides the immutable npm release pin.
+  // No release URL, key or version from relay payloads.
   let raw;
   try{raw=JSON.parse((await readBounded(path.join(home,"full-release.json"),MAX_MANIFEST_BYTES)).toString("utf8"));}
-  catch(error){throw new ModError(error.code==="ENOENT"?"full_release_unconfigured":"full_invalid_release_configuration");}
+  catch(error){if(error.code==="ENOENT")return officialFullSettings({headless});throw new ModError("full_invalid_release_configuration");}
   require(raw&&typeof raw==="object"&&!Array.isArray(raw)&&Object.keys(raw).every(k=>["headlessVersion","guiVersion","trustedKeys","sourceDirectory","guiSourceDirectory","sourceUrl","guiSourceUrl"].includes(k)),"full_invalid_release_configuration");
   const requestedVersion=headless?raw.headlessVersion:raw.guiVersion;
   require(typeof requestedVersion==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$/.test(requestedVersion)&&requestedVersion.length<=64,"full_invalid_release_configuration");

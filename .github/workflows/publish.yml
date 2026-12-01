@@ -7,32 +7,89 @@ on:
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
-
+  full-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SLINT_STYLE: fluent
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - name: Validate version and target
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          test "v$version" = "$GITHUB_REF_NAME"
+          node -e 'if(process.platform!=="win32"||process.arch!=="x64")process.exit(1)'
+      - name: Build and test Slint
+        run: |
+          cargo build --locked --release --manifest-path apps/full-desktop-native/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release --manifest-path apps/full-desktop-native/Cargo.toml
+          exit $LASTEXITCODE
+      - name: Build and verify Full archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          node --test test/full-distribution/*.test.mjs test/full-packaging/*.test.mjs test/full-desktop/*.test.mjs test/full-integration/launch-authority.test.mjs
+          node scripts/full-packaging/pack.mjs --output .workspace/release-candidates --version "$version" --mode headless
+          node scripts/full-packaging/pack.mjs --output .workspace/release-candidates --version "$version" --mode gui --binary apps/full-desktop-native/target/release/chat-relay-full-desktop.exe --guiRenderer slint-skia-software
+          for dir in .workspace/release-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-windows-candidates
+          path: .workspace/release-candidates/
+          if-no-files-found: error
+  publish:
+    needs: full-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.1'
           registry-url: https://registry.npmjs.org
           cache: npm
-
       - run: npm ci
-
-      - name: Validate tag version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Validate tag and package
         shell: bash
         run: |
-          package_version=$(node -p "require('./package.json').version")
-          test "v$package_version" = "${GITHUB_REF_NAME}"
-
-      - name: Verify package
-        run: npm run verify:publish
-
+          test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+          npm run verify:publish
+      - uses: actions/download-artifact@v4
+        with:
+          name: full-windows-candidates
+          path: .workspace/release-candidates
+      - name: Publish signed Full artifacts before npm Core
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never overwrite public assets: retry a failed npm publication using the
+          # same release key and artifacts, not a newly generated identity.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            mkdir -p .workspace/release-assets
+            gh release download "$GITHUB_REF_NAME" --dir .workspace/release-assets --pattern 'full-*' --pattern 'public-pin.json'
+          else
+            node scripts/full-packaging/official-release.mjs sign .workspace/release-candidates .workspace/release-assets
+            gh release create "$GITHUB_REF_NAME" .workspace/release-assets/* --verify-tag --title "Chat Relay $GITHUB_REF_NAME" --notes "Full GUI and headless: Windows x64. Lite remains available on supported Node.js platforms. Native binaries are release-manifest signed; OS code signing is not claimed."
+          fi
+          node scripts/full-packaging/official-release.mjs verify .workspace/release-assets
       - name: Publish
         run: npm publish --access public

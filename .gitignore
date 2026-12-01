@@ -11,3 +11,6 @@ wrangler.selfhost.jsonc
 .workspace/
 # Preserve existing legacy directories; do not create new artifacts here.
 workspace/
+
+# Generated public release trust pin (npm publish workflow only)
+cli/full-release-default.json
