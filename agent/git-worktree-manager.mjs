@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 const execFileAsync = promisify(execFile);
 const GIT_MAX_BUFFER = 256 * 1024;
 const DEFAULT_PROTECTED_BRANCHES = new Set(["main", "master", "develop"]);
+const workspaceError = code => Object.assign(new Error(code), {code});
 
 function within(root, target) {
   const relative = path.relative(root, target);
@@ -149,14 +150,37 @@ export class GitWorktreeManager {
     return {...target,primaryRootRef:root,baseCommit};
   }
 
-  async planShared(repoPath,{mode,sharedPath}={}){
-    if(!["main","shared"].includes(mode))throw new Error("full_explicit_workspace_required");
+  #assertSharedTarget(root,selected,{expectedBranch,expectedHead}={}){
+    if(!selected||selected.bare||selected.detached||!selected.branch)
+      throw workspaceError("full_shared_worktree_not_registered");
+    const managed=path.join(root,".workspace","worktrees");
+    const relative=path.relative(managed,selected.path);
+    // The deterministic namespace belongs exclusively to Full's isolated
+    // provider, even if an external Git operation renamed its branch.
+    const ownedPath=within(managed,selected.path)&&/^full-ws-[a-f0-9]{32}$/i.test(relative.split(path.sep)[0]);
+    if(ownedPath||/^relay-full\//i.test(selected.branch))
+      throw workspaceError("full_workspace_requires_owner");
+    if(expectedBranch!==undefined&&selected.branch!==expectedBranch)
+      throw workspaceError("full_workspace_branch_mismatch");
+    if(!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(selected.head||"")||
+       expectedHead!==undefined&&selected.head!==expectedHead)
+      throw workspaceError("full_workspace_head_mismatch");
+  }
+
+  async planShared(repoPath,{mode,sharedPath,expectedBranch,expectedHead}={}){
+    if(!["main","shared"].includes(mode))throw workspaceError("full_explicit_workspace_required");
     const {root,entries,first}=await this.#primary(repoPath);
-    const requested=mode==="shared"?await this.#resolveAllowedExisting(sharedPath):null;
-    const selected=mode==="main"?first:entries.find(x=>requested&&comparablePath(x.path,this.platform)===comparablePath(requested,this.platform));
-    if(!selected||selected.bare||selected.detached||!selected.branch)throw new Error("full_shared_worktree_not_registered");
-    if(selected.branch.startsWith("relay-full/"))throw new Error("full_workspace_requires_owner");
+    if(mode==="main"&&comparablePath(repoPath,this.platform)!==comparablePath(root,this.platform))
+      throw workspaceError("full_workspace_main_path_mismatch");
+    const target=mode==="main"?repoPath:sharedPath;
+    const requested=await this.#resolveAllowedExisting(target);
+    if(comparablePath(target,this.platform)!==comparablePath(requested,this.platform))
+      throw workspaceError("full_workspace_path_alias");
+    const selected=mode==="main"?first:entries.find(x=>comparablePath(x.path,this.platform)===comparablePath(requested,this.platform));
+    this.#assertSharedTarget(root,selected,{expectedBranch,expectedHead});
     const rootRef=await this.#resolveAllowedExisting(selected.path);
+    if(comparablePath(rootRef,this.platform)!==comparablePath(requested,this.platform))
+      throw workspaceError("full_workspace_path_alias");
     return {rootRef,primaryRootRef:root,branch:selected.branch,baseCommit:selected.head,baselineStatusFingerprint:await this.#status(rootRef)};
   }
 
@@ -223,13 +247,18 @@ export class GitWorktreeManager {
     return this.provisionOwned(binding);
   }
 
-  async inspectShared(binding){
+  async inspectShared(binding,{expectedBranch,expectedHead}={}){
     const {root,entries}=await this.#primary(binding.primaryRootRef);
-    if(comparablePath(root,this.platform)!==comparablePath(binding.primaryRootRef,this.platform))throw new Error("full_shared_workspace_changed");
+    if(comparablePath(root,this.platform)!==comparablePath(binding.primaryRootRef,this.platform))throw workspaceError("full_shared_workspace_changed");
     const selected=entries.find(x=>comparablePath(x.path,this.platform)===comparablePath(binding.rootRef,this.platform));
-    if(!selected||selected.detached||selected.branch!==binding.branch||selected.branch.startsWith("relay-full/"))
-      throw new Error("full_shared_workspace_changed");
-    await this.#resolveAllowedExisting(selected.path);
+    if(!selected||selected.detached||selected.branch!==binding.branch)
+      throw workspaceError("full_shared_workspace_changed");
+    // Pending bindings must still match the observed HEAD at admission.
+    // Ready bindings may advance normally via commits in the same checkout.
+    this.#assertSharedTarget(root,selected,{expectedBranch,expectedHead:expectedHead??(binding.state==="ready"?undefined:binding.baseCommit)});
+    const canonical=await this.#resolveAllowedExisting(selected.path);
+    if(comparablePath(canonical,this.platform)!==comparablePath(binding.rootRef,this.platform))
+      throw workspaceError("full_workspace_path_alias");
     return {state:"ready",rootRef:binding.rootRef,branch:selected.branch,attribution:"workspace-wide",baselineStatusFingerprint:binding.baselineStatusFingerprint};
   }
 

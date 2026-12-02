@@ -136,7 +136,7 @@ Example MCP tool arguments (replace the agent ID, path and requirements with the
 }
 ```
 
-The Worker reuses a reliable authenticated conversation identity when no explicit task identity is supplied. Otherwise provide a stable `idempotencyKey` to create/reuse a task or an existing `taskSessionId` to resume it. Omit `repoPath` only when reusing an explicitly identified ready workspace. The operation requires read/write access; allowed roots and existing binding checks still apply.
+The Worker reuses a reliable authenticated conversation identity when no explicit task identity is supplied. Otherwise provide a stable `idempotencyKey` to create/reuse a task or an existing `taskSessionId` to resume it. Omit `repoPath` only when reusing an explicitly identified ready workspace. The operation requires read/write access; allowed roots and existing binding checks still apply. Supply the absolute path of the exact registered checkout (including user-created worktrees under `.workspace/worktrees`). Optional `expectedBranch` and `expectedHead` (full commit hash) reject mismatches before binding or indexing. Full-owned isolated worktrees remain reserved for their owning task. If a session is bound to the wrong checkout, create a fresh task session rather than silently rebinding it.
 
 After preparation, reuse the returned session ID:
 

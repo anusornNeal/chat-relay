@@ -84,13 +84,11 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
     }:{}),
     async planShared(repoPath,options){
       require(path.isAbsolute(repoPath)&&(!options.sharedPath||path.isAbsolute(options.sharedPath)),"full_invalid_resource_path");
-      const binding=await git.planShared(repoPath,options);
-      // Managed isolated worktrees can only be resumed by their owning task.
-      const managed=path.join(binding.primaryRootRef,".workspace","worktrees");
-      require(!within(managed,binding.rootRef),"full_workspace_mode_conflict");
-      return validatePlan(binding);
+      // Git validates the registered target and reserves Full-owned names,
+      // rather than treating every user-created worktree as Full-owned.
+      return validatePlan(await git.planShared(repoPath,options));
     },
-    inspectShared:binding=>git.inspectShared(binding)
+    inspectShared:(binding,options)=>git.inspectShared(binding,options)
   };
   async function snapshotFor(invocation,parsed){
     const view=await host.request(parsed.operation==="full.workspace.edit"?EDIT_BROKER_OPERATION:"full.internal.workspace.snapshot",{invocation},{taskSessionId:parsed.input.taskSessionId,timeoutMs:10000});

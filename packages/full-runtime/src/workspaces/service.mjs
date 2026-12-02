@@ -69,7 +69,11 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
     owner:{accountId:principal.accountId,agentId:principal.agentId,taskSessionId},ownerEpoch,attemptId,claims,priority:"task",dependenciesReady:true
   },work);
 
-  async function ensure({principal,taskSessionId,attemptId,kind,mode,repoPath,baseRef,sharedPath}){
+  async function ensure({principal,taskSessionId,attemptId,kind,mode,repoPath,baseRef,sharedPath,expectedBranch,expectedHead}){
+    const expected={expectedBranch,expectedHead};
+    if((kind===undefined||kind==="git")&&repoPath!==undefined&&mode===undefined){
+      mode="shared";sharedPath=sharedPath??repoPath;
+    }
     const initial=await snapshot(principal,taskSessionId);
     const workspaceId=workspaceIdFor(principal,taskSessionId);
     if(initial.workspace){
@@ -79,13 +83,14 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
         if(initial.workspace.workspaceKind!=="git"||!git)throw err("full_workspace_intent_mismatch");
         const supplied=initial.workspace.mode==="isolated"
           ?await git.planOwned(repoPath,{workspaceId,baseRef:baseRef??initial.workspace.baseCommit})
-          :await git.planShared(repoPath,{mode:initial.workspace.mode,sharedPath:initial.workspace.rootRef});
+          :await git.planShared(repoPath,{mode:initial.workspace.mode,sharedPath:sharedPath??initial.workspace.rootRef,...expected});
         if(!samePath(supplied.primaryRootRef,initial.workspace.primaryRootRef)||
+            !samePath(supplied.rootRef,initial.workspace.rootRef)||supplied.branch!==initial.workspace.branch||
             (initial.workspace.mode==="isolated"&&supplied.baseCommit!==initial.workspace.baseCommit))
           throw err("full_workspace_intent_mismatch");
       }
       if(sharedPath!==undefined&&!samePath(sharedPath,initial.workspace.rootRef))throw err("full_workspace_intent_mismatch");
-      return resume({principal,taskSessionId,attemptId});
+      return resume({principal,taskSessionId,attemptId,...expected});
     }
     kind=kind??"git";
     let binding;
@@ -93,7 +98,7 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
       if(mode===undefined){mode="shared";sharedPath=sharedPath??repoPath;}
       if(!["isolated","shared","main"].includes(mode))throw err("full_invalid_workspace_mode");
       if(!git)throw err("full_git_provider_required");
-      const plan=mode==="isolated"?await git.planOwned(repoPath,{workspaceId,baseRef}):await git.planShared(repoPath,{mode,sharedPath});
+      const plan=mode==="isolated"?await git.planOwned(repoPath,{workspaceId,baseRef}):await git.planShared(repoPath,{mode,sharedPath,...expected});
       binding={workspaceId,taskSessionId,mode,workspaceKind:"git",state:"pending",...plan};
     }else if(kind==="artifact"){
       if(mode!==undefined&&mode!=="isolated")throw err("full_invalid_workspace_mode");
@@ -111,25 +116,27 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
       if(current.workspace){
         if(current.workspace.mode!==binding.mode||current.workspace.workspaceKind!==binding.workspaceKind||
           (binding.rootRef&&!samePath(current.workspace.rootRef,binding.rootRef))||
-          (binding.mode==="isolated"&&binding.workspaceKind==="git"&&(current.workspace.baseCommit!==binding.baseCommit||current.workspace.branch!==binding.branch)))throw err("full_workspace_intent_mismatch");
-        return provision(principal,taskSessionId,current);
+          (binding.workspaceKind==="git"&&current.workspace.branch!==binding.branch)||
+          (binding.mode==="isolated"&&binding.workspaceKind==="git"&&current.workspace.baseCommit!==binding.baseCommit))throw err("full_workspace_intent_mismatch");
+        return provision(principal,taskSessionId,current,expected);
       }
       if(binding.mode==="isolated"&&kind==="git")await git.assertOwnedFresh(binding);
       if(kind==="artifact")await artifacts.assertFresh(binding);
+      if(kind==="git"&&binding.mode!=="isolated")await git.inspectShared(binding,expected);
       const saved=await persist(principal,taskSessionId,current.session.revision,binding);
       // Do not start side effects until the exact intent is acknowledged.
       if(saved.acknowledged!==true)throw err("full_workspace_intent_unsaved");
-      return provision(principal,taskSessionId,await snapshot(principal,taskSessionId));
+      return provision(principal,taskSessionId,await snapshot(principal,taskSessionId),expected);
     });
   }
 
-  async function provision(principal,taskSessionId,view){
+  async function provision(principal,taskSessionId,view,expected){
     const binding=view.workspace;
     if(!binding)throw err("full_workspace_intent_required");
     if(binding.mode==="none")return {binding,attribution:scope(binding)};
     let result;
     try{
-      if(binding.workspaceKind==="git")result=binding.mode==="isolated"?await git.provisionOwned(binding):await git.inspectShared(binding);
+      if(binding.workspaceKind==="git")result=binding.mode==="isolated"?await git.provisionOwned(binding):await git.inspectShared(binding,expected);
       else if(binding.workspaceKind==="artifact")result=await artifacts.provision(binding);
       else throw err("full_invalid_workspace_kind");
     }catch(error){
@@ -147,14 +154,14 @@ export function createWorkspaceService({store,git,artifacts,admit,admitMaintenan
     return {binding:{...binding,state:"ready"},attribution:scope(binding),resumed:result.resumed===true};
   }
 
-  async function resume({principal,taskSessionId,attemptId}){
+  async function resume({principal,taskSessionId,attemptId,expectedBranch,expectedHead}){
     const initial=await snapshot(principal,taskSessionId),binding=initial.workspace;
     if(!binding)throw err("full_workspace_intent_required");
     const claims=await claimsFor(binding);
     return withAdmission(principal,taskSessionId,attemptId,claims,async()=>{
       const current=await snapshot(principal,taskSessionId);
       if(current.workspace?.workspaceId!==binding.workspaceId)throw err("full_workspace_intent_mismatch");
-      return provision(principal,taskSessionId,current);
+      return provision(principal,taskSessionId,current,{expectedBranch,expectedHead});
     });
   }
 

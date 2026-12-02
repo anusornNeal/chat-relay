@@ -32,7 +32,7 @@ async function fixture(t,{batch=true,focus=batch,expand=focus}={}){
   const runFull=scheduler.runFull.bind(scheduler),inspectShared=manager.inspectShared.bind(manager);
   scheduler.runFull=(action,work,options)=>{admissions++;return runFull(action,(...args)=>{if(revokeAtAdmission){allowed=[];revokeAtAdmission=false;}return work(...args);},options);};
   manager.inspectShared=async(...args)=>{inspections++;return inspectShared(...args);};
-  const capabilities=["full.host","full.sessions","full.workspace.readonly","full.intelligence",...(batch?["full.intelligence.batch"]:[]),...(focus?["full.intelligence.task-context","full.workspace.read-batch",...(expand?["full.intelligence.task-context.expand"]:[])]:[])];
+  const capabilities=["full.host","full.sessions","full.workspace.readonly","full.workspace.edit","full.intelligence",...(batch?["full.intelligence.batch"]:[]),...(focus?["full.intelligence.task-context","full.workspace.read-batch",...(expand?["full.intelligence.task-context.expand"]:[])]:[])];
   const artifact={artifactId:"c".repeat(64),executablePath:fileURLToPath(new URL("../../packages/full-runtime/src/host/bootstrap.mjs",import.meta.url)),capabilities};
   runtime=await startRemoteFull({agentId,bootstrap:{headless:true,artifact,sessionDirectory:path.join(root,"state"),coreRunnerId:randomUUID()},
     workspaceBroker:{git:manager,roots:()=>allowed,scheduler,files,terminalEnabled:false}});
@@ -211,6 +211,41 @@ test("one-shot coding preparation reuses automatic session and shared checkout; 
  assert.equal(git(f.repo,"worktree","list","--porcelain"),beforeWorktrees);
  assert.equal(f.scheduler.snapshot().fullResources.active,0);
 });
+test("Full binds and edits the exact registered user worktree, never main or a reserved checkout",{timeout:30000},async t=>{
+ const f=await fixture(t),shared=path.join(f.repo,".workspace","worktrees","benchmark");
+ await fs.mkdir(path.dirname(shared),{recursive:true});
+ git(f.repo,"worktree","add","-b","benchmark",shared);
+ const head=git(shared,"rev-parse","HEAD");
+ await fs.writeFile(path.join(shared,"source.ts"),"export function value0(){ return 42; }\n");
+ const context={consumerId:"benchmark",query:"value0",phase:"implement",requirements:["Use the benchmark checkout"]};
+ const newSession=async key=>(await f.call("full.session.ensure",{intent:"create",idempotencyKey:key})).session.taskSessionId;
+ const id=await newSession("benchmark"),bind={taskSessionId:id,kind:"git",repoPath:shared};
+ const before=git(f.repo,"worktree","list","--porcelain");
+ assert.equal((await f.request("full.workspace.ensure",{...bind,mode:"main"})).error,"full_workspace_main_path_mismatch");
+ assert.equal((await f.request("full.workspace.ensure",{...bind,expectedBranch:"wrong"})).error,"full_workspace_branch_mismatch");
+ assert.equal((await f.request("full.workspace.ensure",{...bind,expectedHead:"0".repeat(40)})).error,"full_workspace_head_mismatch");
+ assert.equal((await f.call("full.session.snapshot",{taskSessionId:id})).workspace,null);
+ const prepared=await f.call("full.coding.prepare",{taskSessionId:id,repoPath:shared,expectedBranch:"benchmark",expectedHead:head,taskContext:context});
+ assert.equal(prepared.state,"prepared");assert.equal(prepared.workspace.mode,"shared");
+ assert.equal(prepared.workspace.branch,"benchmark");assert.equal(prepared.workspace.baseCommit,head);
+ const read=await f.call("full.workspace.read",{taskSessionId:id,relativePath:"source.ts"});
+ assert.match(read.content,/return 42/);
+ const write=await f.call("full.workspace.edit",{taskSessionId:id,operations:[{op:"edit",relativePath:"source.ts",edits:[{oldText:"return 42",newText:"return 43"}]}]});
+ assert.equal(write.succeeded,1);
+ assert.match(await fs.readFile(path.join(shared,"source.ts"),"utf8"),/return 43/);
+ assert.equal(await fs.readFile(path.join(f.repo,"source.ts"),"utf8"),source);
+ assert.equal(git(f.repo,"worktree","list","--porcelain"),before);
+ assert.equal((await f.request("full.workspace.ensure",{...bind,repoPath:f.repo})).ok,false);
+ const reserved=path.join(path.dirname(shared),"full-ws-"+"a".repeat(32));
+ git(f.repo,"worktree","add","-b","renamed-owner",reserved);
+ const reservedId=await newSession("reserved");
+ assert.equal((await f.request("full.workspace.ensure",{taskSessionId:reservedId,kind:"git",repoPath:reserved})).error,"full_workspace_requires_owner");
+ const ownedBranch=path.join(path.dirname(shared),"moved-owner");
+ git(f.repo,"worktree","add","-b","relay-full/ws-"+"b".repeat(32),ownedBranch);
+ assert.equal((await f.request("full.workspace.ensure",{taskSessionId:reservedId,kind:"git",repoPath:ownedBranch})).error,"full_workspace_requires_owner");
+ assert.equal((await f.call("full.session.snapshot",{taskSessionId:reservedId})).workspace,null);
+});
+
 test("older providers reject focused retrieval before workspace admission", {timeout:30000}, async t=>{
  const old=await fixture(t,{batch:true,focus:false}),before=old.admissions;
  assert.equal(old.runtime.capabilities.includes("full.intelligence.task-context"),false);

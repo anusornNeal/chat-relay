@@ -23,7 +23,8 @@ export async function prepareCodingTask({input,principal},dispatch){
     completed.push("session");
   }
   if(input.repoPath!==undefined){
-    const result=await call("full.workspace.ensure",{taskSessionId,kind:"git",repoPath:input.repoPath});
+    const result=await call("full.workspace.ensure",{taskSessionId,kind:"git",repoPath:input.repoPath,
+      ...(input.expectedBranch===undefined?{}:{expectedBranch:input.expectedBranch}),...(input.expectedHead===undefined?{}:{expectedHead:input.expectedHead})});
     if(!result.ok||result.result?.binding?.state!=="ready")
       return blocked("workspace",result.error??"full_workspace_not_ready");
     workspace=result.result.binding;

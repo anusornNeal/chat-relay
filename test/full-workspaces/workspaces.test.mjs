@@ -119,7 +119,7 @@ test("path escape and ambiguous pre-existing artifact fail without adoption",asy
 
 test("default Git binding reuses the exact existing worktree for multiple sessions",async t=>{
   const f=await fixture(t),s=f.service(),one=f.make(),two=f.make(),three=f.make();
-  const shared=path.join(f.repo,".workspace","shared-existing");
+  const shared=path.join(f.repo,".workspace","worktrees","shared-existing");
   await fs.mkdir(path.dirname(shared),{recursive:true});git(f.repo,"worktree","add","-b","shared-existing",shared);
   const before=git(f.repo,"worktree","list","--porcelain");
   const a=await s.ensure({principal,taskSessionId:one,attemptId:"one",kind:"git",repoPath:f.repo});
@@ -128,5 +128,11 @@ test("default Git binding reuses the exact existing worktree for multiple sessio
   assert.equal(a.binding.mode,"shared");assert.equal(b.binding.mode,"shared");
   assert.equal(a.binding.rootRef,b.binding.rootRef);
   assert.equal(c.binding.rootRef,await fs.realpath(shared));
-  assert.equal(git(f.repo,"worktree","list","--porcelain"),before);
+  await assert.rejects(s.ensure({principal,taskSessionId:three,attemptId:"wrong",kind:"git",repoPath:f.repo}),/full_workspace_intent_mismatch/);
+  const head=git(shared,"rev-parse","HEAD");
+  await fs.writeFile(path.join(shared,"tracked.txt"),"new");
+  git(shared,"add","tracked.txt");git(shared,"commit","-m","advance");
+  await assert.rejects(s.ensure({principal,taskSessionId:three,attemptId:"stale",kind:"git",repoPath:shared,expectedHead:head}),/full_workspace_head_mismatch/);
+  assert.equal((await s.resume({principal,taskSessionId:three,attemptId:"resume"})).binding.rootRef,c.binding.rootRef);
+  assert.equal(git(f.repo,"worktree","list","--porcelain").replace(/HEAD [a-f0-9]+/g,"HEAD"),before.replace(/HEAD [a-f0-9]+/g,"HEAD"));
 });

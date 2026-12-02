@@ -19,7 +19,7 @@ const descriptors={
   "full.task.phase":{fields:["taskSessionId","expectedRevision","phase"],session:true,write:true},
   "full.task.narrative":{fields:["taskSessionId","expectedRevision","stepId","state","note"],session:true,write:true},
   "full.task.status":{fields:["taskSessionId","expectedRevision","status"],session:true,write:true},
-  "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath","baseRef","artifactRoot"],session:true,write:true},
+  "full.workspace.ensure":{fields:["taskSessionId","kind","mode","repoPath","sharedPath","baseRef","artifactRoot","expectedBranch","expectedHead"],session:true,write:true},
   "full.workspace.read":{fields:["taskSessionId","relativePath","relativePaths"],session:true},
   "full.workspace.edit":{fields:["taskSessionId","operations"],session:true,write:true},
   "full.intelligence.refresh":{fields:["taskSessionId","queries","readPaths","taskContext"],session:true,write:true},
@@ -42,7 +42,7 @@ const descriptors={
   "full.diagnostics.export":{fields:["taskSessionId","confirmed"],session:true},
   "full.desktop.windows":{fields:["taskSessionId","limit"],session:true,desktopRead:true},
   "full.desktop.step":{fields:["taskSessionId","idempotencyKey","actions","settleMs"],session:true,write:true,desktopControl:true},
-  [CODING_PREPARE_OPERATION]:{fields:["taskSessionId","idempotencyKey","title","projectKey","repoPath","taskContext"],write:true},
+  [CODING_PREPARE_OPERATION]:{fields:["taskSessionId","idempotencyKey","title","projectKey","repoPath","taskContext","expectedBranch","expectedHead"],write:true},
   "full.session.export":{fields:["taskSessionId","confirmed","cursor"],session:true},
   "full.session.delete":{fields:["taskSessionId","confirmed","expectedRevision"],session:true,write:true}
 };
@@ -95,7 +95,9 @@ export function parseRemoteFullRequest(value){
     }
     // Existing sessions may reuse their already verified binding without a path.
     // Supplying a path permits shared checkout binding only, never provisioning.
-    if(input.repoPath!==undefined)parseRemoteFullRequest({operation:"full.workspace.ensure",input:{taskSessionId:"validation",kind:"git",repoPath:input.repoPath}});
+    require(input.repoPath!==undefined||input.expectedBranch===undefined&&input.expectedHead===undefined,"full_invalid_remote_input");
+    if(input.repoPath!==undefined)parseRemoteFullRequest({operation:"full.workspace.ensure",input:{taskSessionId:"validation",kind:"git",repoPath:input.repoPath,
+      ...(input.expectedBranch===undefined?{}:{expectedBranch:input.expectedBranch}),...(input.expectedHead===undefined?{}:{expectedHead:input.expectedHead})}});
     require(Object.hasOwn(input,"taskContext"),"full_invalid_task_context");
     parseRemoteFullRequest({operation:"full.intelligence.refresh",input:{taskSessionId:"validation",taskContext:input.taskContext}});
   }
@@ -113,6 +115,11 @@ export function parseRemoteFullRequest(value){
     require(["git","artifact","research","desktop","read-only"].includes(input.kind),"full_invalid_workspace_kind");
     const has=key=>Object.hasOwn(input,key);
     const boundedPath=value=>typeof value==="string"&&value.length>0&&value.length<=512&&!/[\u0000-\u001f]/.test(value);
+    if(has("expectedBranch")||has("expectedHead")){
+      require(input.kind==="git"&&input.mode!=="isolated","full_invalid_workspace_mode");
+      require(!has("expectedBranch")||typeof input.expectedBranch==="string"&&input.expectedBranch.length>0&&input.expectedBranch.length<=256&&!/[\u0000-\u001f]/.test(input.expectedBranch),"full_invalid_workspace_branch");
+      require(!has("expectedHead")||typeof input.expectedHead==="string"&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.expectedHead),"full_invalid_workspace_base");
+    }
     if(input.kind==="git"){
       require(!has("artifactRoot"),"full_invalid_workspace_mode");
       if(input.mode===undefined){input.mode="shared";input.sharedPath=input.sharedPath??input.repoPath;}
