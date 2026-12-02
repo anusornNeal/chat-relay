@@ -1,6 +1,6 @@
 # Chat Relay
 
-Remote MCP relay that lets ChatGPT work with your local computer through a Cloudflare-hosted relay. Use Lite for fast, general-purpose remote tools or [Full](#lite-or-full) for task-aware coding, managed execution, and a native activity monitor.
+Remote MCP relay that lets ChatGPT work with your local computer through a Cloudflare-hosted relay. Use Lite for fast, general-purpose remote tools or [Full](#lite-or-full) for the same Core tools with a native activity monitor, automatic sessions, and optional durable jobs.
 
 **Dashboard:** https://chat-relay.anusorn-hank.workers.dev/
 
@@ -10,7 +10,7 @@ Remote MCP relay that lets ChatGPT work with your local computer through a Cloud
 
 **Shared Learn Groups:** See [group setup, roles, approval flow and resource limits](docs/shared-learn.md).
 
-**Release:** [v2.2.0](https://github.com/anusornNeal/chat-relay/releases/tag/v2.2.0) introduces Adaptive Full Routing. Official Full GUI and headless builds are available for Windows x64; Lite remains the default. Linux desktop control is not implemented.
+**Release:** [v2.3.0](https://github.com/anusornNeal/chat-relay/releases/tag/v2.3.0) introduces Core-first Full. Official Full GUI and headless builds target Windows x64; Lite remains the default. Full no longer ships the Code Intelligence parser or structured verification provider. Linux desktop control is not implemented.
 
 ## Quick start
 
@@ -96,7 +96,7 @@ Full downloads only the required, exact-version artifact from the matching [GitH
 
 ### Full capabilities — Core-first
 
-Full uses the same Core tools and coding workflow as Lite, with a native activity monitor and automatic local session grouping. No coding preparation, indexing, context pack or verification-plan ceremony is required, at any task complexity or reasoning level.
+**Full = Lite's Core workflow + native activity monitor + automatic local sessions.** Use the same search, file, edit, and terminal tools in either mode, regardless of task complexity or model reasoning level. Full adds visibility and optional durable execution, not mandatory coding preparation, indexing, context packs, or verification plans.
 
 - **Native activity monitor.** View active and idle sessions, operation names, uptime, calls, file changes, output and available Learn details. Inspect recorded diffs in the resizable pane. History and previews are bounded and local.
 - **Automatic sessions.** Reliable authenticated conversation identity groups authorized ordinary tool activity into durable local sessions without extra model tool calls. A session is not a worktree.
