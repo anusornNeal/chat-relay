@@ -4,7 +4,7 @@ import {createSessionProvider} from "./session-provider.mjs";
 const sessions=createSessionProvider();
 let epoch=null;
 runFullRuntime({
-  initialize:async context=>{epoch=context.ownerEpoch;sessions.initialize(context);},
+  initialize:async context=>{epoch=context.ownerEpoch;await sessions.initialize(context);},
   drain:async()=>sessions.close(),
   operations:{
     "full.host.health":{capability:"full.host",handler:async()=>({available:true,ownerEpoch:epoch,providers:sessions.available()?["sessions"]:[]})},

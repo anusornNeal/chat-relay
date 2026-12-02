@@ -217,7 +217,7 @@ export async function createRemoteWorkspaceBroker({host,artifact,git,roots,sched
         require(!legacyBusy(),"full_legacy_effect_active");
         const operations=input.operations.map(({relativePath,...op})=>({...op,path:relativePath}));
         const result=await files.editMany(operations,root,{strictPaths:true});
-        return {...result,workspaceId:current.workspaceId,provenance:"core-scoped-file-edit",requiresIntelligenceRefresh:code&&result.succeeded>0,atomicity:"per-file"};
+        return {...result,workspaceId:current.workspaceId,provenance:"core-scoped-file-edit",requiresIntelligenceRefresh:intelligence&&code&&result.succeeded>0,atomicity:"per-file"};
       }
       if(isIntelligence||isAssess){
         let result;

@@ -1,0 +1,41 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {CORE_FIRST_SCOPE,coreFirstSource,retiredCapability,assertCoreFirstArchive} from "../../scripts/full-packaging/runtime-profile.mjs";
+import {REMOTE_FULL_CAPABILITIES} from "../../packages/full-contracts/remote-session.mjs";
+import {createSessionProvider} from "../../packages/full-runtime/src/host/session-provider.mjs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {createAuthorizedFullInvocation,INTELLIGENCE_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION} from "../../packages/full-contracts/remote-session.mjs";
+
+test("Core-first excludes retired providers and dependencies but preserves session and job safety",()=>{
+  const caps=REMOTE_FULL_CAPABILITIES.filter(cap=>!retiredCapability(cap));
+  for(const cap of ["full.sessions","full.sessions.lifecycle","full.workspace.readonly","full.jobs","full.jobs.recovery","full.diagnostics"])assert.ok(caps.includes(cap),cap);
+  for(const cap of ["full.intelligence","full.intelligence.batch","full.intelligence.task-context","full.verification","full.coding.prepare"])assert.ok(retiredCapability(cap),cap);
+  const prefix="packages/full-runtime/src/";
+  for(const p of ["context/task-focus.mjs","intelligence/graph/node_modules/typescript/lib/typescript.js","intelligence/impact/index.mjs","integration/local-intelligence.mjs","host/intelligence-provider.mjs","host/verification-provider.mjs","intelligence/files/index.mjs"])assert.equal(coreFirstSource(prefix+p),false,p);
+  for(const p of ["session/store.mjs","session/metadata.mjs","verification/index.mjs","intelligence/files/git-source.mjs","resources/windows-job.rs","workspaces/service.mjs","host/session-provider.mjs"])assert.ok(coreFirstSource(prefix+p),p);
+  const manifest={metadata:{sourceFingerprintScope:CORE_FIRST_SCOPE},capabilities:caps};
+  assert.doesNotThrow(()=>assertCoreFirstArchive(manifest,new Map([[prefix+"host/session-provider.mjs",{}]])));
+  assert.throws(()=>assertCoreFirstArchive({...manifest,capabilities:[...caps,"full.verification"]},new Map()),/core_first_retired_capability/);
+  assert.throws(()=>assertCoreFirstArchive(manifest,new Map([[prefix+"intelligence/graph/parse.mjs",{}]])),/core_first_retired_runtime/);
+  assert.throws(()=>assertCoreFirstArchive(manifest,new Map([[prefix+"node_modules/unexpected/index.js",{}]])),/core_first_retired_runtime/);
+  assert.doesNotThrow(()=>assertCoreFirstArchive({metadata:{},capabilities:["full.intelligence"]},new Map([[prefix+"intelligence/graph/parse.mjs",{}]])));
+});
+test("Core-first host opens and persists sessions without retired providers",async t=>{
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-core-first-")),provider=createSessionProvider();
+  t.after(async()=>{await provider.close();await fs.rm(directory,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
+  const init=ownerEpoch=>provider.initialize({ownerEpoch,configuration:{sessionDirectory:directory,agentId:"fixture"},allowedCapabilities:REMOTE_FULL_CAPABILITIES.filter(cap=>!retiredCapability(cap))});
+  await init("core-first-epoch");
+  assert.equal(provider.operations[INTELLIGENCE_BROKER_OPERATION].available(),false);
+  assert.equal(provider.operations[VERIFICATION_ASSESS_OPERATION].available(),false);
+  const principal={accountId:"owner",agentId:"fixture"};
+  const invoke=(operation,input)=>provider.operations[operation].handler(createAuthorizedFullInvocation({operation,input},principal),{taskSessionId:input.taskSessionId,signal:new AbortController().signal});
+  const created=await invoke("full.session.ensure",{intent:"create",idempotencyKey:"core-first"});
+  const taskSessionId=created.session.taskSessionId;
+  await provider.close();
+  await init("core-first-restart");
+  const snapshot=await invoke("full.session.snapshot",{taskSessionId});
+  assert.equal(snapshot.session.taskSessionId,taskSessionId);
+  assert.equal(provider.operations[INTELLIGENCE_BROKER_OPERATION].available(),false);
+});

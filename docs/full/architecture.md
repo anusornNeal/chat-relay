@@ -1,5 +1,7 @@
 # Full Mod boundary — API v1 (REL-43)
 
+> Historical integrated architecture. New Core-first artifacts retain sessions, workspace safety, monitoring and optional native jobs, but omit intelligence and structured verification providers. Legacy protocol and stored metadata remain compatible.
+
 Core remains independently usable. Full is an optional first-party package
 `@anusornneal/chat-relay-mod-full`, exact compatible Core version and OS/arch,
 loaded only after explicit opt-in. Manifest validation is separate from trusted

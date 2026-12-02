@@ -5,11 +5,14 @@ import {generateKeyPairSync,sign} from "node:crypto";
 import {installArtifact,readArchive} from "../../cli/mod-cache.mjs";
 import {checkInstalledClosure,checkInstalledNativeClosure,checkNativeArchive} from "./pack.mjs";
 import {REMOTE_FULL_CAPABILITIES} from "../../packages/full-contracts/remote-session.mjs";
+import {assertCoreFirstArchive} from "./runtime-profile.mjs";
 
 const dir=path.resolve(process.argv[2]||"");
 const raw=JSON.parse(await fs.readFile(path.join(dir,"manifest.unsigned.json"),"utf8"));
 const artifact=await fs.readFile(path.join(dir,"artifact.tar"));
-const nativeBinaries=checkNativeArchive(raw,readArchive(artifact));
+const packed=readArchive(artifact);
+assertCoreFirstArchive(raw,packed.records);
+const nativeBinaries=checkNativeArchive(raw,packed);
 const {publicKey,privateKey}=generateKeyPairSync("ed25519");
 const payload=Buffer.from(JSON.stringify(raw));
 // Disposable test trust, not release signing. Private key never leaves memory.

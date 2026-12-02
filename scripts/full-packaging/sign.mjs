@@ -7,6 +7,7 @@ import {execFileSync} from "node:child_process";
 import {digest,verifySignedManifest,MAX_MANIFEST_BYTES,MAX_ARTIFACT_BYTES} from "../../cli/mod-manifest.mjs";
 import {readArchive} from "../../cli/mod-cache.mjs";
 import {checkNativeArchive} from "./pack.mjs";
+import {CORE_FIRST_SCOPE,coreFirstSource,assertCoreFirstArchive} from "./runtime-profile.mjs";
 import {REMOTE_FULL_CAPABILITIES} from "../../packages/full-contracts/remote-session.mjs";
 
 // Signing is explicit and offline. This neither uploads nor approves a release.
@@ -29,7 +30,10 @@ export async function signCandidate({candidate,keyFile,keyId,expectedCommit,outp
   const packedMetadata=packed.records.get("release-metadata.json");
   if(!packedMetadata||JSON.stringify(JSON.parse(packedMetadata.data.toString("utf8")))!==JSON.stringify(raw.metadata))throw Error("candidate_metadata_mismatch");
   const git=(...args)=>execFileSync("git",["-C",path.resolve(sourceRepository),...args],{maxBuffer:32*1024*1024});
-  const files=git("ls-tree","-r","--name-only","-z",expectedCommit,"--","packages/full-contracts","packages/full-runtime").toString("utf8").split("\0").filter(Boolean).sort();
+  const scope=raw.metadata.sourceFingerprintScope;
+  if(scope!==undefined&&scope!=="tracked-runtime-and-contracts"&&scope!==CORE_FIRST_SCOPE)throw Error("unknown_source_fingerprint_scope");
+  assertCoreFirstArchive(raw,packed.records);
+  const files=git("ls-tree","-r","--name-only","-z",expectedCommit,"--","packages/full-contracts","packages/full-runtime").toString("utf8").split("\0").filter(scope===CORE_FIRST_SCOPE?coreFirstSource:Boolean).sort();
   if(files.length===0)throw Error("reviewed_source_tree_required");
   const fingerprints=[];
   for(const name of files){

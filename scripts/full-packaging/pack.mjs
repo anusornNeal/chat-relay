@@ -10,6 +10,7 @@ import {nativeJobPlatform} from "../../packages/full-contracts/native-job.mjs";
 import {STORE_SCHEMA_VERSION} from "../../packages/full-runtime/src/session/schema.mjs";
 import {digest,portablePath,MAX_ARTIFACT_BYTES} from "../../cli/mod-manifest.mjs";
 import {readArchive} from "../../cli/mod-cache.mjs";
+import {CORE_FIRST_SCOPE,coreFirstSource,retiredCapability,assertCoreFirstArchive} from "./runtime-profile.mjs";
 
 const BLOCK=512;
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../..");
@@ -59,11 +60,14 @@ async function collect(root,relative="",result=[],budget={bytes:1024}){
   return result;
 }
 export async function checkInstalledClosure(root){
-  // Import every production module except the supervised bootstrap/worker entry;
-  // verify node:sqlite and the actual installed parser in a disposable process.
+  // Import every shipped production module except the supervised bootstrap/worker entry.
+  // Old signed artifacts also verify their installed parser; Core-first has none.
+  const metadata=JSON.parse(await fs.readFile(path.join(root,"release-metadata.json"),"utf8"));
   const script=`import {DatabaseSync} from "node:sqlite"; const db=new DatabaseSync(":memory:"); db.exec("CREATE TABLE smoke(x INTEGER)"); db.close();
-    const parser=await import("./packages/full-runtime/src/intelligence/graph/parse.mjs");
-    if(parser.supportedLanguage("a.ts")!=="js-ts") throw Error("parser unavailable");
+    if(${JSON.stringify(metadata.sourceFingerprintScope!==CORE_FIRST_SCOPE)}){
+      const parser=await import("./packages/full-runtime/src/intelligence/graph/parse.mjs");
+      if(parser.supportedLanguage("a.ts")!=="js-ts") throw Error("parser unavailable");
+    }
     const {readdir}=await import("node:fs/promises");
     const path=await import("node:path");const {pathToFileURL}=await import("node:url");
     for(const name of await readdir("./packages/full-runtime/src",{recursive:true})){
@@ -152,7 +156,7 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
   let result;
   try{
     const sourceCommit=git("rev-parse","HEAD").trim(),sourceStatus=git("status","--porcelain","--untracked-files=normal");
-    const files=git("ls-files","-z","--","packages/full-contracts","packages/full-runtime").split("\0").filter(Boolean);
+    const files=git("ls-files","-z","--","packages/full-contracts","packages/full-runtime").split("\0").filter(coreFirstSource);
     const sourceEntries=[],workingEntries=[];
     for(const name of files.sort()){
       portablePath(name);
@@ -166,18 +170,7 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     }
     const workingFingerprint=digest(Buffer.from(JSON.stringify(workingEntries)));
     const sourceFingerprint=digest(Buffer.from(JSON.stringify(sourceEntries)));
-    const graph=path.join(root,"packages/full-runtime/src/intelligence/graph");
-    // Lockfile installs in an isolated stage only. No lifecycle scripts or
-    // global dependency installs. Remove npm-generated symlink/shim metadata.
-    const npmCli=process.env.npm_execpath;
-    const args=["ci","--omit=dev","--ignore-scripts","--no-audit","--no-fund",...(offline?["--offline"]:[])];
-    if(npmCli&&npmCli.endsWith(".js"))execFileSync(process.execPath,[npmCli,...args],{cwd:graph,timeout:120000,stdio:"inherit"});
-    else if(process.platform==="win32")execFileSync("cmd.exe",["/d","/s","/c","npm",...args],{cwd:graph,timeout:120000,stdio:"inherit"});
-    else execFileSync("npm",args,{cwd:graph,timeout:120000,stdio:"inherit"});
-    for(const name of [".bin",".package-lock.json"])await fs.rm(path.join(graph,"node_modules",name),{recursive:true,force:true});
-    const parser=JSON.parse(await fs.readFile(path.join(graph,"node_modules/typescript/package.json"),"utf8"));
-    const lock=JSON.parse(await fs.readFile(path.join(graph,"package-lock.json"),"utf8"));
-    assert(parser.version===lock.packages["node_modules/typescript"].version,"parser_lock_mismatch");
+    // No parser, graph dependency or npm installation in a Core-first artifact.
     if(mode==="gui"){
       assert(typeof binary==="string"&&binary.length>0,"native_binary_required");
       const native=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
@@ -217,16 +210,17 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
     assert(sourceCommit===git("rev-parse","HEAD").trim()&&sourceStatus===git("status","--porcelain","--untracked-files=normal")&&workingFingerprint===digest(Buffer.from(JSON.stringify(sourceAfter))),"source_changed_during_packaging");
     const binaries={};
     for(const name of [...(mode==="gui"?["gui/"+(process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop")]:[]),...(nativeJobs?[helperName]:[])])binaries[name]=digest(await fs.readFile(path.join(root,name)));
-    const metadata={version:artifactVersion,sourceFingerprint,sourceFingerprintScope:"tracked-runtime-and-contracts",sourceCommit,sourceDirty:!!sourceStatus.trim(),binaries,guiSourceProvenance:mode==="gui"?"externally-built-binary-requires-build-evidence":"not-applicable",guiRenderer:mode!=="gui"?"none":guiRenderer,platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",parser:{name:"typescript",version:parser.version,integrity:lock.packages["node_modules/typescript"].integrity},prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:guiRenderer==="slint-skia-software"?["Compatible Node.js with node:sqlite",...(process.platform==="linux"?["X11 or Wayland","System tray support via StatusNotifierItem"]:[])]:process.platform==="win32"?["Compatible Node.js with node:sqlite","Microsoft Edge WebView2 Runtime"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
+    const metadata={version:artifactVersion,sourceFingerprint,sourceFingerprintScope:CORE_FIRST_SCOPE,sourceCommit,sourceDirty:!!sourceStatus.trim(),binaries,guiSourceProvenance:mode==="gui"?"externally-built-binary-requires-build-evidence":"not-applicable",guiRenderer:mode!=="gui"?"none":guiRenderer,platform:process.platform,arch:process.arch,mode,nodeEngine:core.engines.node,buildNode:process.version,storage:"node:sqlite",prerequisites:mode==="headless"?["Compatible Node.js with node:sqlite"]:guiRenderer==="slint-skia-software"?["Compatible Node.js with node:sqlite",...(process.platform==="linux"?["X11 or Wayland","System tray support via StatusNotifierItem"]:[])]:process.platform==="win32"?["Compatible Node.js with node:sqlite","Microsoft Edge WebView2 Runtime"]:process.platform==="darwin"?["Compatible Node.js with node:sqlite","System WKWebView"]:["Compatible Node.js with node:sqlite","GTK 3","WebKitGTK 4.1"],nativeSigning:"not-verified",releaseStatus:"unsigned-candidate",desktopAutomation:"not-provided-by-gui"};
     if(linuxNativeMetadata)metadata.nativeJobProvider=linuxNativeMetadata;
     await fs.writeFile(path.join(root,"release-metadata.json"),JSON.stringify(metadata,null,2)+"\n");
     await checkInstalledClosure(root);
     const archive=encodeArchive(await collect(root));
-    // Advertise integrated session, workspace and intelligence
-    // providers. All other module implementations remain private.
-    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:REMOTE_FULL_CAPABILITIES.filter(cap=>(!cap.startsWith("full.jobs")||nativeJobs)&&(cap!=="full.desktop"||["win32","darwin"].includes(process.platform))),entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
+    // Advertise only the shipped session, workspace, managed execution and monitor providers.
+    const raw={packageName:FULL_PACKAGE,apiVersion:FULL_API_VERSION,version:artifactVersion,coreVersions:[core.version],platform:process.platform,arch:process.arch,sha256:digest(archive),sizeBytes:archive.length,capabilities:REMOTE_FULL_CAPABILITIES.filter(cap=>!retiredCapability(cap)&&(!cap.startsWith("full.jobs")||nativeJobs)&&(cap!=="full.desktop"||["win32","darwin"].includes(process.platform))),entrypoint,schema:{minReadable:0,maxReadable:STORE_SCHEMA_VERSION,writeVersion:STORE_SCHEMA_VERSION},metadata};
     parseManifest(raw);
-    checkNativeArchive(raw,readArchive(archive));
+    const packed=readArchive(archive);
+    assertCoreFirstArchive(raw,packed.records);
+    checkNativeArchive(raw,packed);
     await checkInstalledNativeClosure(root,raw);
     const destination=path.resolve(output,artifactVersion+"-"+process.platform+"-"+process.arch);
     await fs.mkdir(path.resolve(output),{recursive:true});

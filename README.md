@@ -65,7 +65,7 @@ npx @anusornneal/chat-relay@latest remote --root "C:\Users\you\Projects"
 
 ## Lite or Full?
 
-Full is an optional extension of the same local agent, not a separate relay, account, or coding model. Choose Lite for lightweight remote access, or Full for longer coding tasks, durable execution context, and a native activity monitor.
+Full is an optional extension of the same local agent, not a separate relay, account, or coding model. Choose Lite for lightweight remote access, or Full for the same Core workflow with durable local sessions and a native activity monitor.
 
 | Capability | Lite | Full |
 | --- | --- | --- |
@@ -73,11 +73,10 @@ Full is an optional extension of the same local agent, not a separate relay, acc
 | Batched tools and compact terminal output | Yes | Yes |
 | Durable task sessions and checkpoints | — | Yes |
 | Shared or explicitly isolated Git workspaces | — | Yes |
-| Task-focused Code Intelligence, symbol and dependency navigation | — | Yes |
-| Managed jobs and structured verification | — | Yes |
+| Managed jobs with cancellation and recovery (optional) | — | Yes |
 | Native activity monitor with changes, output, and evidence | — | GUI mode |
 
-**Official Full builds are currently available for Windows x64.** Lite remains the default on supported Node.js platforms; it does not download or start the Full runtime. Full headless provides the same coding and session capabilities without the desktop monitor.
+**Official Full builds are currently available for Windows x64.** Lite remains the default on supported Node.js platforms; it does not download or start the Full runtime. Full headless provides automatic sessions and optional managed jobs without the desktop monitor.
 
 ### Start Full
 
@@ -95,62 +94,19 @@ If an agent is already running, finish active work, drain and stop the existing 
 
 Full downloads only the required, exact-version artifact from the matching [GitHub Release](https://github.com/anusornNeal/chat-relay/releases). The Core package includes a release-specific Ed25519 public key; the manifest and archive are verified before local activation and reuse. There is no separate installer or release configuration for official builds. Existing login and compatible session data are retained. An unavailable or incompatible Full artifact fails explicitly rather than silently starting Lite. Manifest signing is not OS code signing.
 
-### Full capabilities
+### Full capabilities — Core-first
 
-- **Sessions and workspaces.** With reliable conversation identity, authorized ordinary tool activity is grouped automatically into durable local sessions. A session is not a worktree. Bind a project lazily to its existing registered Git checkout; create an isolated worktree only when explicitly requested. Unattributed activity is not guessed into a session.
-- **Code Intelligence.** Retrieve bounded, revision-aware implementation candidates, declarations, source previews, imports, consumers, and impact hints. Batch-read live files and make scoped edits. Code Intelligence is local, not a local LLM or a compiler: candidates are navigation evidence, not proof of a root cause or semantic correctness. See [language support and limitations](docs/full/language-support.md).
-- **Managed execution.** Run jobs in a bound workspace with durable identity, bounded output, cancellation and recovery. Supported native containment protects job lifecycle; it is not a filesystem sandbox.
-- **Structured verification.** Declare requirements and relevant checks, execute a final test batch, record observed job evidence, and assess freshness against the relevant inputs. A successful command exit alone does not prove every acceptance criterion.
-- **Native activity monitor.** View active and idle sessions, operation names, agent uptime, tool calls, file changes, commit subjects, available Learn change details, output, and evidence. Inspect recorded diffs in a resizable slide-in pane with horizontal and vertical scrolling. Monitor history and previews are bounded and local; this is not a complete audit log. Durable Full job and verification records are distinct from transient activity previews.
+Full uses the same Core tools and coding workflow as Lite, with a native activity monitor and automatic local session grouping. No coding preparation, indexing, context pack or verification-plan ceremony is required, at any task complexity or reasoning level.
 
-### Adaptive coding workflow (v2.2.0+)
+- **Native activity monitor.** View active and idle sessions, operation names, uptime, calls, file changes, output and available Learn details. Inspect recorded diffs in the resizable pane. History and previews are bounded and local.
+- **Automatic sessions.** Reliable authenticated conversation identity groups authorized ordinary tool activity into durable local sessions without extra model tool calls. A session is not a worktree.
+- **Optional workspace and managed jobs.** Bind an existing registered checkout or explicitly request isolation when necessary. Native containment, cancellation and recovery remain available for durable jobs. Ordinary terminal tools remain the default. No implicit worktree creation.
 
-Full is designed to help coding agents discover relevant code and complete complex tasks with fewer unnecessary round trips, including Instant-class models. It does not replace model reasoning or force a fixed workflow.
-
-| Task | Recommended route |
-| --- | --- |
-| Read a file, make a tiny edit, or run a simple command | Existing Lite/legacy tools, even when Full is running |
-| Implement a feature, investigate a multi-file bug, or refactor a module | Full preparation, scoped source retrieval and edits |
-| Review cross-module effects | Dependency and impact analysis as needed |
-| Run the final build and regression checks | Managed jobs and structured verification where appropriate |
-
-The existing `learn_prepare` tool can accept `codingComplexity: "simple" | "complex"` and return advisory `codingRoute` guidance. It does not run code, create a workspace, or make additional agent lookups just to recommend a route.
-
-For a capable agent advertising `full.coding.prepare`, a single `full_session` call composes session preparation, existing-workspace binding, and task-focused intelligence retrieval. Previously these could require three separate calls.
-
-Example MCP tool arguments (replace the agent ID, path and requirements with the actual task):
-
-```json
-{
-  "agentId": "selected-agent",
-  "operation": "full.coding.prepare",
-  "input": {
-    "repoPath": "C:\\Projects\\app",
-    "taskContext": {
-      "consumerId": "coding-task",
-      "phase": "implement",
-      "query": "Reuse the existing account deletion API",
-      "requirements": ["Preserve the existing navigation behavior"]
-    }
-  }
-}
-```
-
-The Worker reuses a reliable authenticated conversation identity when no explicit task identity is supplied. Otherwise provide a stable `idempotencyKey` to create/reuse a task or an existing `taskSessionId` to resume it. Omit `repoPath` only when reusing an explicitly identified ready workspace. The operation requires read/write access; allowed roots and existing binding checks still apply. Supply the absolute path of the exact registered checkout (including user-created worktrees under `.workspace/worktrees`). Optional `expectedBranch` and `expectedHead` (full commit hash) reject mismatches before binding or indexing. Full-owned isolated worktrees remain reserved for their owning task. If a session is bound to the wrong checkout, create a fresh task session rather than silently rebinding it.
-
-After preparation, reuse the returned session ID:
-
-1. Inspect live source with `full.workspace.read` (including bounded batch reads) and expand intelligence only when needed.
-2. Apply scoped edits with `full.workspace.edit`, then inspect affected paths and preserved behavior.
-3. Use `full.job.start` / `full.job.read` and `full.verification.plan` / `record` / `assess` for relevant final checks.
-
-A partial preparation failure reports its blocked stage and preserves confirmed earlier progress. Older Full agents can use the separate session, workspace and intelligence calls. Lite remains available for simple work; do not replay uncertain effects.
+Use Core tools for discovery, implementation, static review and risk-based build/test verification. Inspect actual test results. Full-specific sessions and jobs are optional, not prerequisites for ordinary coding.
 
 ### Upgrade and compatibility
 
-For v2.2.0 coding guidance and preparation, use a compatible local Core/Full release and updated Worker/MCP catalog. Check the agent's advertised capabilities via `list_agents`; reconnect or refresh the ChatGPT connector if it still exposes older tool definitions. Full operations are explicitly selected by the model, not automatically imposed on every legacy call. Per-operation local usage statistics measure actual executed Full requests, not feature availability.
-
-See [Full architecture](docs/full/architecture.md) and [task-focused retrieval design and benchmark limitations](docs/full/instant-first.md). Local performance measurements are not guarantees of end-to-end model latency or task success.
+New Full artifacts omit the retired Code Intelligence graph/parser, task-context/impact providers and structured Verification Engine. Existing session metadata is preserved; older agents remain interoperable with their advertised capabilities. Use a compatible Core/Full release and updated Worker/MCP catalog. Check capabilities with `list_agents` when needed. Benchmark results are not guarantees of model latency or task success.
 
 ## Self-hosting on your own Cloudflare account
 

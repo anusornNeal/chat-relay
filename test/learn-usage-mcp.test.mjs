@@ -268,9 +268,7 @@ try {
     assert.equal(empty.codingRoute,undefined);
     const complex=parseTool(await emptyClient.callTool({name:"learn_prepare",arguments:{query:"Implement feature across multiple files",phase:"implement",codingComplexity:"complex",projectKey:"fixture",agentId:"fixture-agent",cwd:"C:/Projects/fixture"}}));
     assert.equal(complex.usageReceiptId,null);
-    assert.equal(complex.codingRoute.operation,"full.coding.prepare");
-    assert.equal(complex.codingRoute.agentId,"fixture-agent");
-    assert.equal(complex.codingRoute.repoPathHint,"C:/Projects/fixture");
+    assert.equal(complex.codingRoute,undefined,"Full must not add a preparation step to Core coding");
     const simple=parseTool(await emptyClient.callTool({name:"learn_prepare",arguments:{query:"Implement tiny feature change",phase:"implement",codingComplexity:"simple",projectKey:"fixture",agentId:"fixture-agent"}}));
     assert.equal(simple.codingRoute,undefined);
   } finally {

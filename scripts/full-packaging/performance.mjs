@@ -106,6 +106,7 @@ const trustedKeys={fixture:publicKey.export({type:"spki",format:"pem"})};
 async function signedFixture(directory,expectedMode){
   const raw=JSON.parse(await fs.readFile(path.join(directory,"manifest.unsigned.json"),"utf8"));
   assert.equal(raw.metadata.mode,expectedMode);assert.equal(raw.platform,process.platform);assert.equal(raw.arch,process.arch);
+  if(codingWorkflow&&!raw.capabilities.includes("full.intelligence"))throw Error("Retired intelligence benchmark requires an older extended artifact; use the default Core-first performance comparison.");
   const payload=Buffer.from(JSON.stringify(raw)),source=path.join(root,"source-"+expectedMode);
   await fs.mkdir(source);
   await fs.writeFile(path.join(source,"manifest.json"),JSON.stringify({keyId:"fixture",payload:payload.toString("base64"),signature:sign(null,payload,privateKey).toString("base64")}));
@@ -277,10 +278,12 @@ try{
         taskSessionId=ensured.session.taskSessionId;
         currentStep="workspace-ensure";
         await full("full.workspace.ensure",{taskSessionId,kind:"git",mode:"main",repoPath:allowed});
-        currentStep="intelligence-refresh";
-        const indexed=await full("full.intelligence.refresh",{taskSessionId});
-        lastRefresh=refreshEvidence(indexed);
-        assert.equal(indexed.published,true,"fixture refresh did not publish");
+        if(codingWorkflow){
+          currentStep="intelligence-refresh";
+          const indexed=await full("full.intelligence.refresh",{taskSessionId});
+          lastRefresh=refreshEvidence(indexed);
+          assert.equal(indexed.published,true,"fixture refresh did not publish");
+        }
         currentStep="diagnostics-mode";
         await full("full.diagnostics.mode",{taskSessionId,mode:spec.mode,confirmed:true,durationMs:1800000});
       }

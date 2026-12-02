@@ -1,5 +1,7 @@
 # Full Instant-first task retrieval — Candidate 21 (2026-11-30)
 
+> Historical experiment, superseded by the Core-first product direction. New Full artifacts do not ship these intelligence providers or require this workflow. Results below describe earlier candidates, not current capabilities.
+
 Product direction: optimize actual Jira -> Flowly -> feature and Jira -> bug implementation workflows for Instant-class models; retain Jira/Figma requirement provenance, Flowly operational state, and Learn. No new tracker, local LLM, automatic card creation, or mandatory workflow checkpoint.
 
 ## Implementation

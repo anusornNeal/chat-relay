@@ -172,7 +172,7 @@ test("host abort after idle cache close never commits delete; later success is l
   f.store.close();
   const provider=createSessionProvider();f.resources.push(provider);
   const ownerEpoch="provider-epoch";
-  provider.initialize({ownerEpoch,configuration:{sessionDirectory:f.directory,agentId:owner.agentId},
+  await provider.initialize({ownerEpoch,configuration:{sessionDirectory:f.directory,agentId:owner.agentId},
     allowedCapabilities:["full.sessions","full.sessions.lifecycle","full.intelligence"]});
   const invoke=(operation,input,signal=new AbortController().signal)=>{
     const invocation=createAuthorizedFullInvocation({operation,input},owner);

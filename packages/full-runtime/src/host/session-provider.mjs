@@ -2,8 +2,6 @@ import {FullContractError,FULL_API_VERSION} from "../../../full-contracts/index.
 import {parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS,REMOTE_SESSION_LIFECYCLE_OPERATIONS,REMOTE_WORKSPACE_OPERATIONS,REMOTE_INTELLIGENCE_OPERATIONS,REMOTE_JOB_OPERATIONS,JOB_BROKER_OPERATION,RESOURCE_HEALTH_OPERATION,WORKSPACE_BROKER_OPERATIONS,PRESENTATION_WORKSPACE_OPERATION,EDIT_BROKER_OPERATION,ISOLATION_BROKER_OPERATION,ARTIFACT_BROKER_OPERATION,DESKTOP_BROKER_OPERATION,INTELLIGENCE_BROKER_OPERATION,VERIFICATION_ASSESS_OPERATION,REMOTE_DIAGNOSTICS_OPERATIONS} from "../../../full-contracts/remote-session.mjs";
 import {openSessionStore} from "../session/store.mjs";
 import {createTaskRuntime} from "../tasks/runtime.mjs";
-import {createRemoteIntelligenceProvider} from "./intelligence-provider.mjs";
-import {createRemoteVerificationProvider} from "./verification-provider.mjs";
 import {desktopSessionHandler} from "./desktop-provider.mjs";
 import {projectSnapshot} from "./session-projection.mjs";
 import {createSessionExporter} from "./session-export.mjs";
@@ -13,7 +11,7 @@ const ack=saved=>({acknowledged:saved.acknowledged,revision:saved.revision,taskS
 export function createSessionProvider(){
   let store=null,runtime=null,intelligence=null,verification=null,exporter=null,agentId=null,epoch=null,recoveryEnabled=false;
   const available=()=>!!store;
-  function initialize({ownerEpoch,configuration,allowedCapabilities}){
+  async function initialize({ownerEpoch,configuration,allowedCapabilities}){
     if(configuration?.sessionDirectory===undefined)return;
     require(allowedCapabilities.includes("full.sessions"),"full_capability_unavailable");
     require(typeof configuration.agentId==="string"&&/^[a-z0-9_-]{1,64}$/.test(configuration.agentId),"full_unauthorized");
@@ -21,8 +19,16 @@ export function createSessionProvider(){
     store=openSessionStore({directory:configuration.sessionDirectory,ownerEpoch});
     runtime=createTaskRuntime({store});
     if(allowedCapabilities.includes("full.sessions.lifecycle"))exporter=createSessionExporter({store});
-    if(allowedCapabilities.includes("full.intelligence"))intelligence=createRemoteIntelligenceProvider({store,taskRuntime:runtime,batchEnabled:allowedCapabilities.includes("full.intelligence.batch"),taskContextEnabled:allowedCapabilities.includes("full.intelligence.task-context"),taskContextExpandEnabled:allowedCapabilities.includes("full.intelligence.task-context.expand")});
-    if(allowedCapabilities.includes("full.verification")&&intelligence)verification=createRemoteVerificationProvider({store,taskRuntime:runtime,intelligence});
+    // Compatibility with older extended artifacts only. New artifacts do not
+    // contain these providers or advertise their capabilities.
+    if(allowedCapabilities.includes("full.intelligence")){
+      const {createRemoteIntelligenceProvider}=await import("./intelligence-provider.mjs");
+      intelligence=createRemoteIntelligenceProvider({store,taskRuntime:runtime,batchEnabled:allowedCapabilities.includes("full.intelligence.batch"),taskContextEnabled:allowedCapabilities.includes("full.intelligence.task-context"),taskContextExpandEnabled:allowedCapabilities.includes("full.intelligence.task-context.expand")});
+      if(allowedCapabilities.includes("full.verification")){
+        const {createRemoteVerificationProvider}=await import("./verification-provider.mjs");
+        verification=createRemoteVerificationProvider({store,taskRuntime:runtime,intelligence});
+      }
+    }
   }
   async function close(){const previous=store,provider=intelligence;store=null;runtime=null;intelligence=null;verification=null;exporter=null;try{await provider?.close();}finally{previous?.close();}}
   const operations=Object.fromEntries(REMOTE_SESSION_OPERATIONS.map(operation=>[operation,{capability:"full.sessions",available,handler:async(payload,context)=>{

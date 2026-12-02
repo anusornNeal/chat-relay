@@ -196,7 +196,7 @@ test("Changes commands keep current read-only authority and fence revoked or lat
 test("private presentation workspace lookup is not a public operation and isolates accounts",async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-private-changes-")),provider=createSessionProvider();
   t.after(async()=>{await provider.close();await fs.rm(directory,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
-  provider.initialize({ownerEpoch:"owner-epoch",configuration:{agentId:"agent",sessionDirectory:directory},allowedCapabilities:["full.sessions","full.workspace.readonly"]});
+  await provider.initialize({ownerEpoch:"owner-epoch",configuration:{agentId:"agent",sessionDirectory:directory},allowedCapabilities:["full.sessions","full.workspace.readonly"]});
   const invocation=createAuthorizedFullInvocation({operation:"full.session.ensure",input:{intent:"create",idempotencyKey:"new"}},principal);
   const created=await provider.operations["full.session.ensure"].handler(invocation,{signal:new AbortController().signal});
   const taskSessionId=created.session.taskSessionId;

@@ -3,34 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {recommendCodingRoute,codingPrepareInput} from "../src/full-feature-routing.mjs";
+import {codingPrepareInput} from "../src/full-feature-routing.mjs";
 import {parseRemoteFullRequest,createAuthorizedFullInvocation,parseAuthorizedFullInvocation,REMOTE_SESSION_OPERATIONS} from "../packages/full-contracts/remote-session.mjs";
 import {LocalUsageHistory} from "../agent/local-usage.mjs";
-
-const project={projectKey:"buddy-android",agentId:"fixture",cwd:"C:/Projects/buddy-android"};
-const route=(query,phase="implement",extra={})=>recommendCodingRoute({...project,query,phase,...extra});
-
-test("adaptive guidance favors substantial coding without routing tiny, read-only or unrelated tasks",()=>{
-  for(const q of ["Implement Jira feature across modules","Find root cause of a lifecycle regression","แก้บั๊กหลายไฟล์","Refactor shared architecture"]){
-    assert.equal(route(q)?.strategy,"full-preferred",q);
-  }
-  for(const q of ["Fix a typo","Small fix for a feature","เปลี่ยนสี","แก้บรรทัดเดียว","Read one file","Run git status"]){
-    assert.equal(route(q),undefined,q);
-  }
-  assert.equal(route("Read Jira ticket for feature","read"),undefined);
-  assert.equal(route("Implement feature","implement",{codingComplexity:"simple"}),undefined);
-  assert.equal(route("QCA-4453","implement",{codingComplexity:"complex"}).operation,"full.coding.prepare");
-  assert.equal(recommendCodingRoute({query:"Recommend an architecture for a house",phase:"general"}),undefined);
-  assert.equal(recommendCodingRoute({query:"Plan a feature film",phase:"plan"}),undefined);
-  assert.equal(route("  ","implement",{codingComplexity:"complex"}),undefined);
-  const choice=route("Implement feature","plan");
-  assert.equal(choice.repoPathHint,project.cwd);
-  assert.equal(choice.taskContext.phase,"prepare");
-  assert.equal(choice.capability,"full.coding.prepare");
-  assert.equal(choice.taskContext.consumerId,"coding-task");
-  assert.match(choice.guidance,/not per phase/);
-  assert.equal(route("Refactor "+"x".repeat(1100)).taskContext.query.length,512);
-});
 
 test("one-shot preparation shares exact automatic chat identity and preserves explicit session selection",()=>{
   const source={repoPath:"C:/Projects/buddy-android",taskContext:{consumerId:"coding-task",query:"Implement feature"}};

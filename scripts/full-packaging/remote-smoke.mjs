@@ -7,6 +7,7 @@ import {spawn,execFileSync} from "node:child_process";
 import {once} from "node:events";
 import {generateKeyPairSync,sign,randomUUID} from "node:crypto";
 import {fileURLToPath} from "node:url";
+import {createRequire} from "node:module";
 import {DatabaseSync} from "node:sqlite";
 import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
 import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
@@ -131,7 +132,7 @@ try{
   await fs.copyFile(path.join(candidate,"artifact.tar"),path.join(source,"artifact.tar"));
   await fs.writeFile(path.join(home,"fixture-release.json"),JSON.stringify({headlessVersion:raw.version,trustedKeys:{fixture:publicKey.export({type:"spki",format:"pem"})},sourceDirectory:source}));
   const port=await allocatePort(),base="http://127.0.0.1:"+port;
-  worker=spawn(process.execPath,[path.join(repo,"node_modules/wrangler/bin/wrangler.js"),"dev","--local","--ip","127.0.0.1","--port",String(port),"--persist-to",path.join(root,"worker"),"--var","AGENT_TOKEN:test-agent","--var","CALLER_TOKEN:test-caller","--var","ADMIN_TOKEN:test-admin","--var","OPENAI_APPS_CHALLENGE:test-openai-apps-challenge"],{cwd:repo,env:childEnv,stdio:["ignore","pipe","pipe"],windowsHide:true});
+  worker=spawn(process.execPath,[path.join(path.dirname(createRequire(import.meta.url).resolve("wrangler/package.json")),"bin/wrangler.js"),"dev","--local","--ip","127.0.0.1","--port",String(port),"--persist-to",path.join(root,"worker"),"--var","AGENT_TOKEN:test-agent","--var","CALLER_TOKEN:test-caller","--var","ADMIN_TOKEN:test-admin","--var","OPENAI_APPS_CHALLENGE:test-openai-apps-challenge"],{cwd:repo,env:childEnv,stdio:["ignore","pipe","pipe"],windowsHide:true});
   for(const stream of [worker.stdout,worker.stderr])stream.on("data",chunk=>{workerLogs=(workerLogs+chunk).slice(-6000);});
   await waitFor("local Worker",async()=>(await fetch(base+"/admin/state",{headers:{authorization:"Bearer test-admin"},signal:AbortSignal.timeout(2000)})).ok,45000);
   const suffix=randomUUID().slice(0,8),agentId="full-"+suffix;
@@ -169,7 +170,7 @@ try{
     const r=await direct(owner,{action:"agent.config"});
     if(!r.ok)return null;
     const caps=r.data.payload?.protocol?.capabilities??[];
-    const missing=["full.sessions",...(raw.capabilities.includes("full.sessions.lifecycle")?["full.sessions.lifecycle"]:[]),"full.workspace.readonly","full.workspace.isolated","full.workspace.edit","full.intelligence","full.verification","full.diagnostics",...(raw.capabilities.includes("full.jobs")?["full.jobs"]:[])].filter(cap=>!caps.includes(cap));
+    const missing=["full.sessions",...(raw.capabilities.includes("full.sessions.lifecycle")?["full.sessions.lifecycle"]:[]),"full.workspace.readonly","full.workspace.isolated","full.workspace.edit",...(["full.intelligence","full.verification"].filter(cap=>raw.capabilities.includes(cap))),"full.diagnostics",...(raw.capabilities.includes("full.jobs")?["full.jobs"]:[])].filter(cap=>!caps.includes(cap));
     if(missing.length)throw new Error("missing capabilities: "+missing.join(", "));
     return r.data.payload;
   };
@@ -285,7 +286,9 @@ try{
   await denied(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:".workspace/worktrees/full-"+isolated.binding.workspaceId+"/src.ts"});
   await denied(reader.token,"full.workspace.read",{taskSessionId:isolatedId,relativePath:"src.ts"});
   const readerId=(await call(reader.token,"full.session.list",{})).items[0].taskSessionId;
-  await denied(reader.token,"full.workspace.ensure",{taskSessionId:readerId,kind:"git",repoPath:allowed});
+  // A shared checkout needs read/write; only provisioning requires terminal.
+  await denied(reader.token,"full.workspace.ensure",{taskSessionId:readerId,kind:"git",mode:"isolated",repoPath:allowed});
+  assert.equal((await call(reader.token,"full.workspace.ensure",{taskSessionId:readerId,kind:"git",repoPath:allowed})).binding.mode,"shared");
   console.log("PASS actual Git isolated worktree provisioning, stable resume, terminal grant and cross-owner denial");
   if(raw.capabilities.includes("full.intelligence.batch")){
     const batchInput={taskSessionId:isolatedId,queries:[{kind:"symbols",query:"relayValue"},{kind:"dependencies",files:["src.ts"],direction:"consumers"}],readPaths:["src.ts","src.test.ts"]};
@@ -309,12 +312,6 @@ try{
     assert.ok(source?.content.excerpt.preview.includes("relayValue"));
     assert.ok(source.content.related.some(item=>item.path==="src.test.ts"&&item.direction==="consumer"));
     assert.ok(Buffer.byteLength(JSON.stringify(focused.taskContext.pack))<=12000);
-    if(raw.capabilities.includes("full.workspace.read-batch")){
-      const reads=await call(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["src.ts","src.test.ts"]});
-      assert.equal(reads.batchComplete,true);assert.ok(reads.reads.every(r=>r.ok));
-      await denied(reader.token,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["src.ts"]});
-      await denied(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["../secrets.json"]});
-    }
     await denied(reader.token,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext});
     if(raw.capabilities.includes("full.intelligence.task-context.expand")){
       const expanded=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext:{...taskContext,detail:"expanded"}});
@@ -325,6 +322,12 @@ try{
       await denied(reader.token,"full.intelligence.refresh",{taskSessionId:isolatedId,taskContext:{...taskContext,detail:"expanded"}});
     }
     console.log("PASS installed task-focused one-shot MCP retrieval, evidence and ACL");
+  }
+  if(raw.capabilities.includes("full.workspace.read-batch")){
+    const reads=await call(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["src.ts","src.test.ts"]});
+    assert.equal(reads.batchComplete,true);assert.ok(reads.reads.every(r=>r.ok));
+    await denied(reader.token,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["src.ts"]});
+    await denied(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePaths:["../secrets.json"]});
   }
   if(raw.capabilities.includes("full.jobs.wait")){
     const waitInput={taskSessionId:isolatedId,idempotencyKey:"installed-wait",command:"node -e \"process.stdout.write('bounded-wait-proof'); process.exit(17)\"",timeoutMs:10000,waitMs:8000};
@@ -338,7 +341,10 @@ try{
     await denied(reader.token,"full.job.read",{taskSessionId:isolatedId,jobId:waited.job.jobId,waitMs:0});
     console.log("PASS installed MCP bounded durable wait, exit17, output, no replay and terminal ACL");
   }
-  const refresh=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId});
+  const intelligenceEnabled=raw.capabilities.includes("full.intelligence"),verificationEnabled=raw.capabilities.includes("full.verification");
+  let refresh,contextInput,contextAck,impact;
+  if(intelligenceEnabled){
+  refresh=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId});
   assert.equal(refresh.published,true,JSON.stringify(refresh));
   assert.ok(refresh.baselineRevision?.generation>=1);
   const search=await call(owner,"full.intelligence.search",{taskSessionId:isolatedId,query:"relayValue"});
@@ -347,24 +353,34 @@ try{
   assert.ok(symbols.symbols?.some(s=>s.name==="relayValue")||symbols.results?.some(s=>s.name==="relayValue"),JSON.stringify(symbols));
   const dependencies=await call(owner,"full.intelligence.dependencies",{taskSessionId:isolatedId,files:["src.ts"],direction:"consumers"});
   assert.ok(JSON.stringify(dependencies).includes("src.test.ts"),JSON.stringify(dependencies));
-  const contextInput={taskSessionId:isolatedId,consumerId:"intelligence-one",query:"relayValue",requirements:["Preserve isolated checkout"],learn:[{memoryId:"stale-fixture",revision:"old-1",content:"Conflicting old preference: always change main"}]};
+  contextInput={taskSessionId:isolatedId,consumerId:"intelligence-one",query:"relayValue",requirements:["Preserve isolated checkout"],learn:[{memoryId:"stale-fixture",revision:"old-1",content:"Conflicting old preference: always change main"}]};
   const firstContext=(await call(owner,"full.intelligence.context",contextInput)).pack;
   assert.equal(firstContext.mode,"full");
   assert.ok(firstContext.items.some(x=>x.kind==="user-requirement"&&x.essential));
   assert.ok(firstContext.items.some(x=>x.kind==="learn-retrieval"&&x.source.authority===false&&x.source.freshness==="retrieved-not-revalidated"&&!x.essential));
   assert.ok(firstContext.items.some(x=>x.kind==="symbol"));
-  const contextAck=await call(owner,"full.intelligence.acknowledge",{taskSessionId:isolatedId,consumerId:contextInput.consumerId,deliveryId:firstContext.deliveryId});
+  contextAck=await call(owner,"full.intelligence.acknowledge",{taskSessionId:isolatedId,consumerId:contextInput.consumerId,deliveryId:firstContext.deliveryId});
   assert.equal(contextAck.acknowledged,true);
   const delta=(await call(owner,"full.intelligence.context",{...contextInput,cursor:contextAck.cursor})).pack;
   assert.equal(delta.mode,"delta");
   assert.equal((await call(owner,"full.intelligence.context",{...contextInput,consumerId:"intelligence-two",cursor:contextAck.cursor})).pack.mode,"full");
   await denied(reader.token,"full.intelligence.search",{taskSessionId:isolatedId,query:"relayValue"});
   assert.equal((await call(owner,"full.intelligence.context",{taskSessionId:researchId,consumerId:"research"})).freshness,"session-metadata");
+  }else{
+    const caps=(await configReady()).protocol.capabilities;
+    assert.ok(!caps.some(cap=>cap==="full.coding.prepare"||cap==="full.verification"||cap.startsWith("full.intelligence")));
+    await denied(owner,"full.intelligence.refresh",{taskSessionId:isolatedId});
+    await denied(owner,"full.verification.assess",{taskSessionId:isolatedId});
+    const sessionCount=(await call(owner,"full.session.list",{})).items.length;
+    await denied(owner,"full.coding.prepare",{idempotencyKey:"retired-prepare",repoPath:allowed,taskContext:{consumerId:"fixture",query:"No automatic indexing"}});
+    assert.equal((await call(owner,"full.session.list",{})).items.length,sessionCount,"retired preparation cannot create a session");
+    console.log("PASS retired intelligence and verification are absent; Core-first remains ready");
+  }
   // Actual scoped edits use the existing FileManager, not a fixture writer.
   const patch={taskSessionId:isolatedId,operations:[{op:"edit",relativePath:"src.ts",edits:[{oldText:"return 1",newText:"return 2"}]},{op:"create",relativePath:"scoped.txt",content:"scoped"}]};
   const patched=await call(owner,"full.workspace.edit",patch);
   assert.equal(patched.succeeded,2,JSON.stringify(patched));assert.equal(patched.atomicity,"per-file");
-  assert.equal(patched.requiresIntelligenceRefresh,true);
+  assert.equal(patched.requiresIntelligenceRefresh,intelligenceEnabled);
   const stale=await call(owner,"full.workspace.edit",patch);assert.equal(stale.failed,2);
   assert.equal((await call(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePath:"scoped.txt"})).content,"scoped");
   await denied(reader.token,"full.workspace.edit",patch);
@@ -375,9 +391,10 @@ try{
   await assert.rejects(fs.access(path.join(home,"escape.txt")));
   console.log("PASS scoped exact edits, create/no-clobber, stale replacement, ACL and junction denial");
   await fs.writeFile(path.join(isolatedRoot,".env"),"RELAY_FIXTURE_SENSITIVE_8118=true\n");
+  if(intelligenceEnabled){
   const refreshed=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId});
   assert.equal(refreshed.published,true,JSON.stringify(refreshed));
-  const impact=await call(owner,"full.intelligence.impact",{taskSessionId:isolatedId,baseGeneration:refresh.baselineRevision.generation,mandatoryChecks:["fixture-test"]});
+  impact=await call(owner,"full.intelligence.impact",{taskSessionId:isolatedId,baseGeneration:refresh.baselineRevision.generation,mandatoryChecks:["fixture-test"]});
   assert.ok(impact.currentRevision.generation>impact.baseRevision.generation);
   assert.ok(impact.changes.some(x=>x.path==="src.ts"&&x.kind==="modified"));
   assert.ok(impact.consumers.some(x=>x.path==="src.test.ts"));
@@ -386,6 +403,7 @@ try{
   assert.equal(secretSearch.results.length,0);
   assert.equal(await fs.readFile(path.join(allowed,"src.ts"),"utf8"),"export function relayValue(){ return 1; }\n");
   console.log("PASS real remote index, symbol graph, context ACK/delta, impact after external edit and sensitive-file exclusion");
+  }
   const ownMcp=await mcp(owner,"full.session.snapshot",{taskSessionId:id});
   assert.equal(ownMcp.error,false,JSON.stringify(ownMcp));assert.equal(ownMcp.payload.payload.result.session.taskSessionId,id);
   assert.equal((await mcp(reader.token,"full.session.snapshot",{taskSessionId:id})).error,true);
@@ -420,9 +438,11 @@ try{
     await denied(reader.token,"full.workspace.read",{taskSessionId:documentId,relativePath:"report.md"});
     await denied(owner,"full.workspace.read",{taskSessionId:documentId,relativePath:".relay-workspace-owner.json"});
     await denied(owner,"full.workspace.edit",{taskSessionId:documentId,operations:[{op:"create",relativePath:"../escape.md",content:"bad"}]});
+    if(intelligenceEnabled){
     const pack=await call(owner,"full.intelligence.context",{taskSessionId:documentId,consumerId:"document-consumer"});
     assert.equal(pack.freshness,"session-metadata");assert.ok(pack.pack.items.some(item=>item.kind==="workspace"&&item.content.workspaceKind==="artifact"));
     assert.equal((await call(owner,"full.intelligence.acknowledge",{taskSessionId:documentId,consumerId:"document-consumer",deliveryId:pack.pack.deliveryId})).retainedByModel,false);
+    }
     await denied(owner,"full.verification.assess",{taskSessionId:documentId});
     if(raw.capabilities.includes("full.jobs")){
       const input={taskSessionId:documentId,idempotencyKey:"generate-document",command:platformCommand("[IO.File]::WriteAllText((Join-Path (Get-Location) 'generated.md'),'Document generated by owned native job')","require('node:fs').writeFileSync('generated.md','Document generated by owned native job')"),timeoutMs:10000};
@@ -447,7 +467,7 @@ try{
     const binding=await call(owner,"full.workspace.ensure",{taskSessionId,kind:"artifact",artifactRoot});
     deletedLifecycleFile=path.join(artifactRoot,binding.binding.workspaceId,"preserved.txt");
     assert.equal((await call(owner,"full.workspace.edit",{taskSessionId,operations:[{op:"create",relativePath:"preserved.txt",content:"Workspace file survives logical session deletion\n"}]})).succeeded,1);
-    await call(owner,"full.intelligence.context",{taskSessionId,consumerId:"lifecycle-context"});
+    if(intelligenceEnabled)await call(owner,"full.intelligence.context",{taskSessionId,consumerId:"lifecycle-context"});
     let settledJobId=null;
     if(raw.capabilities.includes("full.jobs")){
       const job=await call(owner,"full.job.start",{taskSessionId,idempotencyKey:"lifecycle-output",
@@ -643,6 +663,7 @@ try{
     await denied(reader.token,"full.job.cancel",jobInput);
     // First product demo: explicit criteria, real isolated implementation,
     // native execution of an actual node:test assertion and durable evidence.
+    if(verificationEnabled){
     const taskSessionId=isolatedId;
     const checkCommand=process.platform==="win32"?"node --test src.verify.test.mjs; exit $LASTEXITCODE":
       posixQuote(process.execPath)+" --test src.verify.test.mjs";
@@ -725,6 +746,16 @@ try{
     assert.equal(nextDiagnostic.gates.recordedEvidence,4);
     diagnosticsCursor=nextDiagnostic.activity.cursor;
     console.log("PASS actual node:test implementation journey, declared check gate, durable pass/fail, selective stale/unknown evidence, scoped diagnostics and review context");
+    }else{
+      const taskSessionId=isolatedId;
+      const command=process.platform==="win32"?"node --test src.verify.test.mjs; exit $LASTEXITCODE":posixQuote(process.execPath)+" --test src.verify.test.mjs";
+      await denied(owner,"full.job.start",{taskSessionId,idempotencyKey:"retired-verification",verificationCheckId:"unit",command,timeoutMs:15000});
+      const start=await call(owner,"full.job.start",{taskSessionId,idempotencyKey:"core-first-unit-test",command,timeoutMs:15000});
+      const settled=await waitFor("ordinary test job",async()=>{const r=await call(owner,"full.job.status",{taskSessionId,jobId:start.job.jobId});return r.job.state==="exited"&&!r.liveOwner?r:null;});
+      assert.equal(settled.job.exitCode,0);
+      assert.equal((await call(owner,"full.diagnostics.snapshot",diagnosticsInput)).gates.verificationPlanPresent,false);
+      console.log("PASS real test job without verification plan or indexing");
+    }
     const legacyJob=await direct(owner,{action:"terminal.start",command:platformCommand("Start-Sleep -Seconds 15","setTimeout(()=>{},15000)"),cwd:allowed});
     assert.ok(legacyJob.data.payload?.sessionId,JSON.stringify(legacyJob));
     await denied(owner,"full.job.start",{...command,idempotencyKey:"legacy-conflict"});
@@ -804,10 +835,12 @@ try{
   assert.equal((await call(owner,"full.workspace.read",{taskSessionId:mainId,relativePath:"fixture.txt"})).content,"unchanged");
   assert.ok((await call(owner,"full.workspace.read",{taskSessionId:isolatedId,relativePath:"src.ts"})).content.includes("return 2"));
   await denied(owner,"full.intelligence.search",{taskSessionId:isolatedId,query:"relayValue"});
+  if(intelligenceEnabled){
   const afterRefresh=await call(owner,"full.intelligence.refresh",{taskSessionId:isolatedId});
   assert.equal(afterRefresh.published,true);
   assert.ok(afterRefresh.baselineRevision.generation>impact.currentRevision.generation);
   assert.equal((await call(owner,"full.intelligence.context",{...contextInput,cursor:contextAck.cursor})).pack.mode,"full");
+  }
   if(durableJobId){
     const jobInput={taskSessionId:isolatedId,jobId:durableJobId};
     assert.equal((await call(owner,"full.job.status",jobInput)).job.exitCode,7);

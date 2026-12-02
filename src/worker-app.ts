@@ -29,7 +29,7 @@ import { automaticSessionContext } from "../packages/full-contracts/auto-session
 import { learnMonitorMetadata, monitorAccountId, monitorActivityId } from "../packages/full-contracts/monitor-metadata.mjs";
 import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
 import { REMOTE_FULL_OPERATIONS, parseRemoteFullRequest, createAuthorizedFullInvocation, CODING_PREPARE_OPERATION } from "../packages/full-contracts/remote-session.mjs";
-import { recommendCodingRoute, codingPrepareInput } from "./full-feature-routing.mjs";
+import { codingPrepareInput } from "./full-feature-routing.mjs";
 
 const SERVICE_VERSION = String(packageMetadata.version || "0.0.0");
 
@@ -264,11 +264,9 @@ async function prepareLearnContext(
     } catch { /* Learn context still works if usage telemetry is unavailable. */ }
   }
 
-  const codingRoute = recommendCodingRoute({ ...args, phase: relevance.phase, projectKey, agentId });
   return {
     ok: true,
     body: JSON.stringify({
-      ...(codingRoute ? { codingRoute } : {}),
       mode: args.phase || loadedIds.size ? "lazy-phase" : "explicit-one-shot",
       phase: relevance.phase,
       retrieval: loadedIds.size ? "incremental" : "initial",
@@ -1370,7 +1368,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   registerTool(
     "full_session",
     {
-      description: "Prefer full.coding.prepare for substantial coding on an agent advertising that capability. Input: {repoPath:verifiedGitCheckout,taskContext:{consumerId:'coding-task',query:'goal',phase:'implement',requirements:['criterion']}}. Reuse its returned taskSessionId. Authenticated conversation identity is reused; otherwise supply taskSessionId or a stable idempotencyKey. Use the exact absolute registered checkout path, including user-created worktrees. Optional expectedBranch and expectedHead (full hash) guard the baseline. Never switch to main on a binding error; use a fresh session if the existing binding is wrong. Omit repoPath only for an explicit ready workspace. Older Full: full.session.ensure → full.workspace.ensure → full.intelligence.refresh with taskContext. Choose a verified online agent; isolation requires explicit mode:isolated. Context is bounded source-navigation evidence, not proven root cause or passing tests. Read live paths with full.workspace.read (relativePaths), edit with full.workspace.edit, trace consumers/impact and expand only when needed. Prefer Legacy for simple work. Use full.job.start/read with optional waitMs up to 8000; success requires settled exitCode 0. Use full.verification.plan/record/assess for risk-based final checks; unverified criteria stay unresolved. Checkpoints optional for long tasks. Never retry unknown effects or switch agents silently; preserve partial progress. Full jobs enforce containment/ACL, not a filesystem sandbox. Session export/delete require confirmation; deletion requires terminal idle session and revision. No implicit Jira/Flowly re-fetch, approval or quality claim.",
+      description: "Optional Full session lifecycle, explicitly scoped workspaces, diagnostics and durable jobs. Use ordinary Core filesystem, search, edit and terminal tools for coding at every complexity; Full groups authorized chat activity automatically. No preparation, indexing or verification plan is required. Choose a verified online agent and reuse taskSessionId when explicitly managing a session. Bind the exact registered checkout; isolation requires explicit mode:isolated. Never switch to main after a binding error. For long owned jobs use full.job.start/read; confirm settled exitCode 0. Session export/delete require confirmation; deletion requires terminal idle session and revision. Retired intelligence/verification operations are compatibility-only for older agents that advertise them. Never retry uncertain effects.",
       inputSchema: { agentId: z.string().regex(/^[a-z0-9_-]{1,64}$/), operation: z.enum([...REMOTE_FULL_OPERATIONS] as [string, ...string[]]), input: z.record(z.string(), z.unknown()) },
       annotations: annotationsForTool("full_session", { readOnlyHint: false, destructiveHint: true }),
       ...oauthToolSecurity(),
@@ -1414,7 +1412,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   registerTool(
     "learn_prepare",
     {
-      description: LEARN_BASELINE_CONTEXT + " Lazy phase-aware Learn: call at initial context-sensitive work, then again ONLY when the intent materially changes (for example reading a card to implementing code). Specify phase if known; supply loadedMemoryIds from earlier preparedContext.items to return only new memories. Keep previous context and report each usage receipt once; never call on every tool. Fresh accounts work too. For coding, provide codingComplexity when known (simple or complex); follow codingRoute for substantial tasks and prefer a single Full preparation on a capable agent. No extra preparation for tiny edits.",
+      description: LEARN_BASELINE_CONTEXT + " Lazy phase-aware Learn: call at initial context-sensitive work, then again ONLY when the intent materially changes (for example reading a card to implementing code). Specify phase if known; supply loadedMemoryIds from earlier preparedContext.items to return only new memories. Keep previous context and report each usage receipt once; never call on every tool. Fresh accounts work too. Use ordinary Core tools for coding regardless of complexity; Full requires no separate preparation. No extra preparation for tiny edits.",
       inputSchema: {
         query: z.string().min(1).max(1200),
         codingComplexity: z.enum(["simple", "complex"]).optional(),
