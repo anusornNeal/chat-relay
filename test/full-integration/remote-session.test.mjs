@@ -120,27 +120,27 @@ test("supervised session provider isolates accounts, applies CAS and preserves d
   assert.equal(after.gap,true);
 });
 
-test("automatic session survives real Full host and Core binding cache restart without creating a workspace",async t=>{
-  const {createAutomaticSessionBinding}=await import("../../agent/auto-session-binding.mjs");
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-auto-session-")));
+test("explicit durable task sessions survive host restart without creating a workspace",async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-explicit-session-")));
   const sessionDirectory=path.join(root,"state");
   const artifact={artifactId:"b".repeat(64),executablePath:fileURLToPath(new URL("../../packages/full-runtime/src/host/bootstrap.mjs",import.meta.url)),capabilities:["full.host","full.sessions"]};
   let runtime;
   t.after(async()=>{await runtime?.dispose();await fs.rm(root,{recursive:true,force:true});});
   const boot=()=>startRemoteFull({agentId,bootstrap:{headless:true,artifact,sessionDirectory,coreRunnerId:randomUUID()}});
   runtime=await boot();
-  const binder=()=>createAutomaticSessionBinding({agentId,dispatch:p=>runtime.dispatch(p),available:()=>runtime.available});
-  let service=binder();
-  const context={accountId:owner.accountId,activityId:"act_"+"a".repeat(20)};
-  const [one,retry]=await Promise.all([service.resolve(context),service.resolve(context)]);
-  assert.ok(one);assert.equal(one,retry);
-  const two=await service.resolve({...context,activityId:"act_"+"b".repeat(20)});
-  assert.ok(two);assert.notEqual(one,two);
+  const ensure=async key=>{
+    const result=await runtime.dispatch(make("full.session.ensure",{intent:"create",idempotencyKey:key,title:"Explicit task"}));
+    assert.equal(result.ok,true);
+    return result.result.session.taskSessionId;
+  };
+  const one=await ensure("task-one");
+  assert.equal(await ensure("task-one"),one);
+  const two=await ensure("task-two");assert.notEqual(one,two);
   const before=await runtime.dispatch(make("full.session.snapshot",{taskSessionId:one}));
   assert.equal(before.ok,true);assert.equal(before.result.workspace,null);
   assert.equal((await runtime.dispatch(make("full.session.list",{}))).result.items.length,2);
   assert.equal((await runtime.dispatch(make("full.session.list",{},other))).result.items.length,0);
-  await runtime.dispose();runtime=await boot();service=binder();
-  assert.equal(await service.resolve(context),one);
+  await runtime.dispose();runtime=await boot();
+  assert.equal(await ensure("task-one"),one);
   assert.equal((await runtime.dispatch(make("full.session.list",{}))).result.items.length,2);
 });

@@ -92,7 +92,11 @@ component InlineItem inherits Rectangle {
     in property <Row> entry;
     in property <bool> selected;
     callback clicked();
-    height: root.entry.kind == "learn-summary" ? 88px : root.entry.kind == "meta" ? 28px : root.entry.kind == "activity" ? (root.entry.subtitle != "" || root.entry.added != "" || root.entry.removed != "" ? 44px : 32px) : root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk" ? 23px : root.entry.kind == "file" ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px;
+    height: root.entry.kind == "terminal-output" ? 180px : root.entry.kind == "learn-summary" ? 88px : root.entry.kind == "meta" ? 28px : root.entry.kind == "activity" ? (root.entry.subtitle != "" || root.entry.added != "" || root.entry.removed != "" ? 44px : 32px) : root.entry.kind == "diff-add" || root.entry.kind == "diff-del" || root.entry.kind == "diff-context" || root.entry.kind == "diff-hunk" ? 23px : root.entry.kind == "file" ? 42px : root.entry.kind == "advanced" ? 30px : root.entry.icon != "" ? 47px : 56px;
+    if root.entry.kind == "terminal-output": Rectangle {
+        x: 26px; width: parent.width - 26px; height: parent.height; background: #13161c;
+        TextEdit { x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px; text: root.entry.title; read-only: true; font-family: "Cascadia Mono"; font-size: 12px; }
+    }
     if root.entry.kind == "learn-summary": Rectangle {
         x: 26px; width: parent.width - 26px; height: parent.height; background: #191c23;
         Text {
@@ -136,7 +140,6 @@ export component RelayWindow inherits Window {
     init => { Palette.color-scheme = ColorScheme.dark; }
     private property <bool> show-about: false;
     private property <bool> show-menu: false;
-    in property <[Row]> sessions;
     in property <[Row]> rows;
     in property <bool> editor-open;
     in property <string> editor-title;
@@ -164,8 +167,6 @@ export component RelayWindow inherits Window {
     in property <string> content;
     in property <string> inspector;
     in property <string> panel-caption;
-    in property <bool> has-next;
-    in property <bool> has-previous;
     in property <bool> busy;
     in property <bool> can-quit;
     in-out property <int> tab: 0;
@@ -191,26 +192,6 @@ export component RelayWindow inherits Window {
         Rectangle { height: 1px; background: #292c34; }
         HorizontalLayout {
             spacing: 0;
-            Rectangle {
-                width: 218px; background: #121317;
-                VerticalLayout {
-                    padding: 10px; spacing: 7px;
-                    SmallButton { label: "Overview"; active: root.selected-id == ""; clicked => { root.overview(); } }
-                    Rectangle { height: 1px; background: #292c34; }
-                    Text { text: "Sessions"; color: #969ead; font-size: 12px; }
-                    if root.sessions.length == 0: Text { text: "No sessions yet"; color: #969ead; font-size: 12px; }
-                    ListView {
-                        vertical-stretch: 1;
-                        for session in root.sessions: Entry { entry: session; selected: root.selected-id == session.id; clicked => { root.select-session(session.id); } }
-                    }
-                    if root.has-next || root.has-previous: HorizontalLayout {
-                        SmallButton { label: "Previous"; enabled: root.has-previous && !root.busy; clicked => { root.page(-1); } }
-                        Rectangle { horizontal-stretch: 1; }
-                        SmallButton { label: "Next"; enabled: root.has-next && !root.busy; clicked => { root.page(1); } }
-                    }
-                }
-            }
-            Rectangle { width: 1px; background: #292c34; }
             Rectangle {
                 horizontal-stretch: 1;
                 VerticalLayout {

@@ -1,6 +1,6 @@
 # Chat Relay
 
-Remote MCP relay that lets ChatGPT work with your local computer through a Cloudflare-hosted relay. Use Lite for fast, general-purpose remote tools or [Full](#lite-or-full) for the same Core tools with a native activity monitor, automatic sessions, and optional durable jobs.
+Remote MCP relay that lets ChatGPT work with your local computer through a Cloudflare-hosted relay. Use Lite for fast, general-purpose remote tools or [Full](#lite-or-full) for the same Core tools with a native activity monitor and optional durable jobs.
 
 **Dashboard:** https://chat-relay.anusorn-hank.workers.dev/
 
@@ -65,18 +65,18 @@ npx @anusornneal/chat-relay@latest remote --root "C:\Users\you\Projects"
 
 ## Lite or Full?
 
-Full is an optional extension of the same local agent, not a separate relay, account, or coding model. Choose Lite for lightweight remote access, or Full for the same Core workflow with durable local sessions and a native activity monitor.
+Full is an optional extension of the same local agent, not a separate relay, account, or coding model. Choose Lite for lightweight remote access, or Full for the same Core workflow with a native activity monitor and optional managed jobs.
 
 | Capability | Lite | Full |
 | --- | --- | --- |
 | Files, terminal, processes, Learn, and optional desktop control | Yes | Yes |
 | Batched tools and compact terminal output | Yes | Yes |
-| Durable task sessions and checkpoints | — | Yes |
+| Explicit task sessions for managed execution and recovery | — | Optional |
 | Shared or explicitly isolated Git workspaces | — | Yes |
 | Managed jobs with cancellation and recovery (optional) | — | Yes |
 | Native activity monitor with changes, output, and evidence | — | GUI mode |
 
-**Official Full builds are currently available for Windows x64.** Lite remains the default on supported Node.js platforms; it does not download or start the Full runtime. Full headless provides automatic sessions and optional managed jobs without the desktop monitor.
+**Official Full builds are currently available for Windows x64.** Lite remains the default on supported Node.js platforms; it does not download or start the Full runtime. Full headless provides optional managed jobs without the desktop monitor.
 
 ### Start Full
 
@@ -96,17 +96,17 @@ Full downloads only the required, exact-version artifact from the matching [GitH
 
 ### Full capabilities — Core-first
 
-**Full = Lite's Core workflow + native activity monitor + automatic local sessions.** Use the same search, file, edit, and terminal tools in either mode, regardless of task complexity or model reasoning level. Full adds visibility and optional durable execution, not mandatory coding preparation, indexing, context packs, or verification plans.
+**Full = Lite's Core workflow + native activity monitor.** Use the same search, file, edit, and terminal tools in either mode, regardless of task complexity or model reasoning level. Full adds visibility and optional durable execution, not mandatory coding preparation, indexing, context packs, or verification plans.
 
-- **Native activity monitor.** View active and idle sessions, operation names, uptime, calls, file changes, output and available Learn details. Inspect recorded diffs in the resizable pane. History and previews are bounded and local.
-- **Automatic sessions.** Reliable authenticated conversation identity groups authorized ordinary tool activity into durable local sessions without extra model tool calls. A session is not a worktree.
+- **Native activity monitor.** View operation names, uptime, calls, file changes, command output and Learn details directly from the live activity timeline. Inspect recorded per-call diffs in the resizable pane. Keep only the latest 100 activity rows; bounded detail previews expire after 15 minutes or on agent restart.
+- **No automatic task sessions.** Ordinary Core calls do not create durable sessions, and monitor refresh does not query the session store. Existing durable records remain intact for explicit Full API use. The monitor does not require a task ID or a worktree.
 - **Optional workspace and managed jobs.** Bind an existing registered checkout or explicitly request isolation when necessary. Native containment, cancellation and recovery remain available for durable jobs. Ordinary terminal tools remain the default. No implicit worktree creation.
 
-Use Core tools for discovery, implementation, static review and risk-based build/test verification. Inspect actual test results. Full-specific sessions and jobs are optional, not prerequisites for ordinary coding.
+Use Core tools for discovery, implementation, static review and risk-based build/test verification. Inspect actual test results. Use explicit task sessions only when needed for optional managed execution, recovery, or scoped workspaces. They are not prerequisites for ordinary coding.
 
 ### Upgrade and compatibility
 
-New Full artifacts omit the retired Code Intelligence graph/parser, task-context/impact providers and structured Verification Engine. Existing session metadata is preserved; older agents remain interoperable with their advertised capabilities. Use a compatible Core/Full release and updated Worker/MCP catalog. Check capabilities with `list_agents` when needed. Benchmark results are not guarantees of model latency or task success.
+New Full artifacts omit the retired Code Intelligence graph/parser, task-context/impact providers and structured Verification Engine. Existing session metadata is preserved; older agents remain interoperable with their advertised capabilities. Update both the Core/Full release and Worker/MCP catalog for session-free monitoring and authenticated per-call details. Older Workers provide only limited legacy attribution; unowned or unattributed calls show generic activity without private details. Check capabilities with `list_agents` when needed. Benchmark results are not guarantees of model latency or task success.
 
 ## Self-hosting on your own Cloudflare account
 

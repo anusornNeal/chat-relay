@@ -25,7 +25,6 @@ import { LearnGateCache, preflightIdentity, preflightScope, preflightPreparation
 import type { AuthUser, Env } from "./env";
 import packageMetadata from "../package.json";
 import { fullUnavailable, hasFullSessionRequest } from "../packages/full-contracts/index.mjs";
-import { automaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { learnMonitorMetadata, monitorAccountId, monitorActivityId } from "../packages/full-contracts/monitor-metadata.mjs";
 import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
 import { REMOTE_FULL_OPERATIONS, parseRemoteFullRequest, createAuthorizedFullInvocation, CODING_PREPARE_OPERATION } from "../packages/full-contracts/remote-session.mjs";
@@ -1084,13 +1083,11 @@ async function callAgent(
     return { ok: false, body: JSON.stringify({ error: "permission_denied" }), agentId: requestedAgentId, statusCode: 403, errorSource: "relay", errorCode: "permission_denied" };
   }
   const stub = env.RELAY.get(env.RELAY.idFromName(resolved.agentId));
-  const activity = toolActivityContexts.get(user);
-  const autoSession = automaticSessionContext({accountId:user.id,activityId:activity?.activityId,reliableIdentity:activity?.reliableIdentity,scopes:resolved.scopes,action:(payload as any)?.action});
   const workerStartedAt = Date.now();
   const response = await stub.fetch(new Request("https://relay.internal/relay", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ payload, ...(autoSession ? {autoSession} : {}) }),
+    body: JSON.stringify({ payload, monitorAccountId:user.id }),
   }));
   const body = await response.text();
 
@@ -1368,7 +1365,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   registerTool(
     "full_session",
     {
-      description: "Optional Full session lifecycle, explicitly scoped workspaces, diagnostics and durable jobs. Use ordinary Core filesystem, search, edit and terminal tools for coding at every complexity; Full groups authorized chat activity automatically. No preparation, indexing or verification plan is required. Choose a verified online agent and reuse taskSessionId when explicitly managing a session. Bind the exact registered checkout; isolation requires explicit mode:isolated. Never switch to main after a binding error. For long owned jobs use full.job.start/read; confirm settled exitCode 0. Session export/delete require confirmation; deletion requires terminal idle session and revision. Retired intelligence/verification operations are compatibility-only for older agents that advertise them. Never retry uncertain effects.",
+      description: "Optional Full session lifecycle, explicitly scoped workspaces, diagnostics and durable jobs. Use ordinary Core filesystem, search, edit and terminal tools for coding at every complexity; Full monitors authorized local tool activity without creating task sessions. No preparation, indexing or verification plan is required. Choose a verified online agent and reuse taskSessionId when explicitly managing a session. Bind the exact registered checkout; isolation requires explicit mode:isolated. Never switch to main after a binding error. For long owned jobs use full.job.start/read; confirm settled exitCode 0. Session export/delete require confirmation; deletion requires terminal idle session and revision. Retired intelligence/verification operations are compatibility-only for older agents that advertise them. Never retry uncertain effects.",
       inputSchema: { agentId: z.string().regex(/^[a-z0-9_-]{1,64}$/), operation: z.enum([...REMOTE_FULL_OPERATIONS] as [string, ...string[]]), input: z.record(z.string(), z.unknown()) },
       annotations: annotationsForTool("full_session", { readOnlyHint: false, destructiveHint: true }),
       ...oauthToolSecurity(),
@@ -2416,7 +2413,7 @@ async function handleDirectRelay(request: Request, env: Env, user: AuthUser): Pr
     method: "POST",
     headers: { "content-type": "application/json" },
     // Never forward caller-supplied internal envelope metadata.
-    body: JSON.stringify({payload:body.payload}),
+    body: JSON.stringify({payload:body.payload,monitorAccountId:user.id}),
   }));
 }
 

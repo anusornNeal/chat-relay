@@ -9,7 +9,6 @@ import workerApp, { publishDashboard } from "./worker-app";
 import { MAX_BYTES, error, hasPayload } from "./http-utils";
 import { monitorAccountId, monitorActivityId, normalizeLearnMonitorMetadata } from "../packages/full-contracts/monitor-metadata.mjs";
 import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
-import { validAutomaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { relayResultHeaders } from "./relay-result";
 import type { Env } from "./env";
 
@@ -680,8 +679,9 @@ export class Relay extends DurableObject {
         maxResponseBytes: isNativeScreenshot ? MAX_NATIVE_SCREENSHOT_RESPONSE_BYTES : MAX_BYTES,
       });
       try {
-        const autoSession = (body as any).autoSession;
-        agent.send(JSON.stringify({ requestId, payload: body.payload, ...(validAutomaticSessionContext(autoSession) ? {autoSession} : {}) }));
+        // This value is set by the authenticated Worker, never a public caller.
+        const owner = monitorAccountId((body as any).monitorAccountId);
+        agent.send(JSON.stringify({ requestId, payload: body.payload, ...(owner ? {monitorAccountId:owner} : {}) }));
       } catch {
         this.disconnect(agent);
       }

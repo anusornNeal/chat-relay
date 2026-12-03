@@ -177,7 +177,7 @@ try{
   await waitFor("verified Full agent",configReady,45000);
   console.log("PASS signed candidate -> actual CLI -> supervised host -> local Worker");
 
-  if(process.argv.includes("--auto-session-only")){
+  if(process.argv.includes("--monitor-only")||process.argv.includes("--auto-session-only")){
     const rpc=async(token,name,args,conversation,transport)=>{
       const response=await fetch(base+"/mcp?key="+encodeURIComponent(token),{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream",...(transport?{"mcp-session-id":transport}:{})},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args,...(conversation?{_meta:{"openai/session":conversation}}:{})}}),signal:AbortSignal.timeout(20000)});
       const body=await response.text();assert.ok(response.ok,body);
@@ -195,9 +195,7 @@ try{
     assert.equal((await list()).length,0);
     await prepare(owner,"qa-chat-a");await prepare(owner,"qa-chat-b");
     await Promise.all([read(owner,"qa-chat-a"),read(owner,"qa-chat-a"),read(owner,"qa-chat-b")]);
-    const sessions=await waitFor("two durable automatic sessions",async()=>{const rows=await list();return rows.length===2?rows:null;});
-    const ids=sessions.map(s=>s.taskSessionId).sort();
-    for(const taskSessionId of ids)assert.equal((await call(owner,"full.session.snapshot",{taskSessionId})).workspace,null);
+    assert.equal((await list()).length,0,"ordinary chat calls must not create durable sessions");
     await read(owner,"qa-chat-a");
     await read(owner,undefined);
     await read(owner,undefined,"transport-only");
@@ -205,13 +203,13 @@ try{
     await admin("/admin/grants",{userId:reader.user.id,agentId,scopes:["read"]});
     await waitFor("read grant",async()=>succeeded(await rawCall(reader.token,"full.session.list",{})));
     await prepare(reader.token,"qa-chat-a");await read(reader.token,"qa-chat-a");
-    const spoof=await post("/relay?agentId="+agentId,reader.token,{payload:{action:"fs.read",path:fixtureFile},autoSession:{accountId:creds.user.id,activityId:"act_"+"f".repeat(20)}});
+    const spoof=await post("/relay?agentId="+agentId,reader.token,{payload:{action:"fs.read",path:fixtureFile},monitorAccountId:creds.user.id,autoSession:{accountId:creds.user.id,activityId:"act_"+"f".repeat(20)}});
     assert.ok(spoof.ok&&spoof.data.payload?.content==="unchanged",JSON.stringify(spoof));
     await pause(250);
-    assert.deepEqual((await list()).map(s=>s.taskSessionId).sort(),ids);
+    assert.equal((await list()).length,0);
     assert.equal((await list(reader.token)).length,0);
     assert.equal(gitList(),before);
-    console.log(JSON.stringify({ok:true,automaticSessions:2,concurrentCallsDeduplicated:true,unreliableIdentityUnassigned:true,readOnlyUnassigned:true,spoofRejected:true,worktreesCreated:0,scope:"actual local MCP Worker, authenticated WebSocket, installed fixture Full Core and durable host"}));
+    console.log(JSON.stringify({ok:true,automaticSessions:0,concurrentCallsCreateNoSessions:true,unreliableIdentityUnassigned:true,readOnlyUnassigned:true,callerAttributionIgnored:true,worktreesCreated:0,scope:"actual local MCP Worker, authenticated WebSocket, installed fixture Full Core and durable host"}));
   }else{
   const input={intent:"create",idempotencyKey:"one",title:"Shared title"};
   const first=await call(owner,"full.session.ensure",input),id=first.session.taskSessionId;

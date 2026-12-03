@@ -168,7 +168,7 @@ test("local monitor snapshots and historical diff never authorize through Cloudf
    await service.command({action:"changes.list",input:{taskSessionId:"s"}});
    await service.command({action:"changes.diff",input:{taskSessionId:"s",relativePath:"a.kt"}});
  }
- assert.equal(authCalls,0);assert.equal(dispatchCalls,4);
+ assert.equal(authCalls,0);assert.equal(dispatchCalls,0);
  await assert.rejects(service.command({action:"job.output",input:{taskSessionId:"s",jobId:"j",afterSeq:0}}),/offline/);
  assert.equal(authCalls,1);
  const view=await service.snapshot({cursor,consumerId:"gui"});

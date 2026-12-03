@@ -74,6 +74,8 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
   const scopeId=createHash("sha256").update(JSON.stringify([principal.accountId,principal.agentId])).digest("hex").slice(0,32);
   function completed(parsed,result){
     if(parsed?.principal?.accountId!==principal.accountId||parsed.principal.agentId!==principal.agentId)return false;
+    // Core already records explicit Full operations in its bounded activity ring.
+    if(localMonitor)return false;
     // Reads performed to render the GUI must never invalidate that same GUI;
     // otherwise each refresh would create a self-sustaining request loop.
     if(["full.session.list","full.session.snapshot","full.session.export","full.session.delete","full.job.read"].includes(parsed.operation))return false;
@@ -146,6 +148,14 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         sessionAccess:"unavailable",monitor:{...monitor,activity:[]},commands:{"job.output":{available:false,reason:"Session access unavailable"},"changes.list":{available:false,reason:"Session access unavailable"},"changes.diff":{available:false,reason:"Session access unavailable"},"agent.quit":commandAvailability()["agent.quit"]},terminalEnabled:false};
     }
     const commands=commandAvailability(),terminal=commands["job.output"].available;
+    // Normal GUI refresh never loads or projects the durable session store.
+    // Existing task records remain available through the explicit Full API.
+    if(localMonitor){
+      const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions:[],detail:null,selectedUnavailable:!!input.selectedId,next:null,partial:false,commands,monitor,monitorOnly:true,sessionAccess:"available",terminalEnabled:terminal,activityRetention:"Last 100 local activity rows; details expire after 15 minutes"};
+      while(Buffer.byteLength(JSON.stringify(view))>56000&&monitor?.activity?.length){monitor.activity.shift();view.partial=true;}
+      require(Buffer.byteLength(JSON.stringify(view))<=56000,"full_response_too_large");
+      return view;
+    }
     const liveById=new Map();
     if(Array.isArray(sessionPresence)){
       for(const entry of sessionPresence.slice(0,127))if(id(entry.taskSessionId)&&Number.isFinite(entry.ageMs))liveById.set(entry.taskSessionId,entry);
@@ -238,8 +248,9 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       require(typeof monitorDetails==="function","full_invalid_presentation_input");
       const value=monitorDetails(input.activityId,input.fileId);
       require(value?.activityId===input.activityId&&Buffer.byteLength(JSON.stringify(value))<=48000,"full_invalid_presentation_result");
-      // Terminal previews are served only by the scoped terminal-output route.
+      // Only owner-scoped, redacted captured output is eligible for the local monitor.
       const {terminal:privateOutput,...view}=value;
+      if(action==="activity.detail"&&localTerminal&&privateOutput)return {...view,available:true,terminal:privateOutput};
       return view;
     }
     if(action==="changes.list"||action==="changes.diff"){

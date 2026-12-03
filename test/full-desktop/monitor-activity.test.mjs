@@ -94,14 +94,13 @@ test("Learn projection retains bounded names and scope, never memory content or 
   assert.deepEqual(learnMonitorMetadata("learn_usage_report",{evaluated:3,applied:2,verified:1}),{evaluated:3,applied:2,verified:1});
   assert.equal(normalizeLearnMonitorMetadata({evaluated:1,applied:2,verified:0}),null);
 });
-test("Learn rows bind only to the matching reliable conversation and expire with the FIFO",()=>{
+test("Learn rows stay independent of chat sessions and expire with the FIFO",()=>{
   const monitor=createMonitorActivity();
   const a="act_"+"a".repeat(20),b="act_"+"b".repeat(20);
   for(const conversation of [a,b])monitor.accept("learn",{monitorConversationId:conversation,activity:{tool:"learn_prepare",ok:true,metadata:{retrieved:1,items:[{key:"rule",scope:"global",kind:"workflow",content:"do not retain"}]}}});
-  assert.equal(monitor.bindConversation(a,"task-a"),true);
-  assert.equal(monitor.bindConversation(a,"task-b"),false);
   const rows=monitor.snapshot().activity;
-  assert.equal(rows[0].taskSessionId,"task-a");assert.equal(rows[1].taskSessionId,null);
+  assert.ok(rows.every(row=>row.taskSessionId===null));
+  assert.equal(monitor.bindConversation,undefined);
   assert.equal(rows[0].operation,"Load 1 Learn memory");
   assert.ok(!JSON.stringify(rows).includes(a));
   const detail=monitor.detail(rows[0].requestId);

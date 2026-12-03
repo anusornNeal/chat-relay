@@ -518,7 +518,7 @@ fn diff_rows(value: &Value) -> Vec<Row> {
     rows
 }
 fn can_expand(event: &Value) -> bool {
-    event["hasDetails"] == true
+    event["hasDetails"] == true || event["hasOutput"] == true
 }
 fn activity_detail(event: &Value) -> String {
     let project = text(event, "project");
@@ -700,7 +700,6 @@ pub struct App {
     snapshot_at: Instant,
     tick_scheduled: bool,
     uptime_tick_scheduled: bool,
-    session_timer: slint::Timer,
     output: String,
     next_seq: u64,
     output_job: String,
@@ -750,7 +749,6 @@ impl App {
             snapshot_at: Instant::now(),
             tick_scheduled: false,
             uptime_tick_scheduled: false,
-            session_timer: slint::Timer::default(),
             output: String::new(),
             next_seq: 0,
             output_job: String::new(),
@@ -905,7 +903,6 @@ impl App {
         }
         self.remember();
         self.closed = true;
-        self.session_timer.stop();
         self.cancel();
         self.snapshot = Value::Null;
         self.clear_content();
@@ -924,7 +921,6 @@ impl App {
         }
     }
     pub fn disconnected(&mut self) {
-        self.session_timer.stop();
         if !self.visible() {
             return;
         }
@@ -1228,34 +1224,6 @@ impl App {
             })
         });
     }
-    // Re-render locally at the next liveness boundary, without requesting a snapshot.
-    fn schedule_session_tick(&self) {
-        self.session_timer.stop();
-        if !self.visible() {
-            return;
-        }
-        let elapsed = self.snapshot_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let next = self
-            .sessions()
-            .iter()
-            .chain(std::iter::once(self.detail()))
-            .flat_map(|s| [s["activeForMs"].as_u64(), s["visibleForMs"].as_u64()])
-            .flatten()
-            .filter(|ms| *ms > elapsed)
-            .min();
-        if let Some(ms) = next {
-            self.session_timer.start(
-                slint::TimerMode::SingleShot,
-                Duration::from_millis(ms - elapsed),
-                || {
-                    crate::with_app(|a| {
-                        a.render();
-                        a.schedule_session_tick();
-                    })
-                },
-            );
-        }
-    }
     fn schedule_tick(&mut self) {
         if self.tick_scheduled
             || !self.visible()
@@ -1458,7 +1426,7 @@ impl App {
                                 self.after.clear();
                                 follow = true;
                             }
-                            if !scope.is_empty() && authorized {
+                            if !scope.is_empty() && authorized && value["monitorOnly"] != true {
                                 if let Some((old, id, tab)) = &self.saved {
                                     if old == &scope {
                                         self.selected = Some(id.clone());
@@ -1470,6 +1438,7 @@ impl App {
                             self.scope = scope;
                         }
                         if !authorized
+                            || (value["monitorOnly"] == true && self.selected.is_some())
                             || (value["selectedUnavailable"] == true && selected == self.selected)
                         {
                             self.selected = None;
@@ -1664,7 +1633,6 @@ impl App {
         }
         self.schedule_tick();
         self.schedule_uptime_tick();
-        self.schedule_session_tick();
         if let Some(path) = self.pending_diff.take() {
             self.open_diff(path);
             if self.busy {
@@ -1787,7 +1755,35 @@ impl App {
                 "meta",
             ));
         }
-        if self.inline_data.is_null() && event["hasDetails"] == true {
+        if let Some(terminal) = self.inline_data.get("terminal") {
+            let exit = terminal["exitCode"]
+                .as_i64()
+                .map(|n| format!(" · exit {n}"))
+                .unwrap_or_default();
+            let partial = if terminal["partial"] == true {
+                " · bounded preview"
+            } else {
+                ""
+            };
+            rows.push(passive(
+                "terminal-caption",
+                &format!("Terminal output{exit}{partial}"),
+                "",
+                "",
+                "meta",
+            ));
+            let output = text(terminal, "text");
+            if !output.is_empty() {
+                rows.push(passive(
+                    "terminal-output",
+                    output,
+                    "",
+                    "",
+                    "terminal-output",
+                ));
+            }
+        }
+        if self.inline_data.is_null() && can_expand(event) {
             rows.push(passive(
                 "inline-wait",
                 "Loading call details…",
@@ -2082,7 +2078,11 @@ impl App {
                     for index in (start..end).rev() {
                         let mut item = self.timeline_row(&events[index], index, elapsed);
                         item.depth = 1;
+                        let expanded = item.expanded;
                         rows.push(item);
+                        if expanded {
+                            self.append_inline_activity(&events[index], &mut rows, elapsed);
+                        }
                     }
                 }
             } else {
@@ -2150,25 +2150,7 @@ impl App {
         w.set_notice(self.notice.as_str().into());
         w.set_busy(self.busy || self.quitting);
         w.set_can_quit(self.available("agent.quit") && !self.quitting);
-        w.set_has_next(!text(&self.snapshot, "next").is_empty());
-        w.set_has_previous(!self.pages.is_empty());
         w.set_inspector(self.inspector.as_str().into());
-        let sessions = self
-            .sessions()
-            .iter()
-            .take(100)
-            .filter(|s| transport::valid_id(text(s, "taskSessionId")))
-            .filter(|s| {
-                s["taskSessionId"] == selected
-                    || !s["visibleForMs"]
-                        .as_u64()
-                        .is_some_and(|ms| elapsed_ms >= ms)
-            })
-            .map(|s| session_display_at(s, elapsed_ms))
-            .collect::<Vec<_>>();
-        if !update_rows(&w.get_sessions(), &sessions) {
-            w.set_sessions(model(sessions));
-        }
         let mut rows = vec![];
         let mut caption = String::new();
         if self.tab == 0 {

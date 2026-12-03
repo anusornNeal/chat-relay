@@ -12,7 +12,7 @@ import { buildAgentHello } from "./protocol.mjs";
 import { createCoreEventBridge, fullUnavailable, hasFullSessionRequest } from "./full-bridge.mjs";
 import { takeFullBootstrap, FULL_STARTUP_EXIT_CODE } from "./full-session-dispatch.mjs";
 import { startSupervisedFull } from "./full-runtime-supervisor.mjs";
-import { createAutomaticSessionBinding } from "./auto-session-binding.mjs";
+import { validAutomaticSessionContext } from "../packages/full-contracts/auto-session.mjs";
 import { createParentAuthorizationClient } from "./full-desktop-auth.mjs";
 import {
   AgentLifecycle,
@@ -51,7 +51,6 @@ const monitorEnabled=fullBootstrap?.headless===false;
 const monitorAccountId=monitorEnabled?fullBootstrap.localPrincipal?.accountId:null;
 const monitorTerminalEnabled=monitorEnabled&&fullBootstrap.localPrincipal?.scopes?.includes("terminal")===true;
 const monitorActivity=monitorEnabled?createMonitorActivity():null;
-const automaticSessions=fullBootstrap?createAutomaticSessionBinding({agentId,available:()=>!stopping&&!reauthorizationRequired&&fullRuntime?.available===true,dispatch:invocation=>fullRuntime.dispatch(invocation)}):null;
 function monitorSnapshot(){
   const connection=connectionState.snapshot();
   let relayHost="";try{relayHost=new URL(relayUrl).host.slice(0,200);}catch{}
@@ -62,7 +61,9 @@ function monitorSnapshot(){
 }
 function emitUi(event, payload = {}, activityDetails = null) {
   if(monitorEnabled&&fullRuntime){
-    if(monitorActivity.accept(event,activityDetails?{...payload,activityDetails}:payload)||event==="connection"||event==="system")fullRuntime.monitorChanged();
+    // For other accounts or old unattributed requests, retain only generic call counts/labels.
+    const localPayload=event==="tool:start"&&payload.monitorOwned!==true?{requestId:payload.requestId,action:payload.action,requestBytes:payload.requestBytes}:payload;
+    if(monitorActivity.accept(event,activityDetails?{...localPayload,activityDetails}:localPayload)||event==="connection"||event==="system")fullRuntime.monitorChanged();
   }
   if (!ipcUiEnabled || typeof process.send !== "function") return;
   try { process.send({ type: "chat-relay-ui", event, at: new Date().toISOString(), ...payload }); } catch {}
@@ -584,11 +585,7 @@ function connect() {
       const activity = message.activity && typeof message.activity === "object" ? message.activity : null;
       const change = message.change && typeof message.change === "object" ? message.change : null;
       if(monitorEnabled&&activity?.accountId&&activity.accountId!==monitorAccountId)return;
-      const learnContext=monitorEnabled&&activity?.accountId===monitorAccountId&&activity.activityId?{accountId:activity.accountId,activityId:activity.activityId}:null;
-      const learnSessionId=learnContext?automaticSessions?.lookup(learnContext):null;
       emitUi("learn", {
-        ...(learnContext?{monitorConversationId:learnContext.activityId}:{}),
-        ...(learnSessionId?{monitorTaskSessionId:learnSessionId}:{}),
         ...(activity ? { activity } : {}),
         ...(change ? { change } : {}),
       });
@@ -612,28 +609,21 @@ function connect() {
     const callSummary = humanizeToolCall(message.payload);
     const uiActivity = describeToolActivity(message.payload, files.getRoots(), recentToolProjects);
     const requestBytes = Buffer.byteLength(JSON.stringify(message), "utf8");
-    const ownedFull=action==="full.invoke"&&monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId&&message.payload?.principal?.agentId===agentId;
-    const autoContext=automaticSessions&&action!=="full.invoke"&&message.autoSession&&(!monitorEnabled||message.autoSession.accountId===monitorAccountId)?message.autoSession:null;
-    const autoSessionId=autoContext?automaticSessions.lookup(autoContext):null;
+    const ownedFull=action==="full.invoke"&&!!monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId&&message.payload?.principal?.agentId===agentId;
+    // Old Workers may still supply their authenticated attribution hint.
+    // Use only the account for display authorization, never resolve a session.
+    const observedAccount=monitorEnabled?(message.monitorAccountId??(validAutomaticSessionContext(message.autoSession)?message.autoSession.accountId:null)):null;
+    const ownedCore=action!=="full.invoke"&&monitorEnabled&&!!monitorAccountId&&observedAccount===monitorAccountId;
     const pollTarget=ownedFull&&message.payload.operation==="full.job.read"?message.payload.input?.jobId:action==="terminal.read"||action==="terminal.read.compact"?message.payload.sessionId:null;
-    const pollOwner=ownedFull?[message.payload.principal.accountId,message.payload.input?.taskSessionId]:autoContext?[autoContext.accountId,autoContext.activityId]:null;
+    const pollOwner=ownedFull?[message.payload.principal.accountId,message.payload.input?.taskSessionId]:ownedCore?[monitorAccountId]:null;
     const monitorPollKey=monitorEnabled&&pollOwner&&typeof pollTarget==="string"&&pollTarget.length>0&&pollTarget.length<=256?createHash("sha256").update(JSON.stringify([pollOwner,pollTarget])).digest("hex").slice(0,24):null;
-    const capture=monitorEnabled&&(action!=="full.invoke"||ownedFull)?captureActivityFor(message.payload):null;
+    const capture=monitorEnabled&&(ownedCore||ownedFull)?captureActivityFor(message.payload):null;
     const captured=result=>{try{return finishActivityCapture(capture,message.payload,result);}catch{return null;}};
     emitUi("tool:start", { requestId: message.requestId, action, summary: callSummary, ...uiActivity, requestBytes,
       ...(monitorPollKey?{monitorPollKey}:{}),
-      ...(monitorEnabled&&(action!=="full.invoke"||ownedFull)?describeLocalSearch(message.payload):{}),
-      ...(ownedFull?{monitorAction:message.payload.operation,monitorOperation:describeFullMonitorActivity(message.payload.operation,message.payload.input),monitorTaskSessionId:message.payload.input?.taskSessionId}:autoSessionId?{monitorTaskSessionId:autoSessionId}:{}) });
-    // Automatic attribution never changes the legacy command, its authority,
-    // or its workspace. One local ensure is shared by concurrent first calls.
-    if(autoContext&&!autoSessionId){
-      void automaticSessions.resolve(autoContext).then(id=>{
-        if(!id||!monitorActivity)return;
-        const callBound=monitorActivity.bindSession(message.requestId,id);
-        const learnBound=monitorActivity.bindConversation(autoContext.activityId,id);
-        if(callBound||learnBound)fullRuntime?.monitorChanged();
-      }).catch(()=>{});
-    }
+      ...(monitorEnabled&&(ownedCore||ownedFull)?describeLocalSearch(message.payload):{}),
+      ...(ownedFull?{monitorAction:message.payload.operation,monitorOperation:describeFullMonitorActivity(message.payload.operation,message.payload.input),monitorTaskSessionId:message.payload.input?.taskSessionId}:{}),
+      monitorOwned:ownedCore||ownedFull });
     fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);
     let scheduleMeta = { lane: "unknown", queueWaitMs: 0, queueDepthAtStart: 0, activeAtStart: 0 };
     let handlerDurationMs = 0;
@@ -682,8 +672,8 @@ function connect() {
       const responseBytes = Buffer.byteLength(serializeResponse(message.requestId, result, responseMeta), "utf8");
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, result); } catch {}
       let activityDetails=captured(result);
-      if(monitorTerminalEnabled&&autoContext?.accountId===monitorAccountId){
-        const terminal=observedTerminalResult(action,result);
+      if(monitorTerminalEnabled&&(ownedCore||ownedFull)){
+        const terminal=ownedFull?observedTerminalResult(message.payload.operation,result?.result):observedTerminalResult(action,result);
         if(terminal)activityDetails={...(activityDetails??{files:[],omitted:0}),terminal};
       }
       if(ownedFull&&message.payload.operation==="full.coding.prepare"&&result?.result?.taskSessionId){
@@ -703,7 +693,6 @@ function connect() {
         ...(result && typeof result === "object" && result.ok === false && result.error ? { error: String(result.error) } : partialFailure?{error:"partial_failure"}:{}),
       },activityDetails);
       if(action==="full.invoke"&&message.payload.operation==="full.session.delete"&&result?.ok===true&&result.result?.acknowledged===true){
-        automaticSessions?.forget(message.payload.principal.accountId,message.payload.input.taskSessionId);
         if(ownedFull)monitorActivity?.forgetSession(message.payload.input.taskSessionId);
       }
       fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, {

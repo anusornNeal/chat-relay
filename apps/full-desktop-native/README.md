@@ -34,16 +34,15 @@ node scripts/full-packaging/slint-smoke.mjs apps/full-desktop-native/target/rele
 ```
 
 Fixture exercises actual Windows UI and authenticated IPC: Thai title,
-session selection, read-only changes and diff, output, evidence, close to
-tray, no hidden snapshot polling, event-triggered reopen, authorization
+a session-free activity timeline, read-only per-call changes and diff, bounded
+inline terminal output, close to tray, no hidden snapshot polling, event-triggered reopen, authorization
 denial and explicitly confirmed Quit. The release binary was tested on
 Windows with RTSS and MSI Afterburner running. Private memory in r2:
 65,433,600 bytes open and 62,881,792 bytes in tray. This is one process
 and one fixture, not total Agent tree memory or a long-term soak.
 
 The native UI is a first candidate, not a claim of full REL-61 visual parity:
-diff is a selectable read-only text view, selection/tab restore is
-in-process, and native typography, text-input/IME, clipboard, keyboard,
+diff is a selectable read-only text view, and native typography, text-input/IME, clipboard, keyboard,
 layout and cross-platform QA still require broader validation. The legacy
 Tauri package path remains available as rollback; the regular release
 matrix is not switched until native cross-platform qualification. No
