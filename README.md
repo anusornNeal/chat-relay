@@ -98,7 +98,7 @@ Full downloads only the required, exact-version artifact from the matching [GitH
 
 **Full = Lite's Core workflow + native activity monitor.** Use the same search, file, edit, and terminal tools in either mode, regardless of task complexity or model reasoning level. Full adds visibility and optional durable execution, not mandatory coding preparation, indexing, context packs, or verification plans.
 
-- **Native activity monitor.** View operation names, uptime, calls, file changes, command output and Learn details directly from the live activity timeline. Inspect recorded per-call diffs in the resizable pane. Keep only the latest 100 activity rows; bounded detail previews expire after 15 minutes or on agent restart.
+- **Native activity monitor.** View operation names, uptime, calls, file changes, command output and Learn details directly from the live activity timeline. Inspect recorded per-call diffs in the resizable pane. Keep the latest 100 lightweight activity summaries across the local monitor; bounded diff/output previews expire after 15 minutes or on agent restart. Large snapshots shorten optional labels rather than dropping calls that still fit the retention window.
 - **No automatic task sessions.** Ordinary Core calls do not create durable sessions, and monitor refresh does not query the session store. Existing durable records remain intact for explicit Full API use. The monitor does not require a task ID or a worktree.
 - **Optional workspace and managed jobs.** Bind an existing registered checkout or explicitly request isolation when necessary. Native containment, cancellation and recovery remain available for durable jobs. Ordinary terminal tools remain the default. No implicit worktree creation.
 

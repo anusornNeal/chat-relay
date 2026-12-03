@@ -2276,6 +2276,18 @@ impl App {
                 self.output_notice.clone()
             };
         }
+        if self.tab == 0 && self.snapshot["activityCompacted"] == true {
+            if !caption.is_empty() {
+                caption.push_str(" · ");
+            }
+            caption.push_str("Some activity labels shortened");
+        }
+        if self.tab == 0 && self.snapshot["monitorOnly"] == true && self.snapshot["partial"] == true {
+            if !caption.is_empty() {
+                caption.push_str(" · ");
+            }
+            caption.push_str("Some activity rows could not fit");
+        }
         if d["historyGap"] == true || d["detailPartial"] == true {
             if !caption.is_empty() {
                 caption.push_str(" · ");

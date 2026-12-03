@@ -16,6 +16,75 @@ const require=(ok,code)=>{if(!ok)throw new FullContractError(code);};
 const text=(v,n=512)=>typeof v==="string"?v.slice(0,n).toWellFormed():"";
 import {redactPresentationText} from "./presentation-redaction.mjs";
 export {redactPresentationText};
+// The authenticated local pipe has a 64 KiB frame ceiling. Keep the existing
+// safety margin and fit metadata inside it, not by evicting retained calls.
+// Empty fields have the same meaning as absent fields for both GUI readers.
+const PRESENTATION_BYTES=56000;
+const jsonBytes=value=>Buffer.byteLength(JSON.stringify(value));
+const sparseActivity=row=>Object.fromEntries(Object.entries(row).filter(([key,value])=>
+  key==="taskSessionId"||key==="ok"||key==="hasDetails"||value!==null&&value!==undefined&&value!==""));
+// Fit by encoded JSON bytes, including UTF-8, quotes and escaped backslashes.
+// Redaction has already happened; never revisit raw commands or file contents.
+function boundedJsonText(value,budget){
+  if(jsonBytes(value)<=budget)return value;
+  if(budget<jsonBytes("…"))return "";
+  const points=Array.from(value);
+  let low=0,high=points.length;
+  while(low<high){
+    const mid=Math.ceil((low+high)/2);
+    if(jsonBytes(points.slice(0,mid).join("")+"…")<=budget)low=mid;
+    else high=mid-1;
+  }
+  return points.slice(0,low).join("")+"…";
+}
+function compactActivity(row,budget){
+  if(jsonBytes(row)<=budget)return row;
+  // Keep fields used for row identity, grouping, actions, outcomes, timing,
+  // change counts and detail availability. Optional labels share leftover bytes.
+  const compact={};
+  for(const key of ["requestId","action","time","status","ok","hasDetails","hasOutput","durationMs","elapsedMs","exitCode","pollKey","additions","deletions","taskSessionId"]){
+    if(Object.hasOwn(row,key))compact[key]=row[key];
+  }
+  // A session id is redundant in the selected-only view. Poll keys are already
+  // owner-scoped. These optional routing fields are last-resort sacrifices,
+  // never an activity id or the permission-filtered detail flags.
+  if(jsonBytes(compact)>budget)delete compact.taskSessionId;
+  if(jsonBytes(compact)>budget)delete compact.pollKey;
+  let remaining=budget-jsonBytes(compact);
+  const labelKeys=["operation","project","error","detail","query","searchScope"];
+  const labelCaps={operation:112,project:76,error:72,detail:128,query:128,searchScope:64};
+  for(const key of [...labelKeys,"category","icon","at","type","requestBytes","responseBytes"]){
+    const value=row[key];
+    if(value===undefined||value===null||value==="")continue;
+    const overhead=jsonBytes(key)+2; // comma and colon
+    // A single unusually long label must not starve the other visible fields.
+    const next=typeof value==="string"?boundedJsonText(value,Math.min(remaining-overhead,labelCaps[key]??Infinity)):value;
+    if(next===""||jsonBytes(next)+overhead>remaining)continue;
+    compact[key]=next;
+    remaining-=jsonBytes(next)+overhead;
+  }
+  return compact;
+}
+function fitActivityFrame(view,holder){
+  if(!holder?.activity?.length||jsonBytes(view)<=PRESENTATION_BYTES)return;
+  holder.activity=holder.activity.map(sparseActivity);
+  if(jsonBytes(view)<=PRESENTATION_BYTES)return;
+  view.activityCompacted=true;
+  const rows=holder.activity;
+  holder.activity=[];
+  const budget=PRESENTATION_BYTES-jsonBytes(view)-Math.max(0,rows.length-1);
+  // Short rows use only their actual bytes. Distribute remaining space fairly
+  // among long rows, irrespective of their chronological position.
+  const sizes=rows.map(jsonBytes).sort((a,b)=>a-b);
+  let remaining=budget,count=sizes.length;
+  for(const size of sizes){
+    if(size>Math.floor(remaining/count))break;
+    remaining-=size;count--;
+  }
+  const perRow=count?Math.max(0,Math.floor(remaining/count)):0;
+  holder.activity=rows.map(row=>compactActivity(row,perRow));
+}
+
 const recordedJobPrefix="recorded-";
 const recordedChange=/^recorded:(monitor-[0-9]+):([0-9]|1[0-9])$/;
 const jobView=job=>job?{jobId:job.jobId,state:job.state,exitCode:job.exitCode??null,signal:job.signal??null}:null;
@@ -152,8 +221,11 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     // Existing task records remain available through the explicit Full API.
     if(localMonitor){
       const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions:[],detail:null,selectedUnavailable:!!input.selectedId,next:null,partial:false,commands,monitor,monitorOnly:true,sessionAccess:"available",terminalEnabled:terminal,activityRetention:"Last 100 local activity rows; details expire after 15 minutes"};
-      while(Buffer.byteLength(JSON.stringify(view))>56000&&monitor?.activity?.length){monitor.activity.shift();view.partial=true;}
-      require(Buffer.byteLength(JSON.stringify(view))<=56000,"full_response_too_large");
+      fitActivityFrame(view,monitor);
+      // Defensive fallback for an unexpected oversized provider projection.
+      // Normal bounded monitor rows fit without dropping their identities.
+      while(jsonBytes(view)>PRESENTATION_BYTES&&monitor?.activity?.length){monitor.activity.shift();view.partial=true;}
+      require(jsonBytes(view)<=PRESENTATION_BYTES,"full_response_too_large");
       return view;
     }
     const liveById=new Map();
@@ -217,16 +289,21 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         historyGap:source.gap===true};
       }
     }
+    // A selected legacy session already owns its activity list. Do not send
+    // the global list again; the Overview fetches its own snapshot on selection.
+    if(detail&&monitor)monitor.activity=[];
     const view={apiVersion:FULL_API_VERSION,ownerEpoch:cursor.producerEpoch,scopeId,cursor,sessions,detail,selectedUnavailable,next:listed.next,partial:!!listed.next,commands,monitor,sessionAccess:"available",terminalEnabled:terminal,activityRetention:"Last 100 live monitor rows across sessions; older activity may be unavailable"};
     // Bound encoded UTF-8, including long Thai titles and escaped text. Keep
     // durable identity/state, then trim optional detail with a visible gap.
-    const bytes=()=>Buffer.byteLength(JSON.stringify(view));
-    for(const key of ["activity","changes","evidence","blockers"]){
-      while(bytes()>56000&&detail?.[key]?.length){if(key==="activity")detail[key].shift();else detail[key].pop();detail.detailPartial=true;}
+    const bytes=()=>jsonBytes(view);
+    for(const key of ["changes","evidence","blockers"]){
+      while(bytes()>PRESENTATION_BYTES&&detail?.[key]?.length){detail[key].pop();detail.detailPartial=true;}
     }
-    while(bytes()>56000&&monitor?.activity?.length){monitor.activity.shift();view.partial=true;}
-    while(bytes()>56000&&sessions.length>1){sessions.pop();view.next=sessions.at(-1).taskSessionId;view.partial=true;}
-    require(bytes()<=56000,"full_response_too_large");
+    while(bytes()>PRESENTATION_BYTES&&sessions.length>1){sessions.pop();view.next=sessions.at(-1).taskSessionId;view.partial=true;}
+    fitActivityFrame(view,detail??monitor);
+    while(bytes()>PRESENTATION_BYTES&&detail?.activity?.length){detail.activity.shift();detail.detailPartial=true;}
+    while(bytes()>PRESENTATION_BYTES&&monitor?.activity?.length){monitor.activity.shift();view.partial=true;}
+    require(bytes()<=PRESENTATION_BYTES,"full_response_too_large");
     return view;
   }
   async function command({action,input,signal}){
