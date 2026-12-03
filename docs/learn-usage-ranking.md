@@ -69,9 +69,9 @@ The rounded score stays within 50-100. One success cannot give a perfect score.
 Retrieved, Evaluated, empty-applied reports, and elapsed time **never reduce it**.
 Not needing a memory for one task is not evidence that the memory is wrong.
 Without evaluated usage, the status remains `New` or `Unrated` (null score).
-Usage adds a modest **0 to +12** relevance bonus weighted by applied evidence,
-never a penalty for being unused. Explicit Not useful feedback and factual
-validity are independent signals and may still reduce relevance.
+Usage adds a modest **0 to +12** quality tie-breaker weighted by applied evidence,
+never a penalty for being unused. It cannot outrank a stronger task match.
+Explicit Not useful feedback and factual validity remain independent signals.
 Existing counters are preserved: no schema migration, historical backfill,
 or added Learning DO calls on the ordinary-tool path.
 
@@ -111,6 +111,15 @@ No per-tool Learning DO read/write, polling or new quota enforcement is added.
 - Required rules are delivered in full or their keys appear in `preparedContext.coverage.missingKeys`; no silent truncation. `coverage.status` is `complete`, `needs-review` or `incomplete`. `previouslyLoadedIds` distinguishes a previously delivered required rule from a miss on later phase preparations. A medium/large Flowly planning task without the workflow rule surfaces a missing checkpoint. Advisory coverage never bypasses security, approves a plan or executes work.
 - Scope resolution: explicit global/project/agent scopes can be fetched together in **one Learning DO request**. Inferred project/agent routes may require subsequent bounded reads. Shared Learn remains permission-filtered and approval-gated. Optional usage receipt still costs one additional request. No per-tool automatic Learn reads, cron, polling or quota enforcement.
 - Content budget: 12,000 characters for general/read/plan and up to 16,000 for implement/review/test. Ordinary records may be shortened with `contentTruncated`; mandatory records cannot. `loadedMemoryIds` filters previously delivered context on phase transitions.
+
+### Relevance-first selection
+- Candidate hydration and final selection use the same bounded Thai/English lexical matcher, with explicit query terms ahead of filename/tool hints. Scope names and generic coding/orchestration words do not create topic matches by themselves. Relevance precedes confidence, usage and recency; these are tie-breakers rather than admission criteria.
+- Retired memories remain in metadata for mandatory coverage but do not use hydration slots. Previously loaded IDs are excluded before hydration, except routing hints still needed to resolve scope. Card reading does not hydrate coding standards.
+- Core/required rules retain priority. Coding phases reserve a standard if one was not already loaded. Broad global preferences, canonical project context, machine context and approved Shared Learn remain eligible; unmatched specialized private rules do not fill spare slots. Both implicit and explicit limits are ceilings, not quotas.
+- Exact duplicate content is compacted; lexical similarity alone cannot prove equivalent conditions or negation. Approved Shared Learn takes precedence over a conflicting optional private rule with the same kind/key. Existing coverage, content caps, ACL and usage-receipt semantics remain intact.
+- Author Learn with specific applicability terms in its stable key and opening statement. This reuses the existing scope/kind/phase mask and bounded metadata preview. No separate trigger schema, vector store, external model, new storage migration, or extra Learning DO requests. Lexical matching is not semantic inference; paraphrases, negation and relevant details buried beyond the preview may still be missed. The account limit remains 512 memories.
+- Reproduce the labeled local fixture comparison with `node test/learn-retrieval-relevance.test.mjs --baseline=9249c50`. It measures selected-context precision, recall, mandatory recall, characters and local index+ranking latency; not production accuracy, Cloudflare CPU, or real task success.
+- Initial local comparison (five deliberately crowded synthetic tasks; Node 24.22.1): 6/28 relevant delivered versus 17/17; recall 6/17 versus 17/17; mandatory recall 5/5 for both; returned content 1,433 versus 736 characters. Median local prepare + rank 3.457 versus 3.413 ms, p95 5.072 versus 4.413 ms. The mean hydration cap remained 64. These labels are fixture expectations, not measured production relevance.
 
 ### Validity, revisions and provenance
 - Factual validity is stored independently from `usage.score` and retrieval relevance: `valid`, `needs-review`, or `deprecated`. Retrieved-but-unused reports change usage telemetry only, never factual validity.

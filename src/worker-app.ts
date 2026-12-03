@@ -155,6 +155,12 @@ async function readLearnPrepareScopes(
     query: hints.query,
     phase: resolveLearnPhase(hints.phase, hints.query, hints.toolHint),
     candidateLimit: hints.projectKey && hints.agentId ? 64 : 48,
+    toolHint: hints.toolHint,
+    path: hints.path,
+    cwd: hints.cwd,
+    loadedMemoryIds: hints.loadedMemoryIds,
+    needsProjectRouting: !hints.projectKey,
+    needsAgentRouting: !hints.agentId,
   });
   if (!call.ok) return { ok: false, statusCode: call.statusCode };
   try {
@@ -240,6 +246,13 @@ async function prepareLearnContext(
     relevance,
     args.limit ?? (relevance.phase === "general" ? 16 : 10),
     args.limit === undefined ? 420 : undefined,
+    {
+      selective: true,
+      codingAlreadyLoaded: indexEntries.some(entry => entry.kind === "coding_style" &&
+        entry.validity_status !== "deprecated" && loadedIds.has(entry.id)) ||
+        deduped.some(record => record.kind === "coding_style" &&
+          record.validity?.status !== "deprecated" && loadedIds.has(record.id)),
+    },
   ) ?? {
     version: 1 as const,
     authority: "advisory" as const,
@@ -249,7 +262,7 @@ async function prepareLearnContext(
   };
 
   const enrichedContext = withRequiredLearnCoverage(preparedContext, indexEntries,
-    remainingRecords, activeScopes, relevance, [...loadedIds],
+    deduped, activeScopes, relevance, [...loadedIds],
     requiresFlowlyPlanningCheckpoint(args.query, relevance.phase)
       ? ["flowly-implementation-workflow"] : []);
 
