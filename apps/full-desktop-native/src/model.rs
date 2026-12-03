@@ -1287,6 +1287,14 @@ impl App {
                 .iter()
                 .any(|f| f["fileId"] == file_id && f["diffAvailable"] == true)
             {
+                // File IDs are local to an activity. Only the currently open
+                // file in this activity toggles the drawer closed.
+                if self.editor_activity == self.inspector_id
+                    && self.inline_file.as_deref() == Some(file_id)
+                {
+                    self.close_editor();
+                    return;
+                }
                 self.editor_activity = self.inspector_id.clone();
                 self.editor_files = self.inline_data["files"].clone();
                 self.open_editor_file(file_id);
@@ -2520,6 +2528,62 @@ mod tests {
         a.close_editor();
         assert!(a.inline_file.is_none());
         assert!(a.inline_diff.is_null());
+    }
+    #[test]
+    fn inline_file_click_toggles_drawer_without_collapsing_activity() {
+        let mut a = app();
+        a.snapshot = json!({"commands":{"activity.diff":{"available":true}},"monitor":{"activity":[
+            {"requestId":"edit-a","hasDetails":true},
+            {"requestId":"edit-b","hasDetails":true}
+        ]}});
+        a.inspector_id = Some("edit-a".into());
+        a.inline_data = json!({"available":true,"files":[
+            {"fileId":"0","path":"src/a.kt","diffAvailable":true},
+            {"fileId":"1","path":"src/b.kt","diffAvailable":true}
+        ]});
+        let details = a.inline_data.clone();
+
+        a.row("inline-file:0");
+        a.inline_diff = json!({"activityId":"edit-a","fileId":"0","state":"ready","text":"+a"});
+        a.row("inline-file:0");
+        assert!(a.inline_file.is_none());
+        assert!(a.editor_activity.is_none());
+        assert!(a.inline_diff.is_null());
+        assert_eq!(a.inspector_id.as_deref(), Some("edit-a"));
+        assert_eq!(a.inline_data, details);
+
+        a.row("inline-file:0");
+        assert_eq!(a.inline_file.as_deref(), Some("0"));
+        a.row("inline-file:1");
+        assert_eq!(a.inline_file.as_deref(), Some("1"));
+        a.inline_diff = json!({"activityId":"edit-a","fileId":"1","state":"ready","text":"+b"});
+        // The drawer's own file navigator remains a selector, not a toggle.
+        a.row("editor-file:1");
+        assert_eq!(a.inline_file.as_deref(), Some("1"));
+
+        // Another edit may reuse the same file ID. It must switch, not close.
+        a.inspector_id = Some("edit-b".into());
+        a.inline_data = json!({"available":true,"files":[
+            {"fileId":"1","path":"src/c.kt","diffAvailable":true}
+        ]});
+        a.row("inline-file:1");
+        assert_eq!(a.editor_activity.as_deref(), Some("edit-b"));
+        assert_eq!(a.inline_file.as_deref(), Some("1"));
+        assert_eq!(a.editor_files[0]["path"], "src/c.kt");
+        assert!(a.inline_diff.is_null());
+
+        // A second click while waiting for another request clears the queued
+        // diff. Late replies are gated by editor_activity and inline_file.
+        a.busy = true;
+        a.row("inline-file:1");
+        assert!(a.inline_file.is_none());
+        a.row("inline-file:1");
+        assert_eq!(a.pending_editor, Some(("edit-b".into(), "1".into())));
+        a.row("inline-file:1");
+        assert!(a.pending_editor.is_none());
+        assert!(a.editor_activity.is_none());
+        assert!(a.inline_file.is_none());
+        assert_eq!(a.inspector_id.as_deref(), Some("edit-b"));
     }
     #[test]
     fn search_rows_have_query_and_semantic_icon() {
