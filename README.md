@@ -10,7 +10,7 @@ Remote MCP relay that lets ChatGPT work with your local computer through a Cloud
 
 **Shared Learn Groups:** See [group setup, roles, approval flow and resource limits](docs/shared-learn.md).
 
-**Release:** [v2.3.0](https://github.com/anusornNeal/chat-relay/releases/tag/v2.3.0) introduces Core-first Full. Official Full GUI and headless builds target Windows x64; Lite remains the default. Full no longer ships the Code Intelligence parser or structured verification provider. Linux desktop control is not implemented.
+**Release:** [v2.4.0](https://github.com/anusornNeal/chat-relay/releases/tag/v2.4.0) makes the Full desktop a session-free local activity monitor, preserves retained activity within the existing frame budget, and supports toggling the Changes pane from the selected file row. Official Full GUI and headless builds target Windows x64; Lite remains the default. Optional managed jobs remain available through the Full API. Linux desktop control is not implemented.
 
 ## Quick start
 
