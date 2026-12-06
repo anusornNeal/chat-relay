@@ -202,10 +202,17 @@ export function formatBytes(bytes) {
   return (value / (1024 * 1024)).toFixed(value < 10 * 1024 * 1024 ? 1 : 0) + " MB";
 }
 
+const CLOCK_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  hour12: false,
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
 function clock(value) {
   const date = value ? new Date(value) : new Date();
   if (Number.isNaN(date.getTime())) return "--:--:--";
-  return date.toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return CLOCK_FORMATTER.format(date);
 }
 
 function wrapText(value, width, maxLines = 3) {

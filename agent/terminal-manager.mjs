@@ -151,7 +151,6 @@ function persistentExecScript(platform, command, cwd, marker) {
       "  $global:LASTEXITCODE = $null",
       "  $__ChatRelayExitCode = 0",
       "  try {",
-      "    " + POWERSHELL_UTF8_SETUP,
       "    Set-Location -LiteralPath " + psCwd,
       "    & ([ScriptBlock]::Create(" + psCommand + "))",
       "    $__ChatRelaySucceeded = $?",
@@ -171,7 +170,8 @@ function persistentExecScript(platform, command, cwd, marker) {
       "  [Console]::Error.Write($__ChatRelayEnd)",
       "}",
     ].join("\n");
-    return powerShellStdinEnvelope(script);
+    const encoded = Buffer.from(script, "utf16le").toString("base64");
+    return "& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" + encoded + "'))))";
   }
 
   const shCommand = quotePosix(command);
@@ -207,13 +207,19 @@ class PersistentExecWorker {
     return this.reserved || this.current !== null;
   }
 
-  async run(command, cwd, timeoutMs) {
+  async run(command, cwd, timeoutMs, signal) {
+    if (signal?.aborted) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "", error: "cancelled", cancelled: true, execMode: "persistent-shell" };
+    }
     if (this.reserved || this.current) {
       return { ok: false, exitCode: 1, stdout: "", stderr: "", error: "fast_exec_busy", fastExecUnavailable: true };
     }
     this.reserved = true;
     try {
       await this.#ensureStarted();
+      if (signal?.aborted) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: "", error: "cancelled", cancelled: true, execMode: "persistent-shell" };
+      }
       if (!this.child?.stdin?.writable) {
         return { ok: false, exitCode: 1, stdout: "", stderr: "", error: "fast_exec_unavailable", fastExecUnavailable: true };
       }
@@ -226,8 +232,15 @@ class PersistentExecWorker {
       const endSuffix = "__";
 
       return await new Promise((resolve) => {
+        let onAbort = null;
+        const finish = (value) => {
+          if (signal && onAbort) {
+            try { signal.removeEventListener("abort", onAbort); } catch {}
+          }
+          resolve(value);
+        };
         const current = {
-          resolve,
+          resolve: finish,
           begin,
           endPrefix,
           endSuffix,
@@ -235,6 +248,10 @@ class PersistentExecWorker {
           stderr: "",
           stdoutBuffer: "",
           stderrBuffer: "",
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          stdoutEndSearchFrom: 0,
+          stderrEndSearchFrom: 0,
           stdoutStarted: false,
           stderrStarted: false,
           stdoutEnded: false,
@@ -243,11 +260,30 @@ class PersistentExecWorker {
           startedAt: Date.now(),
           timer: null,
         };
+        onAbort = () => {
+          if (this.current !== current) return;
+          clearTimeout(current.timer);
+          this.current = null;
+          void this.#terminate().finally(() => {
+            finish({
+              ok: false,
+              exitCode: 1,
+              stdout: current.stdout,
+              stderr: current.stderr,
+              error: "cancelled",
+              cancelled: true,
+              execMode: "persistent-shell",
+            });
+          });
+        };
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
         current.timer = setTimeout(() => {
           if (this.current !== current) return;
           this.current = null;
           void this.#terminate();
-          resolve({
+          finish({
             ok: false,
             exitCode: 1,
             stdout: current.stdout,
@@ -264,7 +300,7 @@ class PersistentExecWorker {
         } catch (error) {
           clearTimeout(current.timer);
           this.current = null;
-          resolve({
+          finish({
             ok: false,
             exitCode: 1,
             stdout: "",
@@ -319,6 +355,9 @@ class PersistentExecWorker {
         child.stdin.on("error", (error) => this.#onPipeError(child, error));
         child.on("exit", (code, signal) => this.#onExit(child, code, signal));
         child.on("error", () => {});
+        if (this.platform === "win32") {
+          try { child.stdin.write(POWERSHELL_UTF8_SETUP + os.EOL); } catch {}
+        }
         resolve();
       };
       const cleanup = () => {
@@ -338,11 +377,14 @@ class PersistentExecWorker {
     const current = this.current;
     if (!current) return;
     const bufferKey = stream + "Buffer";
+    const bytesKey = stream + "Bytes";
+    const endSearchKey = stream + "EndSearchFrom";
     const startedKey = stream + "Started";
     const endedKey = stream + "Ended";
     const outputKey = stream;
 
-    current[bufferKey] += String(chunk);
+    const text = String(chunk);
+    current[bufferKey] += text;
     if (!current[startedKey]) {
       const beginIndex = current[bufferKey].indexOf(current.begin);
       if (beginIndex < 0) {
@@ -352,12 +394,16 @@ class PersistentExecWorker {
         return;
       }
       current[bufferKey] = current[bufferKey].slice(beginIndex + current.begin.length);
+      current[bytesKey] = Buffer.byteLength(current[bufferKey], "utf8");
       current[startedKey] = true;
+    } else {
+      current[bytesKey] += Buffer.byteLength(text, "utf8");
     }
 
-    const endIndex = current[bufferKey].indexOf(current.endPrefix);
+    const endIndex = current[bufferKey].indexOf(current.endPrefix, current[endSearchKey]);
     if (endIndex < 0) {
-      if (Buffer.byteLength(current[bufferKey], "utf8") > MAX_EXEC_BUFFER + current.endPrefix.length + 32) {
+      current[endSearchKey] = Math.max(0, current[bufferKey].length - current.endPrefix.length + 1);
+      if (current[bytesKey] > MAX_EXEC_BUFFER + current.endPrefix.length + 32) {
         this.#overflow(stream, current);
       }
       return;
@@ -365,7 +411,11 @@ class PersistentExecWorker {
 
     const tail = current[bufferKey].slice(endIndex + current.endPrefix.length);
     const suffixIndex = tail.indexOf(current.endSuffix);
-    if (suffixIndex < 0) return;
+    if (suffixIndex < 0) {
+      // Keep the matched prefix until the rest of the marker arrives.
+      current[endSearchKey] = endIndex;
+      return;
+    }
 
     current[outputKey] += current[bufferKey].slice(0, endIndex);
     const parsedCode = Number.parseInt(tail.slice(0, suffixIndex), 10);
@@ -466,9 +516,24 @@ class PersistentExecPool {
     this.queue = [];
   }
 
-  exec(command, cwd, timeoutMs) {
+  exec(command, cwd, timeoutMs, signal) {
+    if (signal?.aborted) {
+      return Promise.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "", error: "cancelled", cancelled: true, execMode: "persistent-shell" });
+    }
     return new Promise((resolve) => {
-      this.queue.push({ command, cwd, timeoutMs, resolve });
+      const entry = { command, cwd, timeoutMs, signal, resolve };
+      if (signal) {
+        const onQueuedAbort = () => {
+          const idx = this.queue.indexOf(entry);
+          if (idx >= 0) {
+            this.queue.splice(idx, 1);
+            resolve({ ok: false, exitCode: 1, stdout: "", stderr: "", error: "cancelled", cancelled: true, execMode: "persistent-shell" });
+          }
+        };
+        signal.addEventListener("abort", onQueuedAbort, { once: true });
+        entry.cleanupAbort = () => { try { signal.removeEventListener("abort", onQueuedAbort); } catch {} };
+      }
+      this.queue.push(entry);
       this.#pump();
     });
   }
@@ -503,7 +568,8 @@ class PersistentExecPool {
       if (!worker) return;
 
       const job = this.queue.shift();
-      worker.run(job.command, job.cwd, job.timeoutMs)
+      job.cleanupAbort?.();
+      worker.run(job.command, job.cwd, job.timeoutMs, job.signal)
         .then(job.resolve)
         .catch((error) => job.resolve({
           ok: false,
@@ -1007,8 +1073,17 @@ export class TerminalManager {
       return false;
     });
 
-    const running = batch.jobs.filter((job) => job.status === "running" && job.process?.pid);
-    await Promise.all(running.map((job) => terminateProcessTree(this.platform, job.process.pid)));
+    const running = batch.jobs.filter((job) => job.status === "running");
+    await Promise.all(running.map(async (job) => {
+      if (job.abortController) {
+        job.abortController.abort();
+        await job.runPromise;
+        return;
+      }
+      if (job.process?.pid) {
+        await terminateProcessTree(this.platform, job.process.pid);
+      }
+    }));
 
     this.#finishBatchIfDone(batch);
     this.#drainBatchQueue();
@@ -1154,33 +1229,72 @@ export class TerminalManager {
     job.queueWaitMs = Date.now() - Date.parse(job.queuedAt);
 
     const started = Date.now();
-    const child = execFile(
-      this.shell.file,
-      this.shell.commandArgs(job.command),
-      {
-        cwd: job.cwd,
-        timeout: job.timeoutMs,
-        windowsHide: true,
-        maxBuffer: MAX_EXEC_BUFFER,
-        detached: this.platform !== "win32",
-      },
-      (error, stdout, stderr) => {
-        job.process = null;
-        const clippedOutput = clipJobOutput(stdout, stderr);
-        job.stdout = clippedOutput.stdout;
-        job.stderr = clippedOutput.stderr;
-        job.outputTruncated = clippedOutput.truncated;
-        job.exitCode = typeof error?.code === "number" ? error.code : (error ? 1 : 0);
-        job.error = error ? error.message : null;
-        job.status = batch.cancelled ? "cancelled" : (error ? "failed" : "completed");
-        job.endedAt = new Date().toISOString();
-        job.durationMs = Date.now() - started;
-        this.activeBatchJobs = Math.max(0, this.activeBatchJobs - 1);
-        this.#finishBatchIfDone(batch);
-        this.#drainBatchQueue();
-      },
-    );
-    job.process = child;
+    const finalize = (errorMessage, exitCode, stdout, stderr) => {
+      job.process = null;
+      const clippedOutput = clipJobOutput(stdout, stderr);
+      job.stdout = clippedOutput.stdout;
+      job.stderr = clippedOutput.stderr;
+      job.outputTruncated = clippedOutput.truncated;
+      job.exitCode = exitCode;
+      job.error = errorMessage;
+      job.status = batch.cancelled ? "cancelled" : (errorMessage || exitCode !== 0 ? "failed" : "completed");
+      job.endedAt = new Date().toISOString();
+      job.durationMs = Date.now() - started;
+      this.activeBatchJobs = Math.max(0, this.activeBatchJobs - 1);
+      this.#finishBatchIfDone(batch);
+      this.#drainBatchQueue();
+    };
+
+    const runIsolated = () => {
+      const child = execFile(
+        this.shell.file,
+        this.shell.commandArgs(job.command),
+        {
+          cwd: job.cwd,
+          timeout: job.timeoutMs,
+          windowsHide: true,
+          maxBuffer: MAX_EXEC_BUFFER,
+          detached: this.platform !== "win32",
+        },
+        (error, stdout, stderr) => {
+          const exitCode = typeof error?.code === "number" ? error.code : (error ? 1 : 0);
+          finalize(error ? error.message : null, exitCode, stdout, stderr);
+        },
+      );
+      job.process = child;
+    };
+
+    if (this.fastExecPool && canUsePersistentExec(this.platform, job.command)) {
+      const abortController = new AbortController();
+      job.abortController = abortController;
+      if (batch.cancelled) abortController.abort();
+      job.runPromise = this.fastExecPool.exec(job.command, job.cwd, job.timeoutMs, abortController.signal).then((result) => {
+        job.abortController = null;
+        job.runPromise = null;
+        if (result?.fastExecUnavailable && !batch.cancelled) {
+          this.fastExecStats.unavailable += 1;
+          runIsolated();
+          return;
+        }
+        this.fastExecStats.persistent += 1;
+        const exitCode = typeof result?.exitCode === "number" ? result.exitCode : (result?.ok ? 0 : 1);
+        const errorMessage = result?.error ? String(result.error) : (exitCode !== 0 ? `Command exited with code ${exitCode}` : null);
+        finalize(errorMessage, exitCode, result?.stdout ?? "", result?.stderr ?? "");
+      }).catch((error) => {
+        job.abortController = null;
+        job.runPromise = null;
+        if (!batch.cancelled) {
+          this.fastExecStats.unavailable += 1;
+          runIsolated();
+          return;
+        }
+        finalize(error instanceof Error ? error.message : "batch_job_failed", 1, "", "");
+      });
+      return;
+    }
+
+    this.fastExecStats.isolated += 1;
+    runIsolated();
   }
 
   #finishBatchIfDone(batch) {

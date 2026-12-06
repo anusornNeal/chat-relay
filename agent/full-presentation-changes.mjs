@@ -60,6 +60,8 @@ function bounded(value){
  * the renderer except one validated relative path. Git cannot run filters,
  * external diffs, hooks, fsmonitor, a pager, or an inherited Git environment.
  */
+const UTF8_FATAL_DECODER=new TextDecoder("utf-8",{fatal:true});
+
 export async function readPresentationChanges({root,taskSessionId,workspaceId,relativePath,checkTarget,signal,redact=value=>value}){
   const observedAt=new Date().toISOString();
   const base={taskSessionId,workspaceId,source:"git-working-tree",observedAt,readOnly:true};
@@ -81,16 +83,18 @@ export async function readPresentationChanges({root,taskSessionId,workspaceId,re
     }catch(error){cancelled(signal);if(allowMissingHead&&error.code===1)return null;throw error;}
   };
   const head=()=>git(["rev-parse","--verify","--quiet","HEAD"],{allowMissingHead:true});
+  const verifiedDirs=new Set();
   async function locate(relative){
     let current=root;
     const parts=relative.split("/");
     for(let index=0;index<parts.length;index++){
       current=path.join(current,parts[index]);
+      if(index<parts.length-1&&verifiedDirs.has(current))continue;
       let stat;
       try{stat=await fs.lstat(current,{bigint:true});}
       catch(error){if(missing(error))return {state:"missing"};throw error;}
       if(stat.isSymbolicLink()||!samePath(await fs.realpath(current),current)||!await checkTarget(current))throw new FullContractError("full_unauthorized");
-      if(index<parts.length-1){if(!stat.isDirectory())return {state:"unsupported"};}
+      if(index<parts.length-1){if(!stat.isDirectory())return {state:"unsupported"};verifiedDirs.add(current);}
       else return stat.isFile()?{state:"file",target:current,stat,stamp:stamp(stat)}:{state:"unsupported"};
     }
     return {state:"unsupported"};
@@ -113,7 +117,7 @@ export async function readPresentationChanges({root,taskSessionId,workspaceId,re
       const bytes=buffer.subarray(0,used);
       if(bytes.includes(0))return {binary:true};
       let content;
-      try{content=new TextDecoder("utf-8",{fatal:true}).decode(bytes);}catch{return {binary:true};}
+      try{content=UTF8_FATAL_DECODER.decode(bytes);}catch{return {binary:true};}
       const lines=content?content.split("\n"):[];
       const newline=content.endsWith("\n");if(newline)lines.pop();
       const additions=lines.length;
@@ -121,18 +125,26 @@ export async function readPresentationChanges({root,taskSessionId,workspaceId,re
     }finally{await handle.close();}
   }
   try{
-    const top=(await git(["rev-parse","--show-toplevel"])).trim();
+    const initial=await Promise.allSettled([
+      git(["rev-parse","--show-toplevel"]),
+      git(["config","--null","--get-regexp","^filter\\..*\\.(clean|process)$"],{allowMissingHead:true}),
+      head(),
+    ]);
+    const topResult=initial[0];if(topResult.status==="rejected")throw topResult.reason;
+    const top=topResult.value.trim();
     require(samePath(await fs.realpath(top),root),"full_unauthorized");
     // status/diff may otherwise invoke clean/process drivers even when
     // --no-ext-diff and --no-textconv are present. Custom filters are an
     // explicit unsupported display case; monitoring must never execute them.
-    const filters=await git(["config","--null","--get-regexp","^filter\\..*\\.(clean|process)$"],{allowMissingHead:true});
+    const filterResult=initial[1];if(filterResult.status==="rejected")throw filterResult.reason;
+    const filters=filterResult.value;
     if(filters&&filters.split("\0").some(record=>record.slice(record.indexOf("\n")+1).trim()))return unavailable("Diff preview is unavailable for repositories with custom Git filters.");
-    const observations=await Promise.allSettled([
-      git(["status","--porcelain=v1","-z","--untracked-files=all","--ignore-submodules=all"]),head()
-    ]);
-    const failure=observations.find(result=>result.status==="rejected");if(failure)throw failure.reason;
-    const {files,omitted}=parseStatus(observations[0].value),baseline=observations[1].value;
+    if(initial[2].status==="rejected")throw initial[2].reason;
+    const baseline=initial[2].value;
+    const statusArgs=relativePath===undefined
+      ?["status","--porcelain=v1","-z","--untracked-files=all","--ignore-submodules=all"]
+      :["status","--porcelain=v1","-z","--untracked-files=all","--ignore-submodules=all","--",relativePath];
+    const {files,omitted}=parseStatus(await git(statusArgs));
     if(relativePath===undefined){
       let counts=new Map(),countsUnavailable=false;
       if(baseline){

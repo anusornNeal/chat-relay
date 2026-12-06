@@ -61,9 +61,14 @@ async function matchSearchContent(fullPath, needle) {
   const content = bytes.toString("utf8");
   const index = content.toLowerCase().indexOf(needle);
   if (index < 0) return null;
+  let line = 1;
+  let pos = -1;
+  while ((pos = content.indexOf("\n", pos + 1)) !== -1 && pos < index) {
+    line++;
+  }
   return {
     path: fullPath,
-    line: content.slice(0, index).split(/\r?\n/).length,
+    line,
     preview: content.slice(index, index + 240),
   };
 }
@@ -113,8 +118,18 @@ function editError(error) {
 export class FileManager {
   constructor(rootSpec) {
     this.roots = splitRoots(rootSpec);
+    this.canonicalRootsPromise = null;
     this.searches = new Map();
     this.editBatchTail = Promise.resolve();
+  }
+
+  #getCanonicalRoots() {
+    if (!this.canonicalRootsPromise) {
+      this.canonicalRootsPromise = Promise.all(
+        this.roots.map((root) => existingCanonical(root).catch(() => path.resolve(root))),
+      );
+    }
+    return this.canonicalRootsPromise;
   }
 
   getRoots() {
@@ -124,8 +139,8 @@ export class FileManager {
   async #resolveExisting(input) {
     const target = path.resolve(String(input));
     const canonical = await existingCanonical(target);
-    for (const root of this.roots) {
-      const canonicalRoot = await existingCanonical(root).catch(() => path.resolve(root));
+    const canonicalRoots = await this.#getCanonicalRoots();
+    for (const canonicalRoot of canonicalRoots) {
       if (within(canonicalRoot, canonical)) return canonical;
     }
     throw new Error("path_not_allowed");
@@ -134,8 +149,8 @@ export class FileManager {
   async #resolveTarget(input) {
     const target = path.resolve(String(input));
     const parent = await existingCanonical(path.dirname(target));
-    for (const root of this.roots) {
-      const canonicalRoot = await existingCanonical(root).catch(() => path.resolve(root));
+    const canonicalRoots = await this.#getCanonicalRoots();
+    for (const canonicalRoot of canonicalRoots) {
       if (within(canonicalRoot, parent)) return target;
     }
     throw new Error("path_not_allowed");
@@ -215,11 +230,25 @@ export class FileManager {
   async #walkList(current, level, maxDepth, output, stopAfter = 1001) {
     const items = await fs.readdir(current, { withFileTypes: true });
     items.sort((a, b) => a.name.localeCompare(b.name));
+    const remaining = stopAfter - output.length;
+    if (remaining <= 0) return;
+
+    const STAT_BATCH = 24;
+    const fileSizes = new Map();
+    const fileItems = items.slice(0, remaining).filter((item) => item.isFile());
+    for (let i = 0; i < fileItems.length; i += STAT_BATCH) {
+      const slice = fileItems.slice(i, i + STAT_BATCH);
+      const stats = await Promise.all(slice.map((item) => fs.stat(path.join(current, item.name))));
+      for (let j = 0; j < slice.length; j++) {
+        fileSizes.set(slice[j].name, stats[j].size);
+      }
+    }
+
     for (const item of items) {
       const fullPath = path.join(current, item.name);
-      let size = null;
-      if (item.isFile()) size = (await fs.stat(fullPath)).size;
-      output.push({ path: fullPath, name: item.name, type: item.isDirectory() ? "directory" : item.isFile() ? "file" : "other", size });
+      const isFile = item.isFile();
+      const size = isFile ? (fileSizes.has(item.name) ? fileSizes.get(item.name) : (await fs.stat(fullPath)).size) : null;
+      output.push({ path: fullPath, name: item.name, type: item.isDirectory() ? "directory" : isFile ? "file" : "other", size });
       if (output.length >= stopAfter) return;
       if (item.isDirectory() && level < maxDepth && !skipWalkDirectory(item.name)) {
         await this.#walkList(fullPath, level + 1, maxDepth, output, stopAfter);
@@ -286,28 +315,37 @@ export class FileManager {
     );
     const files = [];
     let nextIndex = null;
+    const envelopeBaseBytes = byteSize({
+      files: [],
+      totalFiles: requests.length,
+      nextIndex: requests.length,
+      truncated: false,
+      maxTotalBytes: totalBudget,
+    });
+    let usedBytes = envelopeBaseBytes;
 
     for (let index = 0; index < requests.length; index++) {
       const request = requests[index];
       const start = Math.max(Number(request.offset) || 0, 0);
       const length = Math.min(Math.max(Number(request.length) || 1000, 1), 1000);
+      const remainingForContent = totalBudget - usedBytes - (files.length > 0 ? 1 : 0);
       let fileBudget = boundedReadBytes(request.maxBytes, DEFAULT_READ_RESPONSE_BYTES);
+      if (remainingForContent < fileBudget) {
+        fileBudget = Math.max(MIN_READ_RESPONSE_BYTES, remainingForContent);
+      }
       let candidate;
+      let candidateBytes = 0;
 
       try {
         const target = base ? await this.#batchPath(request.path, base) : request.path;
         for (let attempt = 0; attempt < 8; attempt++) {
           const result = await this.read(target, start, length, fileBudget);
           candidate = { ok: true, ...result };
-          const projected = {
-            files: [...files, candidate],
-            totalFiles: requests.length,
-            nextIndex: index + 1 < requests.length ? index + 1 : null,
-            truncated: false,
-            maxTotalBytes: totalBudget,
-          };
-          if (byteSize(projected) <= totalBudget) break;
-          fileBudget = Math.floor(fileBudget * 0.65);
+          candidateBytes = byteSize(candidate);
+          if (usedBytes + candidateBytes + (files.length > 0 ? 1 : 0) <= totalBudget) break;
+          const excess = usedBytes + candidateBytes + (files.length > 0 ? 1 : 0) - totalBudget;
+          const nextBudget = Math.min(Math.floor(fileBudget * 0.65), fileBudget - excess - 128);
+          fileBudget = nextBudget;
           candidate = undefined;
           if (fileBudget < MIN_READ_RESPONSE_BYTES) break;
         }
@@ -317,6 +355,7 @@ export class FileManager {
           path: String(request.path),
           error: error instanceof Error ? error.message : "read_failed",
         };
+        candidateBytes = byteSize(candidate);
       }
 
       if (!candidate) {
@@ -324,18 +363,13 @@ export class FileManager {
         break;
       }
 
-      const projected = {
-        files: [...files, candidate],
-        totalFiles: requests.length,
-        nextIndex: index + 1 < requests.length ? index + 1 : null,
-        truncated: false,
-        maxTotalBytes: totalBudget,
-      };
-      if (byteSize(projected) > totalBudget) {
+      const delta = candidateBytes + (files.length > 0 ? 1 : 0);
+      if (usedBytes + delta > totalBudget) {
         nextIndex = index;
         break;
       }
       files.push(candidate);
+      usedBytes += delta;
     }
 
     const fileTruncated = files.some((entry) => entry.ok && entry.truncated);
@@ -361,13 +395,15 @@ export class FileManager {
     const totalBudget = boundedReadBytes(maxTotalBytes, DEFAULT_BATCH_RESPONSE_BYTES, 4 * 1024);
     const results = [];
     let nextIndex = null;
+    const useDedup = options.deduplicatePreviews === true;
     const payloadFor = (rows, next, truncated = false) => ({
-      ...(options.deduplicatePreviews === true ? deduplicateSearchPreviews(rows) : { results: rows }),
+      ...(useDedup ? deduplicateSearchPreviews(rows) : { results: rows }),
       totalOperations: operations.length,
       nextIndex: next,
       truncated,
       maxTotalBytes: totalBudget,
     });
+    let usedBytes = useDedup ? 0 : byteSize(payloadFor([], operations.length, false));
 
     for (let index = 0; index < operations.length; index++) {
       const operation = operations[index] || {};
@@ -379,10 +415,21 @@ export class FileManager {
         ...(typeof operation.path === "string" ? { path: operation.path } : {}),
       };
       const next = index + 1 < operations.length ? index + 1 : null;
-      const fits = candidate => byteSize(payloadFor([...results, candidate], next)) <= totalBudget;
+      let lastCandidateBytes = 0;
+      const fits = (candidate) => {
+        if (useDedup) return byteSize(payloadFor([...results, candidate], next)) <= totalBudget;
+        lastCandidateBytes = byteSize(candidate);
+        return usedBytes + lastCandidateBytes + (results.length > 0 ? 1 : 0) <= totalBudget;
+      };
       const minimumBudget = op === "list" ? 4 * 1024 : MIN_READ_RESPONSE_BYTES;
       const fallbackBudget = op === "list" ? DEFAULT_LIST_RESPONSE_BYTES : DEFAULT_READ_RESPONSE_BYTES;
       let operationBudget = boundedReadBytes(operation.maxBytes, fallbackBudget, minimumBudget);
+      if (!useDedup && (op === "read" || op === "list")) {
+        const remaining = totalBudget - usedBytes - (results.length > 0 ? 1 : 0);
+        if (remaining < operationBudget) {
+          operationBudget = Math.max(minimumBudget, remaining);
+        }
+      }
       let candidate;
       try {
         if (typeof operation.path !== "string" || !operation.path) throw new Error("invalid_path");
@@ -409,7 +456,10 @@ export class FileManager {
             break;
           }
           if (op === "stat") break;
-          operationBudget = Math.floor(operationBudget * 0.65);
+          const excess = useDedup ? 0 : (usedBytes + lastCandidateBytes + (results.length > 0 ? 1 : 0) - totalBudget);
+          operationBudget = useDedup
+            ? Math.floor(operationBudget * 0.65)
+            : Math.min(Math.floor(operationBudget * 0.65), operationBudget - excess - 128);
           if (operationBudget < minimumBudget) break;
         }
       } catch (error) {
@@ -417,6 +467,7 @@ export class FileManager {
       }
       if (!candidate || !fits(candidate)) { nextIndex = index; break; }
       results.push(candidate);
+      if (!useDedup) usedBytes += lastCandidateBytes + (results.length > 1 ? 1 : 0);
     }
 
     const nestedTruncated = results.some(entry => entry.ok && (
@@ -664,9 +715,10 @@ export class FileManager {
       const limit = Math.min(Math.max(Number(maxResults) || 100, 1), 500);
       const needle = pattern.toLowerCase();
       const queue = [target];
+      let queueHead = 0;
 
-      while (queue.length > 0 && session.results.length < limit && session.scanned < MAX_SEARCH_FILES) {
-        const current = queue.shift();
+      while (queueHead < queue.length && session.results.length < limit && session.scanned < MAX_SEARCH_FILES) {
+        const current = queue[queueHead++];
         const items = await fs.readdir(current, { withFileTypes: true }).catch(() => []);
         items.sort((a, b) => a.name.localeCompare(b.name));
         // Prefetch up to eight independent file reads without changing BFS result order.
@@ -701,7 +753,7 @@ export class FileManager {
           }
           if (session.incomplete) break;
         }
-        if (!session.incomplete && queue.length > 0
+        if (!session.incomplete && queueHead < queue.length
           && (session.results.length >= limit || session.scanned >= MAX_SEARCH_FILES)) {
           session.incomplete = true;
           session.stopReason = session.results.length >= limit ? "result_limit" : "scan_limit";

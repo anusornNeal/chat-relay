@@ -274,11 +274,17 @@ export function normalizeAgentHealth(value: any) {
   };
 }
 
+const attachmentCache = new WeakMap<WebSocket, AgentSocketAttachment>();
+
 export function readAgentAttachment(socket: WebSocket | null): AgentSocketAttachment {
   if (!socket) return {};
+  const cached = attachmentCache.get(socket);
+  if (cached) return cached;
   try {
     const value = (socket as any).deserializeAttachment?.();
-    return value && typeof value === "object" ? value as AgentSocketAttachment : {};
+    const parsed = value && typeof value === "object" ? value as AgentSocketAttachment : {};
+    attachmentCache.set(socket, parsed);
+    return parsed;
   } catch {
     return {};
   }
@@ -287,7 +293,9 @@ export function readAgentAttachment(socket: WebSocket | null): AgentSocketAttach
 export function writeAgentAttachment(socket: WebSocket, patch: AgentSocketAttachment): void {
   try {
     const current = readAgentAttachment(socket);
-    (socket as any).serializeAttachment?.({ ...current, ...patch });
+    const next = { ...current, ...patch };
+    attachmentCache.set(socket, next);
+    (socket as any).serializeAttachment?.(next);
   } catch {}
 }
 

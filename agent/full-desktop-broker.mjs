@@ -189,14 +189,17 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
     const diff=monitorDetails(match[1],match[2]);
     return {taskSessionId,relativePath,state:diff?.state??"unavailable",reason:diff?.reason,text:diff?.text??"",truncated:diff?.truncated===true};
   }
-  async function snapshot({consumerId,cursor,input={},signal}){
-    require(exact(input,["selectedId","after"])&&(input.selectedId===undefined||input.selectedId===null||id(input.selectedId))&&(input.after===undefined||input.after===""||id(input.after)),"full_invalid_presentation_input");
-    const rawMonitor=monitorSnapshot();
-    const {sessionPresence,...publicMonitor}=rawMonitor??{};
-    // Local labels are bounded and redacted before crossing the presentation
-    // boundary. On authority loss, retain counters but not task/project labels.
-    const monitor=rawMonitor?{...publicMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-MAX_MONITOR_ROWS).map(row=>({
-      requestId:id(row.requestId)?row.requestId:"",taskSessionId:id(row.taskSessionId)?row.taskSessionId:null,hasDetails:row.hasDetails===true,at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
+  const redactedMonitorRows=new Map();
+  function projectMonitorRow(row){
+    const key=id(row.requestId)?row.requestId:"";
+    const sig=key?[row.status,row.ok,row.durationMs,row.error,row.operation,row.project,row.detail,row.query,row.searchScope,row.hasDetails,row.hasOutput,row.exitCode,row.additions,row.deletions,row.taskSessionId].join("\u0000"):"";
+    const cached=key?redactedMonitorRows.get(key):null;
+    if(cached&&cached.sig===sig){
+      const elapsedMs=Number.isFinite(row.elapsedMs)?Math.max(0,row.elapsedMs):null;
+      return cached.projected.elapsedMs===elapsedMs?cached.projected:{...cached.projected,elapsedMs};
+    }
+    const projected={
+      requestId:key,taskSessionId:id(row.taskSessionId)?row.taskSessionId:null,hasDetails:row.hasDetails===true,at:text(row.at,40),time:text(row.time,16),type:text(row.type,32),action:text(row.action,100),
       category:text(row.category,32),icon:text(row.icon,8),operation:redactPresentationText(row.operation,128),
       project:redactPresentationText(row.project,64),status:text(row.status,16),ok:typeof row.ok==="boolean"?row.ok:null,
       durationMs:Number.isFinite(row.durationMs)?Math.max(0,row.durationMs):null,elapsedMs:Number.isFinite(row.elapsedMs)?Math.max(0,row.elapsedMs):null,
@@ -206,7 +209,22 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       ...(Number.isSafeInteger(row.exitCode)?{exitCode:row.exitCode}:{}),
       ...(typeof row.pollKey==="string"&&/^[a-f0-9]{24}$/.test(row.pollKey)?{pollKey:row.pollKey}:{}),
       ...(Number.isSafeInteger(row.additions)&&row.additions>=0&&Number.isSafeInteger(row.deletions)&&row.deletions>=0?{additions:row.additions,deletions:row.deletions}:{})
-    }))}:null;
+    };
+    if(key){
+      redactedMonitorRows.set(key,{sig,projected});
+      if(redactedMonitorRows.size>MAX_MONITOR_ROWS*2){
+        redactedMonitorRows.delete(redactedMonitorRows.keys().next().value);
+      }
+    }
+    return projected;
+  }
+  async function snapshot({consumerId,cursor,input={},signal}){
+    require(exact(input,["selectedId","after"])&&(input.selectedId===undefined||input.selectedId===null||id(input.selectedId))&&(input.after===undefined||input.after===""||id(input.after)),"full_invalid_presentation_input");
+    const rawMonitor=monitorSnapshot();
+    const {sessionPresence,...publicMonitor}=rawMonitor??{};
+    // Local labels are bounded and redacted before crossing the presentation
+    // boundary. On authority loss, retain counters but not task/project labels.
+    const monitor=rawMonitor?{...publicMonitor,activity:(Array.isArray(rawMonitor.activity)?rawMonitor.activity:[]).slice(-MAX_MONITOR_ROWS).map(projectMonitorRow)}:null;
     try{require(!signal?.aborted,"full_cancelled_before_start");if(!localMonitor)await refreshAuthority(false,signal);}
     catch(error){
       // The local pipe remains authenticated while the cloud is offline.

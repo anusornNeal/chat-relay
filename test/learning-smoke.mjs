@@ -41,11 +41,20 @@ class FakeSql {
     this.activity = [];
     this.mutations = 0;
     this.activityMutations = 0;
+    this.privateSchemaReady = false;
+    this.projectMigrationReads = 0;
   }
 
   exec(sql, ...args) {
     const q = sql.replace(/\s+/g, " ").trim();
 
+    if (q === "SELECT name FROM sqlite_master WHERE type='table' AND name=?" && args[0] === "learning_private_schema_v1") {
+      return new Cursor(this.privateSchemaReady ? [{ name: args[0] }] : []);
+    }
+    if (q.startsWith("CREATE TABLE IF NOT EXISTS learning_private_schema_v1 ")) {
+      this.privateSchemaReady = true;
+      return new Cursor();
+    }
     if (q.startsWith("CREATE TABLE")) return new Cursor();
     if (q.startsWith("SELECT project_key FROM learning_project_alias_v1")) return new Cursor();
     if (q.startsWith("SELECT alias_key, project_key FROM learning_project_alias_v1")) return new Cursor();
@@ -82,6 +91,7 @@ class FakeSql {
     }
 
     if (q.startsWith("SELECT id, scope_key FROM learning_memory_v1 WHERE scope = 'project' AND scope_key IS NOT NULL LIMIT ?")) {
+      this.projectMigrationReads++;
       return new Cursor([...this.rows.values()]
         .filter((r) => r.scope === "project" && r.scope_key != null)
         .slice(0, Number(args[0]))
@@ -327,10 +337,10 @@ const duplicateProject = fixture({rows: [
   seeded("existing-name-id", "visual-qa", "workflow", "flowly", "QA requires explicit verdict"),
   seeded("nested-repo-id", "android-only", "workflow", "C:/Users/tatar/Projects/buddy/android", "Separate nested repository"),
 ]});
+const canonical = await duplicateProject.call("/get", {scopes:[{scope:"project",scopeKey:"flowly"}],limit:10});
 assert.equal(duplicateProject.sql.mutations, 1, "cold-start migration must only update legacy path scope");
 assert.equal(duplicateProject.sql.rows.get("legacy-path-id").scope_key, "flowly");
 assert.equal(duplicateProject.sql.rows.get("legacy-path-id").positive_feedback, 1, "migration preserves feedback");
-const canonical = await duplicateProject.call("/get", {scopes:[{scope:"project",scopeKey:"flowly"}],limit:10});
 const byPath = await duplicateProject.call("/get", {scopes:[{scope:"project",scopeKey:flowPath.replaceAll("/", "\\")}],limit:10});
 assert.deepEqual(canonical.items.map(x=>x.id).sort(), ["existing-name-id", "legacy-path-id"]);
 assert.deepEqual(byPath.items.map(x=>x.id).sort(), canonical.items.map(x=>x.id).sort());
@@ -344,7 +354,12 @@ assert.equal((await duplicateProject.call("/feedback",{id:"legacy-path-id",value
 assert.equal((await duplicateProject.call("/get",{scopes:[{scope:"project",scopeKey:"C:/Users/tatar/Projects/buddy/android"}]})).items.length,1,
   "nested project paths must not be collapsed into the containing folder");
 const beforeRestart=duplicateProject.sql.mutations;
-new Learning({storage:{sql:duplicateProject.sql}}, {});
+const restartedLearning = new Learning({storage:{sql:duplicateProject.sql}}, {});
+const restartResponse = await restartedLearning.fetch(new Request("https://learning.internal/profile", {
+  method: "POST", body: JSON.stringify({limit: 100}),
+}));
+assert.equal(restartResponse.status, 200);
+assert.equal(duplicateProject.sql.projectMigrationReads, 1, "an initialized database must skip the project migration scan after restart");
 assert.equal(duplicateProject.sql.mutations,beforeRestart,"cold-start migration is idempotent");
 const brandNew=await duplicateProject.call("/put",{key:"new-flow",kind:"workflow",scope:"project",scopeKey:flowPath,content:"A new workflow"});
 assert.equal(brandNew.item.scopeKey,"flowly","new writes use canonical project identity");
@@ -425,6 +440,7 @@ const legacy=fixture({
     updated_at:"2026-10-01T00:00:00.000Z",
   }],
 });
+assert.equal((await legacy.call("/profile", {limit: 1})).status, 200);
 assert.ok(legacy.sql.columns.has("memory_key"),"legacy schema must add memory_key");
 assert.equal(legacy.sql.rows.get(legacyId).memory_key,"concise","legacy id must backfill the original key");
 const legacyUpdate=await legacy.call("/put",{key:"concise",kind:"preference",scope:"global",content:"Updated after migration",confidence:100});

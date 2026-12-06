@@ -236,7 +236,13 @@ export function buildLearnRelevanceContext(
   };
 }
 
-function recordScore(record: LearnRecord, ctx: LearnRelevanceContext, nowMs: number) {
+function recordScore(
+  record: LearnRecord,
+  ctx: LearnRelevanceContext,
+  nowMs: number,
+  querySet?: Set<string>,
+  precomputedContentTokens?: Set<string>,
+) {
   let score = Math.max(0, Math.min(100, Number(record.confidence) || 0));
   if (record.origin === "shared") score += 55;
   // Usage supports relevance only after enough evaluated reports; new memories
@@ -255,9 +261,9 @@ function recordScore(record: LearnRecord, ctx: LearnRelevanceContext, nowMs: num
   const kindIndex = ctx.preferredKinds.indexOf(record.kind);
   if (kindIndex >= 0) score += Math.max(4, 40 - kindIndex * 4);
 
-  const query = new Set(ctx.terms);
+  const query = querySet ?? new Set(ctx.terms);
   const keyTokens = new Set(tokenize(record.key, 24));
-  const contentTokens = contentTokenSet(record);
+  const contentTokens = precomputedContentTokens ?? contentTokenSet(record);
   score += Math.min(36, tokenOverlap(query, keyTokens) * 12);
   score += Math.min(16, tokenOverlap(query, contentTokens) * 4);
 
@@ -270,7 +276,7 @@ function recordScore(record: LearnRecord, ctx: LearnRelevanceContext, nowMs: num
   return score;
 }
 
-type RankedRecord = { record: LearnRecord; score: number; contentTokens: Set<string> };
+type RankedRecord = { record: LearnRecord; score: number; contentTokens: Set<string>; canonicalKey: string };
 
 function scopeCap(scope: LearnRecord["scope"]) {
   if (scope === "agent") return 4;
@@ -286,28 +292,46 @@ export function selectRelevantLearnRecords(
   const boundedLimit = Math.max(1, Math.min(32, Math.floor(limit) || DEFAULT_TOP_K));
   // Capture time once so identical timestamps have stable ordering.
   const nowMs = Date.now();
-  const ranked: RankedRecord[] = records
+  const querySet = new Set(ctx.terms);
+  const ranked: RankedRecord[] = [];
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
     // Card reading does not pre-load coding rules that become relevant in implementation.
-    .filter((record) => ctx.phase !== "read" || record.kind !== "coding_style")
-    .map((record) => ({ record, score: recordScore(record, ctx, nowMs), contentTokens: contentTokenSet(record) }))
-    .sort((a, b) =>
-      b.score - a.score ||
-      b.record.confidence - a.record.confidence ||
-      b.record.updatedAt.localeCompare(a.record.updatedAt) ||
-      a.record.id.localeCompare(b.record.id)
-    );
+    if (ctx.phase === "read" && record.kind === "coding_style") continue;
+    const contentTokens = contentTokenSet(record);
+    const norm = normalizedKey(record);
+    ranked.push({
+      record,
+      score: recordScore(record, ctx, nowMs, querySet, contentTokens),
+      contentTokens,
+      canonicalKey: norm ? record.kind + "|" + norm : "",
+    });
+  }
+  ranked.sort((a, b) =>
+    b.score - a.score ||
+    b.record.confidence - a.record.confidence ||
+    b.record.updatedAt.localeCompare(a.record.updatedAt) ||
+    a.record.id.localeCompare(b.record.id)
+  );
 
   const selected: RankedRecord[] = [];
+  const selectedIds = new Set<string>();
   const selectedByScope = new Map<LearnRecord["scope"], number>();
   const canonical = new Set<string>();
+  const deduped = new Set<string>();
 
   const canAdd = (candidate: RankedRecord, enforceScopeCap: boolean) => {
-    const key = candidate.record.kind + "|" + normalizedKey(candidate.record);
-    if (key !== candidate.record.kind + "|" && canonical.has(key)) return false;
+    if (candidate.canonicalKey && canonical.has(candidate.canonicalKey)) {
+      deduped.add(candidate.record.id);
+      return false;
+    }
 
     for (const existing of selected) {
       if (existing.record.kind !== candidate.record.kind) continue;
-      if (jaccard(existing.contentTokens, candidate.contentTokens) >= 0.88) return false;
+      if (jaccard(existing.contentTokens, candidate.contentTokens) >= 0.88) {
+        deduped.add(candidate.record.id);
+        return false;
+      }
     }
 
     if (enforceScopeCap) {
@@ -319,9 +343,9 @@ export function selectRelevantLearnRecords(
 
   const add = (candidate: RankedRecord) => {
     selected.push(candidate);
+    selectedIds.add(candidate.record.id);
     selectedByScope.set(candidate.record.scope, (selectedByScope.get(candidate.record.scope) || 0) + 1);
-    const key = candidate.record.kind + "|" + normalizedKey(candidate.record);
-    if (key !== candidate.record.kind + "|") canonical.add(key);
+    if (candidate.canonicalKey) canonical.add(candidate.canonicalKey);
   };
 
   // Mandatory/core rules always outrank confidence, scope caps and deduplication.
@@ -334,17 +358,17 @@ export function selectRelevantLearnRecords(
   // Reserve a slot for coding standards when the same chat moves into code work.
   if (ctx.phase === "implement" || ctx.phase === "review" || ctx.phase === "test") {
     const codingStandard = ranked.find((candidate) => candidate.record.kind === "coding_style");
-    if (selected.length < boundedLimit && codingStandard && canAdd(codingStandard, true)) add(codingStandard);
+    if (selected.length < boundedLimit && codingStandard && !selectedIds.has(codingStandard.record.id) && canAdd(codingStandard, true)) add(codingStandard);
   }
 
   for (const candidate of ranked) {
     if (selected.length >= boundedLimit) break;
-    if (selected.some((item) => item.record.id === candidate.record.id)) continue;
+    if (selectedIds.has(candidate.record.id)) continue;
     if (canAdd(candidate, true)) add(candidate);
   }
   for (const candidate of ranked) {
     if (selected.length >= boundedLimit) break;
-    if (selected.some((item) => item.record.id === candidate.record.id)) continue;
+    if (selectedIds.has(candidate.record.id) || deduped.has(candidate.record.id)) continue;
     if (canAdd(candidate, false)) add(candidate);
   }
 

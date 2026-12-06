@@ -689,15 +689,19 @@ async function activityIdForSource(source: string | undefined): Promise<string |
   return activityId;
 }
 
-async function activityContextForRequest(request: Request): Promise<ToolActivityContext> {
+async function activityContextForRequest(request: Request): Promise<ToolActivityContext & { requestedTool?: string }> {
   let meta: Record<string, unknown> | undefined;
   let fullSessionRequested = false;
+  let requestedTool: string | undefined;
   if (request.method === "POST" && request.headers.get("content-type")?.includes("application/json")) {
     try {
-      const body = await request.clone().json() as { method?: string; params?: { _meta?: Record<string, unknown>; arguments?: unknown } };
+      const body = await request.clone().json() as { method?: string; params?: { name?: string; _meta?: Record<string, unknown>; arguments?: unknown } };
       if (body.method === "tools/call") {
         meta = body.params?._meta;
         fullSessionRequested = hasFullSessionRequest(meta) || hasFullSessionRequest(body.params?.arguments);
+        if (typeof body.params?.name === "string" && /^[a-z][a-z0-9_]{0,79}$/.test(body.params.name)) {
+          requestedTool = body.params.name;
+        }
       }
     } catch {}
   }
@@ -710,6 +714,7 @@ async function activityContextForRequest(request: Request): Promise<ToolActivity
     reliableIdentity: identity.reliable,
     ...(fullSessionRequested ? { fullSessionRequested: true } : {}),
     ...(meta?.["chat-relay/full-observe"] === true ? { fullObserve: true } : {}),
+    ...(requestedTool ? { requestedTool } : {}),
     startedAt: new Date().toISOString(),
   };
 }
@@ -1032,7 +1037,9 @@ async function resolveAgentForScopes(
   requestedAgentId?: string,
 ): Promise<{ ok: true; agentId: string; scopes: string[] } | { ok: false; response: Response }> {
   const uniqueScopes = [...new Set(scopes)].sort();
-  const cacheKey = userId + "|" + (requestedAgentId || "auto") + "|" + uniqueScopes.join(",");
+  const cacheKey = requestedAgentId
+    ? userId + "|" + requestedAgentId
+    : userId + "|auto|" + uniqueScopes.join(",");
   const cached = securityCacheGet(resolvedAgentCache, cacheKey);
   if (cached) {
     await ensureSecurityRevisionFresh(env);
@@ -1340,6 +1347,7 @@ const SCREENSHOT_UI_URI = "ui://chat-relay/screenshot-v3.html";
 
 export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string) {
   const server = new McpServer({ name: "chat-relay", version: SERVICE_VERSION });
+  const want = (name: string) => !requestedTool || requestedTool === name;
 
   // OpenAI supplies a tool-name hint for tools/call. Only register that tool
   // on this request, avoiding the CPU cost of registering the entire catalog.
@@ -1362,7 +1370,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return server.registerTool(name, config, callback);
   }) as McpServer["registerTool"];
 
-  registerTool(
+  if (want("full_session")) registerTool(
     "full_session",
     {
       description: "Optional Full session lifecycle, explicitly scoped workspaces, diagnostics and durable jobs. Use ordinary Core filesystem, search, edit and terminal tools for coding at every complexity; Full monitors authorized local tool activity without creating task sessions. No preparation, indexing or verification plan is required. Choose a verified online agent and reuse taskSessionId when explicitly managing a session. Bind the exact registered checkout; isolation requires explicit mode:isolated. Never switch to main after a binding error. For long owned jobs use full.job.start/read; confirm settled exitCode 0. Session export/delete require confirmation; deletion requires terminal idle session and revision. Retired intelligence/verification operations are compatibility-only for older agents that advertise them. Never retry uncertain effects.",
@@ -1385,7 +1393,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  registerTool(
+  if (want("whoami")) registerTool(
     "whoami",
     { description: "Show the authenticated relay user. " + LEARN_DISCOVERY_HINT, inputSchema: {}, annotations: annotationsForTool("whoami"), ...oauthToolSecurity() } as any,
     async () => instrumentTool(env, user, "whoami", {}, async () => {
@@ -1394,7 +1402,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  registerTool(
+  if (want("list_agents")) registerTool(
     "list_agents",
     { description: "List agents this user can access, including scopes and online status. " + LEARN_DISCOVERY_HINT, inputSchema: {}, annotations: annotationsForTool("list_agents"), ...oauthToolSecurity() } as any,
     async () => instrumentTool(env, user, "list_agents", {}, async () => {
@@ -1406,7 +1414,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   const learnScopeSchema = z.object({ scope: z.enum(["global", "project", "agent"]), scopeKey: z.string().min(1).max(200).optional() });
   const learnKindSchema = z.enum(["preference", "response_style", "work_style", "coding_style", "problem_solving", "project_context", "tool_pattern", "workflow", "correction", "agent_context"]);
 
-  registerTool(
+  if (want("learn_prepare")) registerTool(
     "learn_prepare",
     {
       description: LEARN_BASELINE_CONTEXT + " Lazy phase-aware Learn: call at initial context-sensitive work, then again ONLY when the intent materially changes (for example reading a card to implementing code). Specify phase if known; supply loadedMemoryIds from earlier preparedContext.items to return only new memories. Keep previous context and report each usage receipt once; never call on every tool. Fresh accounts work too. Use ordinary Core tools for coding regardless of complexity; Full requires no separate preparation. No extra preparation for tiny edits.",
@@ -1436,7 +1444,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  registerTool("learn_usage_report", {
+  if (want("learn_usage_report")) registerTool("learn_usage_report", {
     description: LEARN_USAGE_REPORT_INSTRUCTION + " Inputs: receiptId from learn_prepare, appliedMemoryIds containing only actually used prepared private IDs, and optional verified [{memoryId, evidenceRef}] for genuinely checked use. A submitted receipt is idempotent; an empty appliedMemoryIds still evaluates prepared private memories. Verified is evidence-referenced self-report, not an independent audit; missing reports are not negative outcomes.",
     inputSchema: {
       receiptId: z.string().uuid(),
@@ -1453,13 +1461,13 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode };
   }));
 
-  registerTool("learn_get", { description: "Read raw learned memories for targeted inspection or deduplication. Prefer lazy learn_prepare when task phase changes; do not call learn_get automatically before ordinary MCP tools.", inputSchema: { scopes: z.array(learnScopeSchema).min(1).max(8), kind: learnKindSchema.optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: annotationsForTool("learn_get"), ...oauthToolSecurity() } as any,
+  if (want("learn_get")) registerTool("learn_get", { description: "Read raw learned memories for targeted inspection or deduplication. Prefer lazy learn_prepare when task phase changes; do not call learn_get automatically before ordinary MCP tools.", inputSchema: { scopes: z.array(learnScopeSchema).min(1).max(8), kind: learnKindSchema.optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: annotationsForTool("learn_get"), ...oauthToolSecurity() } as any,
     async (args) => instrumentTool(env, user, "learn_get", args, async () => { const call = await learningCall(env, user, "/get", args); return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode }; }));
 
   // Shared project Learn is opt-in and approval-gated. These tools never
   // change another account's private Learn, and only run on explicit calls.
   const groupIdSchema = z.string().regex(/^grp_[a-f0-9-]{36}$/);
-  registerTool("learn_group_list", {
+  if (want("learn_group_list")) registerTool("learn_group_list", {
     description: "List Shared Learn project groups accessible to this account. Use before proposing team knowledge or when identifying a group. Only approved shared rules are included in learn_prepare for an explicitly resolved matching project.",
     inputSchema: {},
     annotations: annotationsForTool("learn_group_list"), ...oauthToolSecurity(),
@@ -1468,7 +1476,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode };
   }));
 
-  registerTool("learn_group_get", {
+  if (want("learn_group_get")) registerTool("learn_group_get", {
     description: "Inspect an authorized Shared Learn group, its approved project knowledge and pending proposals (visible according to your group role). Never inspect other accounts' private Learn.",
     inputSchema: { groupId: groupIdSchema },
     annotations: annotationsForTool("learn_group_get"), ...oauthToolSecurity(),
@@ -1477,7 +1485,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode };
   }));
 
-  registerTool("learn_group_propose", {
+  if (want("learn_group_propose")) registerTool("learn_group_propose", {
     description: "Propose one reusable rule into Shared Learn for group review. Choose EITHER sourceMemoryId from YOUR OWN project-scope Private Learn (call learn_get to find it) OR key+kind+content for a new Markdown rule. It remains Pending until approved; never automatically expose private or one-off data. Call this when user asks Chat to add Learn to a group.",
     inputSchema: {
       groupId: groupIdSchema,
@@ -1492,7 +1500,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode };
   }));
 
-  registerTool("learn_group_review", {
+  if (want("learn_group_review")) registerTool("learn_group_review", {
     description: "Approve or reject an existing Pending Shared Learn proposal only at an explicit user's request. Approval publishes the rule to all group members; group ACL is enforced server-side. Inspect with learn_group_get first. replace=true replaces an explicitly conflicting existing approved rule and requires user approval.",
     inputSchema: {
       groupId: groupIdSchema, proposalId: z.string().regex(/^prp_[a-f0-9-]{36}$/),
@@ -1526,7 +1534,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   );
 
   // Validity is separate from usage/retrieval. No automatic stale-data rewrites.
-  registerTool("learn_lifecycle_get", {
+  if (want("learn_lifecycle_get")) registerTool("learn_lifecycle_get", {
     description: "Read evidence-backed validity, revision history and rollback snapshots of a private Learn memory.",
     inputSchema: { id: z.string().regex(/^mem_[a-f0-9]{64}$/) },
     annotations: annotationsForTool("learn_lifecycle_get"), ...oauthToolSecurity(),
@@ -1535,7 +1543,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode };
   }));
 
-  registerTool("learn_lifecycle_review", {
+  if (want("learn_lifecycle_review")) registerTool("learn_lifecycle_review", {
     description: "Explicitly mark a private Learn valid, needs-review or deprecated ONLY with a concrete evidence reference and reason. Usage ranking must not change factual validity.",
     inputSchema: {
       id: z.string().regex(/^mem_[a-f0-9]{64}$/),
@@ -1550,7 +1558,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode };
   }));
 
-  registerTool("learn_lifecycle_restore", {
+  if (want("learn_lifecycle_restore")) registerTool("learn_lifecycle_restore", {
     description: "Explicitly restore one retained prior Learn content revision with evidence; this is a reversible account-scoped write.",
     inputSchema: {
       id: z.string().regex(/^mem_[a-f0-9]{64}$/),
@@ -1564,25 +1572,25 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode };
   }));
 
-  registerTool("learn_put", { description: LEARN_WRITING_FORMAT + " Never expose private memories to other accounts, never store secrets or raw tool output. Shared Learn requires group proposal and approval. Store or materially update one compact structured memory only when Chat decides durable learning is warranted. Never write memory merely because an ordinary MCP tool ran. Project-scoped project_context is automatically canonicalized/compacted; prefer narrower Learn kinds for feature-specific behavior. This is adaptive memory, not model training.", inputSchema: { key: z.string().min(1).max(160), kind: learnKindSchema, scope: z.enum(["global", "project", "agent"]), scopeKey: z.string().min(1).max(200).optional(), content: z.string().min(1).max(4000), confidence: z.number().int().min(0).max(100).optional() }, annotations: annotationsForTool("learn_put", { destructiveHint: false }), ...oauthToolSecurity() } as any,
+  if (want("learn_put")) registerTool("learn_put", { description: LEARN_WRITING_FORMAT + " Never expose private memories to other accounts, never store secrets or raw tool output. Shared Learn requires group proposal and approval. Store or materially update one compact structured memory only when Chat decides durable learning is warranted. Never write memory merely because an ordinary MCP tool ran. Project-scoped project_context is automatically canonicalized/compacted; prefer narrower Learn kinds for feature-specific behavior. This is adaptive memory, not model training.", inputSchema: { key: z.string().min(1).max(160), kind: learnKindSchema, scope: z.enum(["global", "project", "agent"]), scopeKey: z.string().min(1).max(200).optional(), content: z.string().min(1).max(4000), confidence: z.number().int().min(0).max(100).optional() }, annotations: annotationsForTool("learn_put", { destructiveHint: false }), ...oauthToolSecurity() } as any,
     async (args) => instrumentTool(env, user, "learn_put", args, async () => {
       const { call, learnChange } = await learningMutationCall(env, user, "/put", args);
       return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode, learnChange };
     }));
 
-  registerTool("learn_delete", { description: "Remove a learned memory when it is no longer valid or useful.", inputSchema: { id: z.string().min(1).max(400) }, annotations: annotationsForTool("learn_delete"), ...oauthToolSecurity() } as any,
+  if (want("learn_delete")) registerTool("learn_delete", { description: "Remove a learned memory when it is no longer valid or useful.", inputSchema: { id: z.string().min(1).max(400) }, annotations: annotationsForTool("learn_delete"), ...oauthToolSecurity() } as any,
     async (args) => instrumentTool(env, user, "learn_delete", args, async () => {
       const { call, learnChange } = await learningMutationCall(env, user, "/delete", args);
       return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode, learnChange };
     }));
 
-  registerTool("learn_feedback", { description: "Reinforce or weaken one learned memory for this authenticated account.", inputSchema: { id: z.string().min(1).max(400), value: z.enum(["positive", "negative"]) }, annotations: annotationsForTool("learn_feedback", { destructiveHint: false }), ...oauthToolSecurity() } as any,
+  if (want("learn_feedback")) registerTool("learn_feedback", { description: "Reinforce or weaken one learned memory for this authenticated account.", inputSchema: { id: z.string().min(1).max(400), value: z.enum(["positive", "negative"]) }, annotations: annotationsForTool("learn_feedback", { destructiveHint: false }), ...oauthToolSecurity() } as any,
     async (args) => instrumentTool(env, user, "learn_feedback", args, async () => {
       const { call, learnChange } = await learningMutationCall(env, user, "/feedback", args);
       return { value: toolResult(call), ok: call.ok, statusCode: call.statusCode, learnChange };
     }));
 
-  registerTool(
+  if (want("ping_agent")) registerTool(
     "ping_agent",
     {
       description: "Check whether a permitted local agent is reachable. " + LEARN_DISCOVERY_HINT,
@@ -1640,11 +1648,11 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     );
   };
 
-  register("get_config", "Get local agent and machine configuration.", "read", {}, () => ({
+  if (want("get_config")) register("get_config", "Get local agent and machine configuration.", "read", {}, () => ({
     action: "agent.config",
   }));
 
-  register(
+  if (want("get_recent_tool_calls")) register(
     "get_recent_tool_calls",
     "Recent calls (legacy array, <=100), view=history for cursor pages of 1000 retained in RAM, view=stats for local 1-30 UTC day aggregates, batch sizes and estimated saved reads.",
     "read",
@@ -1659,7 +1667,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
       : { action: "agent.recentCalls", limit },
   );
 
-  register(
+  if (want("agent_lifecycle_status")) register(
     "agent_lifecycle_status",
     "Get local agent drain, restart, upgrade, and active-work state.",
     "read",
@@ -1667,7 +1675,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "agent.lifecycle.status" }),
   );
 
-  register(
+  if (want("drain_agent")) register(
     "drain_agent",
     "Stop admitting new work while allowing current work to finish before restart or upgrade.",
     "process",
@@ -1675,7 +1683,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "agent.lifecycle.drain" }),
   );
 
-  register(
+  if (want("resume_agent")) register(
     "resume_agent",
     "Cancel drain mode and resume normal local agent work admission.",
     "process",
@@ -1683,7 +1691,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "agent.lifecycle.resume" }),
   );
 
-  register(
+  if (want("restart_agent")) register(
     "restart_agent",
     "Restart the local agent after it is drained and no active work remains.",
     "process",
@@ -1691,7 +1699,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "agent.lifecycle.restart" }),
   );
 
-  register(
+  if (want("upgrade_agent")) register(
     "upgrade_agent",
     "Hand off the drained local agent to @anusornneal/chat-relay@latest and reconnect with saved configuration. Requires no active work.",
     "process",
@@ -1699,7 +1707,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "agent.lifecycle.upgrade" }),
   );
 
-  register(
+  if (want("stat_path")) register(
     "stat_path",
     "Get metadata for a file or directory within the agent allowedRoots (see get_config). Do not use terminal commands to bypass denied paths.",
     "read",
@@ -1707,7 +1715,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     ({ path }) => ({ action: "fs.stat", path }),
   );
 
-  register(
+  if (want("list_directory")) register(
     "list_directory",
     "List a directory with bounded pagination. Depth is limited to 0-3; use nextOffset to continue.",
     "read",
@@ -1721,7 +1729,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     ({ path, depth, offset, limit, maxBytes }) => ({ action: "fs.list", path, depth, offset, limit, maxBytes }),
   );
 
-  register(
+  if (want("read_file")) register(
     "read_file",
     "Read one UTF-8 file range. For 2+ independent known files prefer read_multiple_files or fs_batch (mixed operations), not repeated read_file or plain shell reads. Continue via nextOffset.",
     "read",
@@ -1736,7 +1744,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("read_multiple_files")) register(
     "read_multiple_files",
     "For 2-20 independent known UTF-8 files prefer one MCP call over repeated read_file or terminal Get-Content; use shell for transformations. Optional absolute basePath + relative paths inside it. 48KiB total; continue via nextIndex/per-file nextOffset.",
     "read",
@@ -1757,7 +1765,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   );
 
 
-  register(
+  if (want("fs_batch")) register(
     "fs_batch",
     "For 2-20 INDEPENDENT mixed stat/read/list/search operations prefer one MCP call over separate calls; never batch dependent steps. Up to eight search patterns. Per-item errors isolated; ordered 48KiB result; continue via nextIndex or search sessionId/nextOffset. Use basePath + relative paths. deduplicatePreviews=true merges overlapping search previews into sharedPreviews; preview.ref points to its shared content (slice by offset/length).",
     "read",
@@ -1786,7 +1794,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("start_search")) register(
     "start_search",
     "Search files/content within allowedRoots. Optional previewLines<=60 includes context around content-match line (filename matches show file start). Batch different patterns via fs_batch search; continue matches with get_more_search_results and previewLines. Skips generated/binary.",
     "read",
@@ -1802,7 +1810,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("get_more_search_results")) register(
     "get_more_search_results",
     "Continue prior search by sessionId/nextOffset without rescanning. Optional previewLines<=60 includes bounded context near content match for this page; file preview.nextOffset continues via read_file.",
     "read",
@@ -1817,7 +1825,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("write_file")) register(
     "write_file",
     "Write or append UTF-8 text to a file. Batch independent writes via edit_files. New backup files must be necessary and stored inside the owning project's .workspace/backups/, never in a sibling directory.",
     "write",
@@ -1830,7 +1838,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("edit_block")) register(
     "edit_block",
     "Replace an exact text block in a UTF-8 file. Batch independent edits via edit_files. Read current contents first; if replacement_count_mismatch occurs, re-read instead of retrying stale oldText.",
     "write",
@@ -1846,7 +1854,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("edit_files")) register(
     "edit_files",
     "Batch independent edits/creates (1-20 files, 48KiB encoded, <=100 exact replacements). Read current text first; creates require missing target/existing parent. Optional basePath + relative paths. UTF-8, reject duplicates/stale text; atomic per file, inspect results, never retry successful entries.",
     "write",
@@ -1863,7 +1871,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("create_directory")) register(
     "create_directory",
     "Create a directory recursively. Create new backup/worktree directories only when needed, under the verified target project's .workspace/backups/ or .workspace/worktrees/; never as project siblings.",
     "write",
@@ -1871,7 +1879,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     ({ path }) => ({ action: "fs.mkdir", path }),
   );
 
-  register(
+  if (want("move_path")) register(
     "move_path",
     "Move or rename a file or directory.",
     "write",
@@ -1883,7 +1891,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("delete_path")) register(
     "delete_path",
     "Delete a file or directory. Set recursive=true for non-empty directories.",
     "write",
@@ -1895,7 +1903,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("cleanup_worktree")) register(
     "cleanup_worktree",
     "Safely remove a completed Git worktree and delete its merged local branch. Refuses dirty, unmerged, protected, detached, unregistered, primary, or out-of-root targets.",
     "write",
@@ -1907,7 +1915,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("list_processes")) register(
     "list_processes",
     "Prefer this for process inspection instead of shell Get-CimInstance/Win32_Process. Returns PID, name, command line, and executable path.",
     "process",
@@ -1915,7 +1923,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     ({ filter }) => ({ action: "process.list", filter }),
   );
 
-  register(
+  if (want("kill_process")) register(
     "kill_process",
     "Forcefully terminate a process tree by PID.",
     "process",
@@ -1925,7 +1933,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   );
 
 
-  registerTool(
+  if (want("create_temp_artifact")) registerTool(
     "create_temp_artifact",
     {
       description: "Create a short-lived URL for one explicit local file inside the agent's allowed roots. The file is bounded to 40 KiB and the URL expires after 5 minutes by default.",
@@ -1954,7 +1962,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
       }),
   );
 
-  registerTool(
+  if (want("screenshot")) registerTool(
     "screenshot",
     {
       description: "Capture a full monitor and return a temporary JPEG URL valid for 5 minutes. monitor can be primary, secondary, or a zero-based monitor index. Set native=true to preserve native pixel dimensions; otherwise maxWidth controls the bounded preview size. Requires local desktop opt-in and desktop_read permission.",
@@ -1980,7 +1988,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("clipboard_read")) register(
     "clipboard_read",
     "Read up to 8192 characters from the Windows clipboard. Requires desktop_read permission.",
     "desktop_read",
@@ -1988,7 +1996,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "desktop.clipboard.read" }),
   );
 
-  register(
+  if (want("clipboard_write")) register(
     "clipboard_write",
     "Replace the Windows clipboard text. Requires desktop_control permission.",
     "desktop_control",
@@ -1997,7 +2005,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("list_windows")) register(
     "list_windows",
     "List visible top-level Windows application windows with stable window ids and desktop bounds.",
     "desktop_read",
@@ -2005,7 +2013,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     ({ limit }) => ({ action: "desktop.window.list", limit }),
   );
 
-  register(
+  if (want("focus_window")) register(
     "focus_window",
     "Restore and focus one visible Windows window by window id. Requires desktop_control permission.",
     "desktop_control",
@@ -2014,7 +2022,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("mouse_click")) register(
     "mouse_click",
     "Click a primary-desktop coordinate on the connected Windows PC. Coordinates use the desktop space described by screenshot metadata.",
     "desktop_control",
@@ -2028,7 +2036,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("mouse_click_image")) register(
     "mouse_click_image",
     "Click the center of a target rectangle identified in a screenshot. Provide screenshot image dimensions and desktopOrigin/desktopWidth/desktopHeight from that same screenshot's metadata. Never use display-scaled coordinates without converting them to image pixels. This maps to physical desktop pixels; a successful input delivery does not verify UI state.",
     "desktop_control",
@@ -2072,7 +2080,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  registerTool(
+  if (want("desktop_step")) registerTool(
     "desktop_step",
     {
       description: "Run 1-20 desktop actions and optionally capture a screenshot. Optional single headless accessibility action: {type:'accessibility',operation:'snapshot|click|set-value|status'}; requires an enabled local backend. Snapshot/status need desktop_read plus desktop_control. No automatic physical-input fallback.",
@@ -2158,7 +2166,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     ),
   );
 
-  register(
+  if (want("terminal_exec")) register(
     "terminal_exec",
     "Use terminal_exec for Git, transformations, aggregation or one short shell command <=20s. For plain reads of 2+ known files prefer read_multiple_files/fs_batch. For INDEPENDENT test/lint jobs use terminal_batch_start; for long builds use terminal_start + terminal_read. Do not use Start-Sleep just to poll terminal output. Never retry blocked or executionStatus=unknown blindly; keep backups/worktrees under .workspace/. For checks use outputMode=summary/tail/errors (default full); replay captured output with terminal_read(rawOutputId).",
     "terminal",
@@ -2176,7 +2184,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("terminal_batch_start")) register(
     "terminal_batch_start",
     "Batch Verify: 2-20 INDEPENDENT test/lint jobs, max 20s/job. Prefer terminal_exec for tiny checks or one short combined command; terminal_start for >20s builds. Use terminal_batch_read after useful work for output/status, not frequent polling. Never parallelize dependent steps.",
     "terminal",
@@ -2193,7 +2201,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("terminal_batch_status")) register(
     "terminal_batch_status",
     "Read batch progress without output. Avoid tight polling loops (each costs an MCP call); prefer terminal_batch_read later.",
     "terminal",
@@ -2201,7 +2209,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     ({ batchId }) => ({ action: "terminal.batch.status", batchId }),
   );
 
-  register(
+  if (want("terminal_batch_read")) register(
     "terminal_batch_read",
     "Read bounded batch output, status and exit codes. Prefer this over separate status polling; read again later if still running. Optional outputMode=summary/tail/errors; replay a specific job with outputMode=full and jobIndex.",
     "terminal",
@@ -2215,7 +2223,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("terminal_batch_cancel")) register(
     "terminal_batch_cancel",
     "Cancel queued and running jobs in a terminal batch.",
     "terminal",
@@ -2224,7 +2232,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("terminal_start")) register(
     "terminal_start",
     "Use for long builds/tests or commands potentially >20s. Returns sessionId immediately; use terminal_read for output and exit. When truly waiting for output, prefer an opt-in bounded waitMs over a separate Start-Sleep command. New backups/worktrees only when necessary under the project .workspace/.",
     "terminal",
@@ -2236,7 +2244,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("terminal_start_shell")) register(
     "terminal_start_shell",
     "Start a persistent interactive PowerShell session. Create new backups/Git worktrees only when needed inside the target project's .workspace/, not in sibling directories.",
     "terminal",
@@ -2245,7 +2253,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("terminal_read")) register(
     "terminal_read",
     "Read output since afterSeq; default is immediate. Optional waitMs (0-15000) waits for NEW output/exit only when none is buffered. Use instead of a separate Start-Sleep + read; do not use by default since an in-flight Durable Object request accrues duration. Older agents may return immediately. Compact outputMode=summary/tail/errors; full + rawAfterSeq replays. Accepts exec rawOutputId.",
     "terminal",
@@ -2263,7 +2271,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("terminal_write")) register(
     "terminal_write",
     "Send input to a running command or interactive shell.",
     "terminal",
@@ -2278,7 +2286,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("terminal_list")) register(
     "terminal_list",
     "List running and recently completed terminal sessions.",
     "terminal",
@@ -2286,7 +2294,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "terminal.list" }),
   );
 
-  register(
+  if (want("terminal_kill")) register(
     "terminal_kill",
     "Request terminal process-tree termination. After the root has exited, explicitly abandon remaining output capture without claiming descendants stopped.",
     "terminal",
@@ -2295,7 +2303,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("start_process")) register(
     "start_process",
     "Desktop-Commander-compatible alias for starting a long-running command.",
     "terminal",
@@ -2307,7 +2315,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("read_process_output")) register(
     "read_process_output",
     "Alias for terminal_read, including compact output modes and raw replay.",
     "terminal",
@@ -2325,7 +2333,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     }),
   );
 
-  register(
+  if (want("interact_with_process")) register(
     "interact_with_process",
     "Desktop-Commander-compatible alias for sending input to a terminal session.",
     "terminal",
@@ -2340,7 +2348,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     { destructiveHint: true },
   );
 
-  register(
+  if (want("list_sessions")) register(
     "list_sessions",
     "Desktop-Commander-compatible alias for listing terminal sessions.",
     "terminal",
@@ -2348,7 +2356,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     () => ({ action: "terminal.list" }),
   );
 
-  register(
+  if (want("force_terminate")) register(
     "force_terminate",
     "Desktop-Commander-compatible alias for terminal_kill. After root exit, abandons remaining capture without claiming descendants stopped.",
     "terminal",
@@ -2594,17 +2602,18 @@ export default {
       }
 
       const user: AuthUser = { ...authenticatedUser };
+      const activityContext = await activityContextForRequest(request);
       toolActivityContexts.set(user, {
-        ...(await activityContextForRequest(request)),
+        ...activityContext,
         executionCtx: ctx,
       });
       // Headers are optimization hints only: MCP still validates the actual
       // JSON-RPC method, tool name, and arguments before invoking a callback.
-      // Other MCP clients (no hints) keep the complete tool catalog.
+      // Other MCP clients (no hints) keep the complete tool catalog unless body has tools/call.
       const hintedName = request.headers.get("mcp-name");
       const requestedTool = request.headers.get("mcp-method") === "tools/call"
         && hintedName && /^[a-z][a-z0-9_]{0,79}$/.test(hintedName)
-        ? hintedName : undefined;
+        ? hintedName : activityContext.requestedTool;
       return createMcpHandler(() => createMcpServer(env, user, requestedTool), {
         route: "/mcp",
         responseMode: "json",

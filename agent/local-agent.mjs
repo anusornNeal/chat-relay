@@ -608,7 +608,7 @@ function connect() {
       : "unknown";
     const callSummary = humanizeToolCall(message.payload);
     const uiActivity = describeToolActivity(message.payload, files.getRoots(), recentToolProjects);
-    const requestBytes = Buffer.byteLength(JSON.stringify(message), "utf8");
+    const requestBytes = Buffer.byteLength(raw);
     const ownedFull=action==="full.invoke"&&!!monitorAccountId&&message.payload?.principal?.accountId===monitorAccountId&&message.payload?.principal?.agentId===agentId;
     // Old Workers may still supply their authenticated attribution hint.
     // Use only the account for display authorization, never resolve a session.
@@ -669,7 +669,11 @@ function connect() {
         agentHandlerMs: handlerDurationMs,
         lane: scheduleMeta.lane,
       };
-      const responseBytes = Buffer.byteLength(serializeResponse(message.requestId, result, responseMeta), "utf8");
+      const advised = result && typeof result === "object" && result.ok === false && result.error
+        ? { ...result, ...toolErrorGuidance(action, String(result.error), message.payload) }
+        : result;
+      const serializedResponse = serializeResponse(message.requestId, advised, responseMeta);
+      const responseBytes = Buffer.byteLength(serializedResponse, "utf8");
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, result); } catch {}
       let activityDetails=captured(result);
       if(monitorTerminalEnabled&&(ownedCore||ownedFull)){
@@ -698,10 +702,9 @@ function connect() {
       fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, {
         ok: !(result && typeof result === "object" && result.ok === false), durationMs: Date.now() - startedAt,
       });
-      const advised = result && typeof result === "object" && result.ok === false && result.error
-        ? { ...result, ...toolErrorGuidance(action, String(result.error), message.payload) }
-        : result;
-      sendSocketResponse(socket, message.requestId, advised, responseMeta);
+      if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
+        try { socket.send(serializedResponse); } catch {}
+      }
     } catch (error) {
       const recentEntry = {
         at: new Date().toISOString(),
@@ -718,7 +721,9 @@ function connect() {
         ok: false,
         error: error instanceof Error ? error.message : "agent_error",
       };
-      const responseBytes = Buffer.byteLength(serializeResponse(message.requestId, errorPayload), "utf8");
+      const advisedError = { ...errorPayload, ...toolErrorGuidance(action, errorPayload.error, message.payload) };
+      const serializedError = serializeResponse(message.requestId, advisedError);
+      const responseBytes = Buffer.byteLength(serializedError, "utf8");
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, errorPayload); } catch {}
       emitUi("tool:end", {
         requestId: message.requestId,
@@ -730,7 +735,9 @@ function connect() {
         error: errorPayload.error,
       },captured(errorPayload));
       fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, { ok: false, durationMs: Date.now() - startedAt });
-      sendSocketResponse(socket, message.requestId, { ...errorPayload, ...toolErrorGuidance(action, errorPayload.error, message.payload) });
+      if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
+        try { socket.send(serializedError); } catch {}
+      }
     }
   });
 

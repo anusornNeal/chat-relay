@@ -45,6 +45,17 @@ function safeArtifactFilename(value: unknown): string | null {
   return normalized || null;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
+function decodeBase64Bytes(encoded: string): Uint8Array {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export class Relay extends DurableObject {
   private agent: WebSocket | null = null;
   private readonly pending = new Map<string, Pending>();
@@ -78,10 +89,17 @@ export class Relay extends DurableObject {
   }
 
   private resolveAgent(): WebSocket | null {
-    this.agent = selectLatestAgentSocket([
-      ...(this.agent ? [this.agent] : []),
-      ...this.ctx.getWebSockets(),
-    ]);
+    const sockets = this.ctx.getWebSockets();
+    if (this.agent && sockets.length === 1 && sockets[0] === this.agent) {
+      return this.agent;
+    }
+    if (sockets.length === 0) {
+      this.agent = this.agent ? selectLatestAgentSocket([this.agent]) : null;
+      return this.agent;
+    }
+    this.agent = selectLatestAgentSocket(
+      this.agent && !sockets.includes(this.agent) ? [this.agent, ...sockets] : sockets,
+    );
     return this.agent;
   }
 
@@ -269,7 +287,7 @@ export class Relay extends DurableObject {
     }
 
     let bytes: Uint8Array;
-    try { bytes = Uint8Array.from(atob(body.data), (c) => c.charCodeAt(0)); }
+    try { bytes = decodeBase64Bytes(body.data); }
     catch { return error(400, screenshotOnly ? "invalid_screenshot" : "invalid_artifact"); }
     const maxArtifactBytes = screenshotOnly ? MAX_NATIVE_SCREENSHOT_BYTES : MAX_BYTES;
     if (bytes.byteLength <= 0 || bytes.byteLength > maxArtifactBytes) {
@@ -519,10 +537,12 @@ export class Relay extends DurableObject {
   private handleMessage(socket: WebSocket, data: string | ArrayBuffer): void {
     if (!isAuthoritativeAgentSocket(socket, this.resolveAgent()) || typeof data !== "string") return;
 
-    const responseBytes = new TextEncoder().encode(data).byteLength;
     const requestIdHint = data.slice(0, 256).match(/"requestId"\s*:\s*"([^"]+)"/)?.[1];
     const pendingHint = requestIdHint ? this.pending.get(requestIdHint) : undefined;
     const maxResponseBytes = pendingHint?.maxResponseBytes ?? MAX_BYTES;
+    const responseBytes = data.length * 3 <= maxResponseBytes
+      ? data.length
+      : TEXT_ENCODER.encode(data).byteLength;
     if (responseBytes > maxResponseBytes) {
       if (!requestIdHint || !pendingHint) return;
       clearTimeout(pendingHint.timeout);
@@ -592,8 +612,12 @@ export class Relay extends DurableObject {
       } catch {}
       return;
     }
-    if (readAgentAttachment(socket).heartbeatEnabled === true) {
-      writeAgentAttachment(socket, { lastSeenAt: Date.now() });
+    const attachment = readAgentAttachment(socket);
+    if (attachment.heartbeatEnabled === true) {
+      const now = Date.now();
+      if (!attachment.lastSeenAt || now - attachment.lastSeenAt >= 5_000) {
+        writeAgentAttachment(socket, { lastSeenAt: now });
+      }
     }
     if (!hasPayload(message) || typeof (message as { requestId?: unknown }).requestId !== "string") return;
 

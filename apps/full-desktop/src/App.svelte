@@ -35,13 +35,18 @@
   const codeLines=$derived(diffLines(currentDiff?.text??""));
   const panelReady=$derived(!view.loading&&detailReady&&(view.tab!=="Changes"||!!view.changes&&(!expandedPath||!!currentDiff&&!view.diffLoading))&&(view.tab!=="Output"||!job||!!selected?.output||!view.snapshot?.commands?.["job.output"]?.available||view.output?.jobId===job.jobId&&!view.outputLoading));
   function available(action:string){return view.connection==="connected"&&view.snapshot?.commands?.[action]?.available===true&&!view.busy;}
+  let scrollPersistTimer: ReturnType<typeof setTimeout> | undefined;
   function persistView(){
+    clearTimeout(scrollPersistTimer);scrollPersistTimer=undefined;
     if(!store||!view.snapshot?.scopeId||accessUnavailable)return;
     store.write(view.snapshot.scopeId,view.selectedId,view.tab,scrollOffsets);
   }
   function recordScroll(){
     if(!scrollRegion||pendingScrollRestore)return;
-    scrollOffsets[view.tab]=scrollRegion.scrollTop;persistView();
+    scrollOffsets[view.tab]=scrollRegion.scrollTop;
+    if(scrollPersistTimer===undefined){
+      scrollPersistTimer=setTimeout(()=>{scrollPersistTimer=undefined;persistView();},250);
+    }
   }
   function scheduleRefresh(){
     refreshPending=true;
@@ -250,7 +255,7 @@
             {#if !view.snapshot&&view.connection==="connecting"}<div class="loading-lines" aria-label="Loading activity"><div class="loading-line"></div><div class="loading-line"></div><div class="loading-line"></div></div>
             {:else if !view.snapshot}<div class="empty-view"><h2>Activity unavailable</h2></div>
             {:else}
-              {#each visibleEvents as row}
+              {#each visibleEvents as row, index (row.event.requestId || index)}
                 {@const {event,formatted}=row}
                 <button class="event-row" class:selected={inspector==="event"&&selectedEvent===event} data-status={formatted.failed?"issue":"ok"} aria-label={formatted.title} onclick={()=>showDetails("event",event)}>
                   <span class="event-icon"><Icon name={formatted.icon}/></span><span class="event-text"><span class="event-title">{formatted.title}{#if formatted.running}<span class="running-label"> · Running</span>{/if}</span>{#if formatted.detail}<span class="event-detail">{formatted.detail}</span>{/if}</span><time class="event-time" datetime={event.at||undefined}>{event.time||timeLabel(event.at)}</time>
@@ -262,7 +267,7 @@
             {:else if view.changesLoading&&!view.changes}<div class="empty-view"><h2>Loading changes…</h2></div>
             {:else if view.changes?.state==="unavailable"}<div class="empty-view"><h2>Changes unavailable</h2>{#if view.changes.reason}<p>{view.changes.reason}</p>{/if}</div>
             {:else if view.changes}
-              {#each view.changes.files as file}
+              {#each view.changes.files as file (file.path)}
                 <article class="change-file">
                   <button class="file-heading" aria-label={file.path} aria-expanded={expandedPath===file.path} onclick={()=>{expandedPath=expandedPath===file.path?"":file.path;}}>
                     <span class="file-chevron"><Icon name="chevron"/></span><span class={"file-status "+fileStatusCode(file.status)} title={fileStatusLabel(file.status)}>{fileStatusCode(file.status)}</span><span class="file-path" title={file.previousPath?file.previousPath+" → "+file.path:file.path}>{file.path}</span><span class="file-stats">{#if file.additions!==null}<span class="added">+{file.additions}</span>{/if}{#if file.deletions!==null}<span class="deleted">−{file.deletions}</span>{/if}{#if file.binary}<span>Binary</span>{/if}</span>
@@ -286,7 +291,7 @@
             {:else if selected?.output}<pre id="output-text">{selected.output.text}</pre>{#if selected.output.truncated}<p class="content-notice">Output truncated</p>{/if}
             {:else}<div class="empty-view"><h2>{job?"No output yet":"No job output"}</h2></div>{/if}
           {:else}
-            {#each selected?.evidence??[] as evidence}
+            {#each selected?.evidence??[] as evidence, index (evidence.evidenceId || index)}
               <button class="evidence-row" onclick={()=>showDetails("evidence",undefined,evidence)}><span>Verification record</span><span class:failure={["fail","failed"].includes(evidence.outcome)}>{verificationLabel(evidence.outcome)}</span><time>{timeLabel(evidence.observedAt)}</time></button>
             {:else}<div class="empty-view"><h2>Not verified</h2></div>{/each}
           {/if}

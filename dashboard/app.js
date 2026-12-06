@@ -31,21 +31,26 @@ let lastLiveRefreshAt = 0;
 function dashboardAvailable() { return !document.hidden && navigator.onLine !== false; }
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const fmtNum = (v) => new Intl.NumberFormat("en-US").format(Number(v || 0));
+const FMT_NUM = new Intl.NumberFormat("en-US");
+const FMT_BKK_TIME = new Intl.DateTimeFormat("en-GB", {
+  timeZone: BKK_TZ, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+const FMT_BKK_HOUR_MINUTE = new Intl.DateTimeFormat("en-GB", {
+  timeZone: BKK_TZ, hour: "2-digit", minute: "2-digit", hour12: false,
+});
+const FMT_BKK_DATE_TIME = new Intl.DateTimeFormat("en-GB", {
+  timeZone: BKK_TZ, day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false,
+});
+const FMT_BKK_DAY_LABEL = new Intl.DateTimeFormat("en-GB", {
+  timeZone: BKK_TZ, day: "2-digit", month: "short",
+});
+const fmtNum = (v) => FMT_NUM.format(Number(v || 0));
 const fmtMs = (v) => v === null || v === undefined ? "\u2014" : Number(v || 0) >= 1000 ? (Number(v) / 1000).toFixed(1) + "s" : Math.round(Number(v || 0)) + " ms";
 const fmtPct = (v) => v === null || v === undefined ? "\u2014" : ((Number(v || 0)) * 100).toFixed(1) + "%";
-const bkkTime = (iso) => new Intl.DateTimeFormat("en-GB", {
-  timeZone: BKK_TZ, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-}).format(new Date(iso));
-const bkkHourMinute = (iso) => new Intl.DateTimeFormat("en-GB", {
-  timeZone: BKK_TZ, hour: "2-digit", minute: "2-digit", hour12: false,
-}).format(new Date(iso));
-const bkkDateTime = (iso) => new Intl.DateTimeFormat("en-GB", {
-  timeZone: BKK_TZ, day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false,
-}).format(new Date(iso));
-const bkkDayLabel = (iso) => new Intl.DateTimeFormat("en-GB", {
-  timeZone: BKK_TZ, day: "2-digit", month: "short",
-}).format(new Date(iso));
+const bkkTime = (iso) => FMT_BKK_TIME.format(new Date(iso));
+const bkkHourMinute = (iso) => FMT_BKK_HOUR_MINUTE.format(new Date(iso));
+const bkkDateTime = (iso) => FMT_BKK_DATE_TIME.format(new Date(iso));
+const bkkDayLabel = (iso) => FMT_BKK_DAY_LABEL.format(new Date(iso));
 const ICONS = {
   overview: '<path d="M4 13h6V4H4v9Zm0 7h6v-4H4v4Zm10 0h6v-9h-6v9Zm0-16v4h6V4h-6Z"/>',
   activity: '<path d="M4 12h3l2-6 4 12 2-6h5"/><path d="M3 4v16h18"/>',
@@ -143,6 +148,7 @@ function patchLiveNode(current, next) {
   syncLiveAttributes(current, next);
 
   const nextChildren = [...next.childNodes];
+  let keyedNodes = null;
   let index = 0;
   while (index < nextChildren.length || index < current.childNodes.length) {
     const existing = current.childNodes[index];
@@ -159,8 +165,21 @@ function patchLiveNode(current, next) {
     if (!sameLiveNode(existing, desired) && desired instanceof Element) {
       const desiredKey = liveNodeKey(desired);
       if (desiredKey) {
-        const match = [...current.childNodes].slice(index + 1).find((node) => node instanceof Element && liveNodeKey(node) === desiredKey);
-        if (match) current.insertBefore(match, existing);
+        if (!keyedNodes) {
+          keyedNodes = new Map();
+          for (let i = index + 1; i < current.childNodes.length; i++) {
+            const node = current.childNodes[i];
+            if (node instanceof Element) {
+              const k = liveNodeKey(node);
+              if (k && !keyedNodes.has(k)) keyedNodes.set(k, node);
+            }
+          }
+        }
+        const match = keyedNodes.get(desiredKey);
+        if (match && match.parentNode === current && match !== existing) {
+          keyedNodes.delete(desiredKey);
+          current.insertBefore(match, existing);
+        }
       }
     }
     patchLiveNode(current.childNodes[index], desired);
@@ -1053,19 +1072,23 @@ function bindLearnLibrarySidebar() {
     scroll.scrollTop = learnLibraryScrollTop;
     scroll.onscroll = () => { learnLibraryScrollTop = scroll.scrollTop; };
   }
+  let learnSearchDebounceTimer = null;
   for (const input of document.querySelectorAll("#learnSearch")) {
     input.oninput = () => {
       learnSearchQuery = input.value;
-      if (sharedLearnActive) sharedLearnUI.rerender();
-      else renderLearnProfile({ patch: true });
-      requestAnimationFrame(() => {
-        const next = document.getElementById(input.id);
-        if (next) {
-          next.focus();
-          const pos = next.value.length;
-          next.setSelectionRange?.(pos, pos);
-        }
-      });
+      clearTimeout(learnSearchDebounceTimer);
+      learnSearchDebounceTimer = setTimeout(() => {
+        if (sharedLearnActive) sharedLearnUI.rerender();
+        else renderLearnProfile({ patch: true });
+        requestAnimationFrame(() => {
+          const next = document.getElementById(input.id);
+          if (next) {
+            next.focus();
+            const pos = next.value.length;
+            next.setSelectionRange?.(pos, pos);
+          }
+        });
+      }, 120);
     };
   }
   document.querySelectorAll("[data-learn-tree-scope]").forEach((button) => {

@@ -83,12 +83,12 @@ export function observedTerminalResult(action,result){
 }
 
 export function createMonitorActivity({now=()=>new Date()}={}){
-  const rows=new Map(),running=new Map(),details=new Map(),outputs=new Map();
+  const rows=new Map(),rowsByMonitorId=new Map(),running=new Map(),details=new Map(),outputs=new Map();
   const localTime=new Intl.DateTimeFormat("en-GB",{hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
   let calls=0,errors=0,learnEvents=0,sequence=0;
-  const remember=(key,row)=>{rows.set(key,row);while(rows.size>MAX_MONITOR_ROWS){const first=rows.keys().next().value;details.delete(rows.get(first).requestId);outputs.delete(rows.get(first).requestId);rows.delete(first);}return row;};
-  const stamp=()=>{const at=now();return {at:at.toISOString(),time:localTime.format(at)};};
-  const prune=()=>{const cutoff=now().getTime()-DETAIL_TTL_MS;for(const row of rows.values())if(Date.parse(row.at)<cutoff){details.delete(row.requestId);outputs.delete(row.requestId);}};
+  const remember=(key,row)=>{rows.set(key,row);rowsByMonitorId.set(row.requestId,row);while(rows.size>MAX_MONITOR_ROWS){const first=rows.keys().next().value;const evicted=rows.get(first);details.delete(evicted.requestId);outputs.delete(evicted.requestId);rowsByMonitorId.delete(evicted.requestId);rows.delete(first);}return row;};
+  const stamp=()=>{const at=now();return {at:at.toISOString(),atMs:at.getTime(),time:localTime.format(at)};};
+  const prune=()=>{const cutoff=now().getTime()-DETAIL_TTL_MS;for(const row of rows.values())if(row.atMs<cutoff){details.delete(row.requestId);outputs.delete(row.requestId);}};
   return {
     accept(event,payload={}){
       if(event==="tool:start"){
@@ -139,7 +139,7 @@ export function createMonitorActivity({now=()=>new Date()}={}){
     },
     snapshot(){
       prune();const current=now().getTime();
-      return {calls,errors,active:running.size,learnEvents,activity:[...rows.values()].slice(-MAX_MONITOR_ROWS).map(({completedAt,...row})=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-Date.parse(row.at)):null,hasDetails:details.has(row.requestId),...(outputs.has(row.requestId)?{hasOutput:true}:{})}))};
+      return {calls,errors,active:running.size,learnEvents,activity:[...rows.values()].slice(-MAX_MONITOR_ROWS).map(({completedAt,atMs,...row})=>({...row,elapsedMs:row.status==="running"?Math.max(0,current-atMs):null,hasDetails:details.has(row.requestId),...(outputs.has(row.requestId)?{hasOutput:true}:{})}))};
     },
     bindSession(requestId,taskSessionId){
       const row=rows.get(requestId)??running.get(requestId);
@@ -147,12 +147,12 @@ export function createMonitorActivity({now=()=>new Date()}={}){
       row.taskSessionId=taskSessionId;return true;
     },
     forgetSession(taskSessionId){
-      for(const [key,row] of rows){if(row.taskSessionId===taskSessionId){details.delete(row.requestId);outputs.delete(row.requestId);rows.delete(key);}}
+      for(const [key,row] of rows){if(row.taskSessionId===taskSessionId){details.delete(row.requestId);outputs.delete(row.requestId);rowsByMonitorId.delete(row.requestId);rows.delete(key);}}
       for(const row of running.values())if(row.taskSessionId===taskSessionId)row.taskSessionId=null;
     },
     detail(activityId,fileId){
       prune();
-      const row=[...rows.values()].find(item=>item.requestId===activityId);
+      const row=rowsByMonitorId.get(activityId);
       const detail=row?details.get(activityId):null;
       if(fileId!==undefined){
         const file=detail?.files.find(f=>f.fileId===fileId);

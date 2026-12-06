@@ -47,6 +47,7 @@ function makeDO() {
   return { call, seed, db };
 }
 const a = makeDO();
+assert.equal((await a.call("/profile", { limit: 1 })).status, 200);
 a.seed("dest-a", "existing-rule", "workflow", "buddy2", "Original", 80, 1, 0);
 a.seed("alias-1", "new-rule", "workflow", "buddy-android", "Rule A", 98, 0, 1);
 a.seed("alias-2", "conflicting", "coding_style", "buddy-android", "Keep distinct text", 92, 1);

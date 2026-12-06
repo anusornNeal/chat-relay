@@ -215,60 +215,142 @@ export class UsageAggregates {
 
         const histogram = Object.fromEntries(batch.histogram);
         const tools = Object.fromEntries(batch.tools);
-        let histogramExpr = "COALESCE(histogram_json, '{}')";
-        let toolsExpr = "COALESCE(tools_json, '{}')";
-        const updateBindings: SqlValue[] = [];
+        // Keep bind parameters strictly below DO SQLite's 100-param limit:
+        // safe identifier keys inline their JSON path literal (1 bind param per key),
+        // allowing up to 80 keys in one atomic upsert without hitting the 100-param cap.
+        const isSafeJsonKey = (k: string) => /^[a-zA-Z0-9._:-]{1,96}$/.test(k);
+        const totalKeys = batch.histogram.size + batch.tools.size;
+        const allSafeKeys = totalKeys <= 80
+          && [...batch.histogram.keys()].every(isSafeJsonKey)
+          && [...batch.tools.keys()].every(isSafeJsonKey);
+        if (allSafeKeys) {
+          let histogramExpr = "COALESCE(histogram_json, '{}')";
+          let toolsExpr = "COALESCE(tools_json, '{}')";
+          const updateBindings: SqlValue[] = [];
 
-        for (const [key, count] of batch.histogram) {
-          const path = jsonPathForKey(key);
-          histogramExpr = `json_set(${histogramExpr}, ?, COALESCE(json_extract(histogram_json, ?), 0) + ?)`;
-          updateBindings.push(path, path, count);
-        }
-        for (const [key, count] of batch.tools) {
-          const path = jsonPathForKey(key);
-          toolsExpr = `json_set(${toolsExpr}, ?, COALESCE(json_extract(tools_json, ?), 0) + ?)`;
-          updateBindings.push(path, path, count);
+          for (const [key, count] of batch.histogram) {
+            const lit = `'$."${key}"'`;
+            histogramExpr = `json_set(${histogramExpr}, ${lit}, COALESCE(json_extract(histogram_json, ${lit}), 0) + ?)`;
+            updateBindings.push(count);
+          }
+          for (const [key, count] of batch.tools) {
+            const lit = `'$."${key}"'`;
+            toolsExpr = `json_set(${toolsExpr}, ${lit}, COALESCE(json_extract(tools_json, ${lit}), 0) + ?)`;
+            updateBindings.push(count);
+          }
+
+          this.sql.exec(
+            `INSERT INTO ${TABLE} (
+               bucket_key, user_id, agent_id, calls, detail_calls, errors, operational_errors,
+               duration_ms, request_bytes, response_bytes, min_duration_ms, max_duration_ms,
+               histogram_json, tools_json
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(bucket_key)
+             DO UPDATE SET
+               calls = calls + excluded.calls,
+               detail_calls = detail_calls + excluded.detail_calls,
+               errors = errors + excluded.errors,
+               operational_errors = operational_errors + excluded.operational_errors,
+               duration_ms = duration_ms + excluded.duration_ms,
+               request_bytes = request_bytes + excluded.request_bytes,
+               response_bytes = response_bytes + excluded.response_bytes,
+               min_duration_ms = CASE
+                 WHEN detail_calls = 0 THEN excluded.min_duration_ms
+                 ELSE MIN(min_duration_ms, excluded.min_duration_ms)
+               END,
+               max_duration_ms = MAX(max_duration_ms, excluded.max_duration_ms),
+               histogram_json = ${histogramExpr},
+               tools_json = ${toolsExpr}`,
+            batch.bucketKey,
+            batch.userId,
+            batch.agentId,
+            batch.calls,
+            batch.detailCalls,
+            batch.errors,
+            batch.operationalErrors,
+            batch.durationMs,
+            batch.requestBytes,
+            batch.responseBytes,
+            batch.minDurationMs,
+            batch.maxDurationMs,
+            JSON.stringify(histogram),
+            JSON.stringify(tools),
+            ...updateBindings,
+          );
+          continue;
         }
 
-        this.sql.exec(
-          `INSERT INTO ${TABLE} (
-             bucket_key, user_id, agent_id, calls, detail_calls, errors, operational_errors,
-             duration_ms, request_bytes, response_bytes, min_duration_ms, max_duration_ms,
-             histogram_json, tools_json
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(bucket_key)
-           DO UPDATE SET
-             calls = calls + excluded.calls,
-             detail_calls = detail_calls + excluded.detail_calls,
-             errors = errors + excluded.errors,
-             operational_errors = operational_errors + excluded.operational_errors,
-             duration_ms = duration_ms + excluded.duration_ms,
-             request_bytes = request_bytes + excluded.request_bytes,
-             response_bytes = response_bytes + excluded.response_bytes,
-             min_duration_ms = CASE
-               WHEN detail_calls = 0 THEN excluded.min_duration_ms
-               ELSE MIN(min_duration_ms, excluded.min_duration_ms)
-             END,
-             max_duration_ms = MAX(max_duration_ms, excluded.max_duration_ms),
-             histogram_json = ${histogramExpr},
-             tools_json = ${toolsExpr}`,
+        const existingRow = this.sql.exec<{ histogram_json: string | null; tools_json: string | null }>(
+          `SELECT histogram_json, tools_json FROM ${TABLE} WHERE bucket_key = ? LIMIT 1`,
           batch.bucketKey,
-          batch.userId,
-          batch.agentId,
-          batch.calls,
-          batch.detailCalls,
-          batch.errors,
-          batch.operationalErrors,
-          batch.durationMs,
-          batch.requestBytes,
-          batch.responseBytes,
-          batch.minDurationMs,
-          batch.maxDurationMs,
-          JSON.stringify(histogram),
-          JSON.stringify(tools),
-          ...updateBindings,
-        );
+        ).toArray()[0];
+        if (existingRow) {
+          let mergedHistogram: Record<string, number> = {};
+          let mergedTools: Record<string, number> = {};
+          try { mergedHistogram = existingRow.histogram_json ? JSON.parse(existingRow.histogram_json) : {}; } catch {}
+          try { mergedTools = existingRow.tools_json ? JSON.parse(existingRow.tools_json) : {}; } catch {}
+          for (const [key, count] of batch.histogram) {
+            mergedHistogram[key] = (Number(mergedHistogram[key]) || 0) + count;
+          }
+          for (const [key, count] of batch.tools) {
+            mergedTools[key] = (Number(mergedTools[key]) || 0) + count;
+          }
+          this.sql.exec(
+            `UPDATE ${TABLE}
+             SET calls = calls + ?,
+                 detail_calls = detail_calls + ?,
+                 errors = errors + ?,
+                 operational_errors = operational_errors + ?,
+                 duration_ms = duration_ms + ?,
+                 request_bytes = request_bytes + ?,
+                 response_bytes = response_bytes + ?,
+                 min_duration_ms = CASE
+                   WHEN detail_calls = 0 THEN ?
+                   ELSE MIN(min_duration_ms, ?)
+                 END,
+                 max_duration_ms = MAX(max_duration_ms, ?),
+                 histogram_json = ?,
+                 tools_json = ?
+             WHERE bucket_key = ?`,
+            batch.calls,
+            batch.detailCalls,
+            batch.errors,
+            batch.operationalErrors,
+            batch.durationMs,
+            batch.requestBytes,
+            batch.responseBytes,
+            batch.minDurationMs,
+            batch.minDurationMs,
+            batch.maxDurationMs,
+            JSON.stringify(mergedHistogram),
+            JSON.stringify(mergedTools),
+            batch.bucketKey,
+          );
+        } else {
+          this.sql.exec(
+            `INSERT INTO ${TABLE} (
+               bucket_key, user_id, agent_id, calls, detail_calls, errors, operational_errors,
+               duration_ms, request_bytes, response_bytes, min_duration_ms, max_duration_ms,
+               histogram_json, tools_json
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            batch.bucketKey,
+            batch.userId,
+            batch.agentId,
+            batch.calls,
+            batch.detailCalls,
+            batch.errors,
+            batch.operationalErrors,
+            batch.durationMs,
+            batch.requestBytes,
+            batch.responseBytes,
+            batch.minDurationMs,
+            batch.maxDurationMs,
+            JSON.stringify(histogram),
+            JSON.stringify(tools),
+          );
+        }
       }
       return;
     }

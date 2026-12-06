@@ -34,6 +34,7 @@ function account(){
   }};
 }
 const a=account();
+assert.equal((await a.call("/profile",{limit:1})).status,200);
 a.seed("from-1","unique","workflow","source","Keep unique",95,1,0);
 a.seed("from-2","same","workflow","source","Same content",88,0,1);
 a.seed("from-3","conflict","correction","source","Different content",90,0,1);
@@ -65,6 +66,7 @@ assert.ok(profile.items.some(x=>x.id==="to-1"&&x.confidence===88&&x.negativeFeed
 assert.equal((await a.call("/project-merge-preview",{from:"source",to:"target"})).alreadyMerged,true);
 
 const c=account();
+assert.equal((await c.call("/profile",{limit:1})).status,200);
 c.seed("c-a","first","workflow","a","A");
 const check=await c.call("/project-merge-preview",{from:"a",to:"b"});
 assert.equal((await c.call("/put",{key:"second",kind:"workflow",scope:"project",scopeKey:"a",content:"New memory"})).status,200);

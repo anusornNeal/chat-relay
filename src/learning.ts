@@ -343,8 +343,29 @@ export class Learning extends DurableObject {
   private readonly lifecycle: LearnLifecycleStore;
   private memoryCount: number | null = null;
 
+  private privateInitialized = false;
+
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
+    this.usage = new LearnUsageStore(this.ctx.storage.sql,
+      this.ctx.storage.transactionSync?.bind(this.ctx.storage));
+    this.index = new LearnIndexStore(this.ctx.storage.sql,
+      this.ctx.storage.transactionSync?.bind(this.ctx.storage));
+    this.lifecycle = new LearnLifecycleStore(this.ctx.storage.sql,
+      this.ctx.storage.transactionSync?.bind(this.ctx.storage));
+  }
+
+  private ensurePrivateSchema() {
+    if (this.privateInitialized) return;
+    const ready = this.ctx.storage.sql.exec(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+      "learning_private_schema_v1",
+    ).toArray()[0];
+    if (ready) {
+      this.privateInitialized = true;
+      return;
+    }
+
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS ${TABLE} (
         id TEXT PRIMARY KEY,
@@ -390,17 +411,13 @@ export class Learning extends DurableObject {
       token TEXT PRIMARY KEY, source_key TEXT NOT NULL, target_key TEXT NOT NULL,
       revision TEXT NOT NULL, expires_at INTEGER NOT NULL
     ) WITHOUT ROWID`);
-    this.usage = new LearnUsageStore(this.ctx.storage.sql,
-      this.ctx.storage.transactionSync?.bind(this.ctx.storage));
     this.usage.initialize();
-    this.index = new LearnIndexStore(this.ctx.storage.sql,
-      this.ctx.storage.transactionSync?.bind(this.ctx.storage));
     this.index.initialize();
-    this.lifecycle = new LearnLifecycleStore(this.ctx.storage.sql,
-      this.ctx.storage.transactionSync?.bind(this.ctx.storage));
     this.lifecycle.initialize();
     this.migrateProjectKeys();
-
+    // Create the version marker only after all private migrations succeed.
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS learning_private_schema_v1 (version INTEGER PRIMARY KEY)");
+    this.privateInitialized = true;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -409,6 +426,7 @@ export class Learning extends DurableObject {
       this.sharedGroups ??= new SharedLearnGroups(this.ctx.storage.sql);
       return this.sharedGroups.handle(url.pathname, await request.json<any>().catch(() => null));
     }
+    this.ensurePrivateSchema();
     if (url.pathname === "/read-one" && request.method === "POST") {
       const body = await request.json<any>().catch(() => null);
       const id = cleanText(body?.id, 160);
@@ -908,20 +926,27 @@ export class Learning extends DurableObject {
       .split(/[^a-z0-9\u0E00-\u0E7F]+/).filter(word => word.length > 2))].slice(0, 32);
     const entries = this.index.discover(selectors, MAX_MEMORIES);
     const cap = boundedInt(body.candidateLimit, 96, 8, 128);
-    const ranked = [...entries].sort((a, b) => {
-      const score = (entry: typeof a) => {
-        const text = (entry.memory_key + " " + entry.content_preview).toLowerCase();
-        const matches = terms.reduce((sum, token) => sum + (text.includes(token) ? 1 : 0), 0);
-        const phaseMatch = (entry.phase_mask & bit) !== 0;
-        return entry.required_rule * (phaseMatch ? 10_000 : 0) +
-          ((phase === "plan" || phase === "read") && entry.kind === "workflow" ? 250 : 0) +
-          (["implement", "review", "test"].includes(phase) && entry.kind === "coding_style" ? 300 : 0) +
-          (entry.memory_key === "preferred-agent" || entry.memory_key.startsWith("project-root:") ? 230 : 0) +
-          (entry.scope === "project" ? 50 : entry.scope === "agent" ? 40 : 0) +
-          Math.min(240, matches * 30);
-      };
-      return score(b) - score(a) || b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id);
+    const isWorkflowPhase = phase === "plan" || phase === "read";
+    const isCodePhase = phase === "implement" || phase === "review" || phase === "test";
+    const scored = entries.map((entry) => {
+      const text = (entry.memory_key + " " + entry.content_preview).toLowerCase();
+      let matches = 0;
+      for (let i = 0; i < terms.length; i++) {
+        if (text.includes(terms[i])) matches++;
+      }
+      const phaseMatch = (entry.phase_mask & bit) !== 0;
+      const score = entry.required_rule * (phaseMatch ? 10_000 : 0) +
+        (isWorkflowPhase && entry.kind === "workflow" ? 250 : 0) +
+        (isCodePhase && entry.kind === "coding_style" ? 300 : 0) +
+        (entry.memory_key === "preferred-agent" || entry.memory_key.startsWith("project-root:") ? 230 : 0) +
+        (entry.scope === "project" ? 50 : entry.scope === "agent" ? 40 : 0) +
+        Math.min(240, matches * 30);
+      return { entry, score };
     });
+    scored.sort((a, b) =>
+      b.score - a.score || b.entry.updated_at.localeCompare(a.entry.updated_at) || a.entry.id.localeCompare(b.entry.id),
+    );
+    const ranked = scored.map((item) => item.entry);
     const chosen = ranked.slice(0, cap);
     const ids = chosen.map(entry => entry.id);
     const rows = ids.length ? this.ctx.storage.sql.exec<any>(

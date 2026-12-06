@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { TerminalManager } from "../agent/terminal-manager.mjs";
@@ -43,4 +44,41 @@ test("short commands run in bounded exec mode without session allocation",async(
   }
   assert.equal(manager.list().length,0);
  }finally{manager.close()}
+});
+
+test("PowerShell exec completes when stdout splits the end marker after the exit code", { skip: !windows }, async t => {
+ const spawn = ChildProcess.prototype.spawn;
+ let splitMarker = false;
+ t.mock.method(ChildProcess.prototype, "spawn", function (options) {
+  const result = spawn.call(this, options);
+  if (options.file !== "powershell.exe" || options.args.at(-1) !== "-") return result;
+
+  const stdout = this.stdout;
+  const emit = stdout.emit;
+  let pending = "";
+  t.mock.method(stdout, "emit", function (event, ...args) {
+   if (event !== "data" || splitMarker) return emit.call(this, event, ...args);
+   pending += args[0];
+   const marker = /__CHAT_RELAY_[a-f0-9]{32}___END_0__/.exec(pending);
+   if (!marker) return true;
+
+   splitMarker = true;
+   const split = marker.index + marker[0].length - 2;
+   emit.call(this, event, pending.slice(0, split));
+   return emit.call(this, event, pending.slice(split));
+  });
+  return result;
+ });
+
+ const manager = new TerminalManager({ fastExec: true, fastExecPoolSize: 1 });
+ try {
+  const result = await manager.exec("Write-Output RELAY_SPLIT_MARKER", cwd, 3000);
+  assert.equal(splitMarker, true);
+  assert.equal(result.execMode, "persistent-shell");
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout.trim(), "RELAY_SPLIT_MARKER");
+ } finally {
+  manager.close();
+ }
 });
