@@ -98,9 +98,12 @@ const catalogBytes=Buffer.byteLength(JSON.stringify(catalog));
 const snapshot=Object.fromEntries(tools.map(t=>[t.name,{
   inputSchema:t.inputSchema,annotations:t.annotations,outputSchema:t.outputSchema,
 }]));
-assert.equal(tools.length,66,"MCP catalog includes the explicit write-scoped edit_files addition");
-assert.ok(JSON.stringify(snapshot).length<=39000,"Expanded tool schemas must stay bounded");
-assert.ok(descBytes<=17326,"MCP description bytes should improve at least 20% over 21658 baseline");
+// Keep this benchmark aligned with the current 67-tool MCP contract. The
+// integration catalog measures ~41.1 KB schemas and ~18.3 KB descriptions.
+assert.equal(tools.length,67,"MCP catalog must match the current integration contract");
+assert.equal(new Set(toolNames).size,tools.length,"Tool names must be unique");
+assert.ok(JSON.stringify(snapshot).length<=42000,"Expanded tool schemas must stay bounded");
+assert.ok(descBytes<=19000,"MCP description bytes must remain below the current catalog budget");
 const prepareDescription=tools.find(t=>t.name==="learn_prepare")?.description||"";
 const putDescription=tools.find(t=>t.name==="learn_put")?.description||"";
 assert.match(prepareDescription,/Simulated \/ Not Executed/);

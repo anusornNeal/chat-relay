@@ -37,7 +37,7 @@ const projectKey="fixture-project";
 const agentId="fixture-agent";
 const scopes=[{scope:"global"},{scope:"project",scopeKey:projectKey},{scope:"agent",scopeKey:agentId}];
 const date="2026-11-01T00:00:00Z";
-function account(engine) {
+async function account(engine) {
   const db=new DatabaseSync(":memory:");
   const sql={exec(query,...args){
     const stmt=db.prepare(query);
@@ -62,6 +62,8 @@ function account(engine) {
     assert.equal(res.status,200,path);
     return res.json();
   }
+  // Production initializes its private schema lazily on the first request.
+  await call("/profile", {limit:1});
   return {db,sql,insert,call};
 }
 function record(id,key,kind,content,opts={}) {
@@ -89,7 +91,7 @@ const cases=[
   {query:"Explain an unfamiliar topic",phase:"general",expected:[safety,style]},
 ];
 async function benchmark(engine,verify) {
-  const a=account(engine);
+  const a=await account(engine);
   try {
     a.insert(safety,"workflow","Verify workspace ownership before mutation.",{scope:"global",confidence:0});
     a.insert(coding,"coding_style","Trace state transitions and preserve existing contracts.",{scope:"global",confidence:5});
@@ -146,7 +148,7 @@ const engine=await loadEngine();
 const current=await benchmark(engine,true);
 
 {
-  const a=account(engine);
+  const a=await account(engine);
   try{
     const loaded=[];
     loaded.push(a.insert(safety,"workflow","Verify workspace ownership.",{scope:"global"}));

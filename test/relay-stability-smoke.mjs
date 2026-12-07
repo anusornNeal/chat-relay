@@ -171,9 +171,11 @@ async function testTerminalToolSchemaAcceptsRestartAwareIds() {
     "interact_with_process",
     "force_terminate",
   ]) {
-    const toolAt = workerSource.indexOf(`"${toolName}"`, mcpServerAt);
-    assert.ok(toolAt >= 0, `missing tool schema for ${toolName}`);
-    const nextToolAt = workerSource.indexOf("register(", toolAt + toolName.length + 2);
+    // Match the registration itself, not the preceding conditional want() check.
+    const registration = new RegExp(`\\bregister\\(\\s*"${toolName}"`).exec(workerSource.slice(mcpServerAt));
+    assert.ok(registration, `missing tool schema for ${toolName}`);
+    const toolAt = mcpServerAt + registration.index;
+    const nextToolAt = workerSource.indexOf("register(", toolAt + registration[0].length);
     const toolBlock = workerSource.slice(toolAt, nextToolAt >= 0 ? nextToolAt : toolAt + 1600);
     assert.match(toolBlock, /sessionId:\s*terminalSessionIdSchema/, `${toolName} rejects restart-aware terminal IDs`);
   }
