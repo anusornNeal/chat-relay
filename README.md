@@ -10,7 +10,7 @@ Remote MCP relay that lets ChatGPT work with your local computer through a Cloud
 
 **Shared Learn Groups:** See [group setup, roles, approval flow and resource limits](docs/shared-learn.md).
 
-**Release:** [v2.4.1](https://github.com/anusornNeal/chat-relay/releases/tag/v2.4.1) speeds up Windows terminal batches, filesystem operations, and MCP tool registration. It also fixes PowerShell timeouts when the completion marker spans output chunks. Official Full GUI and headless builds target Windows x64. Lite remains the default, and optional managed jobs are available through the Full API.
+**Release:** [v2.5.0](https://github.com/anusornNeal/chat-relay/releases/tag/v2.5.0) improves Learn relevance, single-file search and atomic file edits, terminal lifecycle and local polling metrics, OAuth and device authorization, and bounded storage cleanup. Existing sign-in lifetimes are preserved. Browser regression, strict TypeScript and release gates protect these changes. Official Full GUI and headless builds target Windows x64; Lite remains the default, with optional managed jobs through the Full API.
 
 ## Quick start
 
