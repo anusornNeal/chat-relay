@@ -26,7 +26,7 @@ Linux metadata records the GCC version, compiler target and flags, plus the buil
 
 The packer, offline signer and installed closure smoke share native-file validation: declared job capabilities require the exact target helper, an executable archive entry, a matching digest and a matching target header. Extra native helpers or undeclared executable files are rejected. Installed POSIX files must retain their execute bit. Header/digest/closure checks do not execute the helper and are reported separately from the provider probe and actual job/recovery journeys.
 
-The candidate workflow builds the current Windows x64 Slint GUI and checks headless compatibility separately on Windows, macOS and Linux. A workflow definition is not a passed CI run. Native platform signing/notarization, unavailable OS runners and public distribution remain separate release gates.
+The candidate workflow requires the Windows x64 Slint GUI and Windows headless verification. macOS and Linux headless checks remain experimental and non-blocking for the current official Windows release; they still run the full source suite and, when it passes, the installed closure checks, with failures visible in their own jobs. Core/Lite cross-platform CI and native containment/authority checks are unchanged. A workflow definition is not a passed CI run. Native platform signing/notarization, unavailable OS runners and public distribution remain separate release gates.
 
 ## Explicit signing
 

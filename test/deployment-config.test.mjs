@@ -61,3 +61,16 @@ test("Full candidate verifies relevant direct main pushes as well as pull reques
  assert.ok(filters(push).length>0);
  assert.deepEqual(filters(push),filters(pr),"Direct pushes and PRs must use the same runtime path filters");
 });
+test("Full candidate only treats unsupported headless targets as experimental",()=>{
+ const workflow=".github/workflows/full-candidate.yml";
+ const candidate=workflowJob(workflow,"candidate"),headless=workflowJob(workflow,"remote-headless");
+ assert.match(candidate,/runs-on: windows-latest/);
+ assert.doesNotMatch(candidate,/continue-on-error/);
+ assert.match(headless,/os: windows-latest\n\s+experimental: false/);
+ for(const os of ["macos-15-intel","ubuntu-24.04"])assert.match(headless,new RegExp("os: "+os+"\\n\\s+experimental: true"));
+ assert.match(headless,/continue-on-error: \$\{\{ matrix\.experimental \}\}/);
+ assert.match(headless,/test\/full-\*\/\*\.test\.mjs/);
+ assert.match(headless,/remote-smoke\.mjs/);
+ assert.doesNotMatch(workflowJob(".github/workflows/ci.yml","windows-runtime"),/continue-on-error/);
+ assert.doesNotMatch(workflowJob(".github/workflows/ci.yml","macos-runtime"),/continue-on-error/);
+});
