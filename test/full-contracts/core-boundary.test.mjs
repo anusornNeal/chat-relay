@@ -27,7 +27,9 @@ test("explicit CLI Full is unavailable rather than silently opening Core", () =>
     const result = spawnSync(process.execPath, ["bin/chat-relay.js", "remote", "--full", "--headless"], { cwd: repo, env:{...process.env,CHAT_RELAY_HOME:home}, encoding: "utf8", timeout: 5000, windowsHide: true });
     assert.equal(result.error, undefined);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /Full runtime unavailable.*full_release_unconfigured/);
+    const expected = process.platform === "win32" && process.arch === "x64"
+      ? "full_release_unconfigured" : "full_official_target_unsupported";
+    assert.match(result.stderr, new RegExp("Full runtime unavailable: " + expected + "\\. No Core fallback was started\\."));
     assert.doesNotMatch(result.stdout, /Starting sign in/);
   }finally{fsSync.rmSync(home,{recursive:true,force:true});}
 });

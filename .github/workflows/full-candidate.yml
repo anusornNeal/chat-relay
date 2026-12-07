@@ -90,6 +90,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os == 'Windows'
       - run: npm ci --no-audit --no-fund
+      # Historical source-level compatibility tests require the legacy parser's
+      # pinned compiler, not the root Worker's TypeScript version. New artifacts
+      # still exclude this directory and all node_modules (Core-first).
+      - name: Install legacy source-test parser dependencies
+        run: npm ci --prefix packages/full-runtime/src/intelligence/graph --no-audit --no-fund
       - name: Verify Full contracts and recovery before installed closure
         shell: bash
         run: node --test --test-concurrency=4 test/full-*/*.test.mjs
