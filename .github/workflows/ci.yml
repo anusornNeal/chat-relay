@@ -73,6 +73,20 @@ jobs:
       - run: npm run test:dashboard-timers
       - run: npm run verify:publish
 
+  browser-auth:
+    name: Browser authentication regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run test:browser
+
   integration:
     name: Public-review integration
     runs-on: ubuntu-latest

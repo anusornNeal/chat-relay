@@ -13,6 +13,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  browser-auth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run test:browser
+
   full-windows:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -54,7 +67,7 @@ jobs:
           path: .workspace/release-candidates/
           if-no-files-found: error
   publish:
-    needs: full-windows
+    needs: [full-windows, browser-auth]
     runs-on: ubuntu-latest
     permissions:
       contents: write

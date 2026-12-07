@@ -2,7 +2,12 @@
   "files": {
     "includes": [
       "src/browser-security.ts",
-      "src/do-clients.ts"
+      "src/do-clients.ts",
+      "src/device-auth.ts",
+      "src/oauth.ts",
+      "src/registry.ts",
+      "src/admin.ts",
+      "src/worker-app.ts"
     ]
   },
   "formatter": {

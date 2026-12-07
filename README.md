@@ -253,6 +253,8 @@ $env:CHAT_RELAY_SOAK_ITERATIONS=100000; npm run test:soak
 
 `npm run verify:publish` checks the publish file set, CLI entrypoint, Worker dry-run build, review artifacts, and production dependency audit.
 
+Browser authentication regression runs in a separate CI/release job, not the ordinary hardening or publish-verification command. To run locally: `npx playwright-core install chromium` then `npm run test:browser`. Alternatively set `RELAY_BROWSER_EXECUTABLE` to an installed Chromium-compatible browser executable. The test uses a loopback Worker fixture and intercepts Google navigation; no external login is performed.
+
 ## Administration
 
 Administration is separate from the public MCP interface. The admin tooling manages users, agents, grants, lifecycle, audit data, and operational cleanup.
@@ -371,7 +373,12 @@ Project aliases are account-scoped mappings stored in the Learning Durable Objec
   UTC-day totals, per-tool calls/failures/durations/bytes, batch item counts,
   observed batch-read share and estimated saved read calls. Saved calls assume
   one separate read per successful read operation; continuation and missed batch
-  opportunities are not measured. Terminal-based reads are not classified.
+  opportunities are not measured. Terminal-based filesystem reads are not classified.
+  The optional `terminalReads` stats measure requested and actual waiter time,
+  empty polls among successful live reads (before output compaction), concurrent
+  handler starts and peak concurrency. Histograms use bounded bucket upper
+  limits; these local measurements are not Cloudflare billable duration.
+  They include only calls observed by updated agents, not reconstructed history.
   Only numerical daily aggregates are persisted per agent under the local
   Chat Relay config directory's usage/ folder. No paths, commands, content,
   credentials or screenshots are persisted by this feature. A dirty snapshot
