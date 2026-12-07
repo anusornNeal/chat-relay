@@ -20,7 +20,7 @@ function noEffect(response){
   assert.ok(response.ok===false||response.result?.succeeded===0&&response.result?.failed>0,JSON.stringify(response));
 }
 async function fixture(t,{capabilities=artifact.capabilities}={}){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-artifact-live-"));
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-artifact-live-")));
   const allowed=path.join(root,"allowed"),documents=path.join(allowed,"Documents output"),outside=path.join(root,"outside");
   let runtime,roots=[allowed];
   t.after(async()=>{await runtime?.dispose();await fs.rm(root,{recursive:true,force:true});});

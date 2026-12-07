@@ -15,11 +15,21 @@ import {createDesktopService,redactPresentationText} from "../../agent/full-desk
 import {createSessionProvider} from "../../packages/full-runtime/src/host/session-provider.mjs";
 import {createAuthorizedFullInvocation,parseAuthorizedFullInvocation,parseRemoteFullRequest,PRESENTATION_WORKSPACE_OPERATION} from "../../packages/full-contracts/remote-session.mjs";
 
-const git=(root,...args)=>execFileSync("git",["-C",root,...args],{encoding:"utf8",windowsHide:true,stdio:["ignore","pipe","pipe"]});
+const git=(root,...args)=>execFileSync("git",["-C",root,...args],{encoding:"utf8",windowsHide:true,stdio:["ignore","pipe","pipe"],
+  env:{...Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^GIT_/i.test(key))),GIT_CONFIG_NOSYSTEM:"1"}});
 async function fixture(t,{commit=true}={}){
   const directory=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-changes-")));
-  const root=path.join(directory,"repo");await fs.mkdir(root);
-  t.after(()=>fs.rm(directory,{recursive:true,force:true,maxRetries:3,retryDelay:100}));
+  const root=path.join(directory,"repo"),home=path.join(directory,"home");
+  await fs.mkdir(root);await fs.mkdir(home);
+  // Hosted runners can have global LFS filters. Positive fixtures should use
+  // a clean Git home; explicit filter rejection remains tested below.
+  const previousHome=process.env.HOME,previousXdg=process.env.XDG_CONFIG_HOME;
+  process.env.HOME=home;process.env.XDG_CONFIG_HOME=path.join(home,".config");
+  t.after(async()=>{
+    if(previousHome===undefined)delete process.env.HOME;else process.env.HOME=previousHome;
+    if(previousXdg===undefined)delete process.env.XDG_CONFIG_HOME;else process.env.XDG_CONFIG_HOME=previousXdg;
+    await fs.rm(directory,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+  });
   git(root,"init","-b","main");git(root,"config","user.name","Relay fixture");git(root,"config","user.email","relay@example.test");git(root,"config","core.autocrlf","false");
   await fs.writeFile(path.join(root,"tracked.txt"),"one\ntwo\n");
   await fs.writeFile(path.join(root,"old.txt"),"rename me\n");
@@ -28,7 +38,7 @@ async function fixture(t,{commit=true}={}){
   if(commit){git(root,"add",".");git(root,"commit","-m","initial");}
   const checkTarget=async target=>{const relative=path.relative(root,target);return !path.isAbsolute(relative)&&relative!==".."&&!relative.startsWith(".."+path.sep);};
   const read=overrides=>readPresentationChanges({root,taskSessionId:"task-a",workspaceId:"workspace-a",checkTarget,redact:redactPresentationText,...overrides});
-  return {directory,root,read,checkTarget};
+  return {directory,root,home,read,checkTarget};
 }
 test("real Git changes show net counts, renames, deletions and lazy literal-path diffs",async t=>{
   const f=await fixture(t);
@@ -104,6 +114,15 @@ test("monitor refuses configured clean/process filters without executing them",a
   const script=path.join(f.directory,"filter.cjs");
   await fs.writeFile(script,"require('node:fs').writeFileSync("+JSON.stringify(marker)+",'ran')");
   git(f.root,"config","filter.fixture.clean",'"'+process.execPath+'" "'+script+'"');
+  await fs.writeFile(path.join(f.root,".gitattributes"),"*.txt filter=fixture\n");
+  await fs.writeFile(path.join(f.root,"tracked.txt"),"changed\n");
+  const view=await f.read();assert.equal(view.state,"unavailable");assert.match(view.reason,/custom Git filters/);
+  await assert.rejects(fs.stat(marker),{code:"ENOENT"});
+});
+test("monitor also refuses inherited global clean filters without executing them",async t=>{
+  const f=await fixture(t),marker=path.join(f.directory,"global-filter-ran"),script=path.join(f.directory,"global-filter.cjs");
+  await fs.writeFile(script,"require('node:fs').writeFileSync("+JSON.stringify(marker)+",'ran')");
+  git(f.root,"config","--global","filter.fixture.clean",'"'+process.execPath+'" "'+script+'"');
   await fs.writeFile(path.join(f.root,".gitattributes"),"*.txt filter=fixture\n");
   await fs.writeFile(path.join(f.root,"tracked.txt"),"changed\n");
   const view=await f.read();assert.equal(view.state,"unavailable");assert.match(view.reason,/custom Git filters/);

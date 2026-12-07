@@ -19,7 +19,7 @@ async function eventually(fn,ms=5000){
   throw Error("fixture deadline");
 }
 async function setup(t,extra={}){
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),"rfh-"));
+  const dir=await fs.mkdtemp(path.join(process.platform==="darwin"?"/private/tmp":os.tmpdir(),"rfh-"));
   const config={optIn:true,artifact,coreRunnerId:"runner-"+randomUUID(),headless:true,
     configuration:{fixtureDirectory:dir,presentationDirectory:path.join(dir,"ipc")},...extra};
   const owned=[];

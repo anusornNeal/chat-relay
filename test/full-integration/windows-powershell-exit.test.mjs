@@ -12,7 +12,7 @@ const windows=process.platform==="win32";
 let root,provider;
 before(async()=>{
   if(!windows)return;
-  root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-powershell-exit-"));
+  root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-powershell-exit-")));
   const artifactRoot=path.join(root,"artifact"),native=path.join(artifactRoot,"native");
   const helper=path.join(native,"relay-full-job.exe");
   await fs.mkdir(native,{recursive:true});

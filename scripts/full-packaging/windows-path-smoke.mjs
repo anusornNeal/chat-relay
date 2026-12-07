@@ -16,7 +16,7 @@ try{
   assert.notEqual(await fs.realpath(alias),alias,"fixture must exercise a real alias");
   const result=spawnSync(process.execPath,["--test","--test-concurrency=4",
     "test/full-distribution/*.test.mjs","test/full-packaging/*.test.mjs",
-    "test/full-desktop/*.test.mjs","test/full-integration/launch-authority.test.mjs",
+    "test/full-desktop/*.test.mjs","test/audit-hardening.test.mjs","test/windows-unicode-transport.test.mjs","test/full-workspaces/workspaces.test.mjs","test/full-integration/launch-authority.test.mjs",
     "test/full-integration/full-preparation.test.mjs",
     "test/full-integration/remote-session.test.mjs"],{
     env:{...process.env,TEMP:alias,TMP:alias},stdio:"inherit",windowsHide:true

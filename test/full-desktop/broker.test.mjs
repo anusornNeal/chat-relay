@@ -134,7 +134,7 @@ async function bounded(promise,ms=5000){
   finally{clearTimeout(timer);}
 }
 async function brokerFixture(t){
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"rel-gui-"))),children=[],bootstraps=[];
+  const root=await fs.realpath(await fs.mkdtemp(path.join(process.platform==="darwin"?"/private/tmp":os.tmpdir(),"rel-gui-"))),children=[],bootstraps=[];
   const runtimeRoot=fileURLToPath(new URL("../../packages/",import.meta.url));
   const hostModule=path.join(root,"packages/full-runtime/src/host");
   const binary=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");

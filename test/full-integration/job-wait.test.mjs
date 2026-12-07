@@ -21,14 +21,14 @@ const bounded=async(promise,ms=10000)=>{let timer;try{return await Promise.race(
 let buildRoot,helper;
 before(async()=>{
   if(!windows)return;
-  buildRoot=await fs.mkdtemp(path.join(os.tmpdir(),"relay-job-wait-build-"));
+  buildRoot=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-job-wait-build-")));
   helper=path.join(buildRoot,"relay-full-job.exe");
   execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort",fileURLToPath(new URL("../../packages/full-runtime/src/resources/windows-job.rs",import.meta.url)),"-o",helper],{timeout:120000,windowsHide:true});
 });
 after(async()=>{if(buildRoot)await fs.rm(buildRoot,{recursive:true,force:true,maxRetries:4,retryDelay:100});});
 
 async function fixture(t,{waitEnabled=true,verification=false}={}){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-job-wait-")),artifactRoot=path.join(root,"artifact"),state=path.join(root,"state"),cwd=path.join(root,"owned");
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-job-wait-"))),artifactRoot=path.join(root,"artifact"),state=path.join(root,"state"),cwd=path.join(root,"owned");
   await fs.mkdir(path.join(artifactRoot,"native"),{recursive:true});await fs.mkdir(cwd);
   let baseCommit;
   if(verification){

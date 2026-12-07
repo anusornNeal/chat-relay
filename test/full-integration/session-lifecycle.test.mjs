@@ -31,7 +31,7 @@ function deleted(response,taskSessionId){
 }
 
 async function fixture(t,{capabilities=artifact.capabilities}={}){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-session-lifecycle-live-"));
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-session-lifecycle-live-")));
   const allowed=path.join(root,"allowed"),documents=path.join(allowed,"Documents");
   const runtimes=[],pending=new Set(),gates=[],leases=[];
   const scheduler=new CapabilityScheduler({full:true});

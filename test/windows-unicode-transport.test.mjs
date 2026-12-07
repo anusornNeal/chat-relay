@@ -30,14 +30,14 @@ async function fixture(t){
   const managers=[];
   t.after(async()=>{
     const cleanup=await Promise.allSettled(managers.map(async manager=>{
-      const children=new Set([...manager.sessions.values()].map(session=>session.process));
+      // Completed sessions intentionally release their ChildProcess reference.
+      const children=new Set([...manager.sessions.values()].map(session=>session.process).filter(Boolean));
       for(const worker of manager.fastExecPool?.workers??[])if(worker.child)children.add(worker.child);
       const closing=[...children].filter(child=>child.exitCode===null&&child.signalCode===null).map(child=>once(child,"close"));
       try{
         for(const session of manager.list())if(session.status==="running")await manager.kill(session.sessionId);
       }finally{
-        manager.close();
-        await bounded(Promise.all(closing),5000,"terminal_fixture_cleanup_timeout");
+        await bounded(Promise.all([manager.close(),...closing]),15000,"terminal_fixture_cleanup_timeout");
       }
     }));
     try{await fs.rm(base,{recursive:true,force:true,maxRetries:5,retryDelay:100});}
@@ -61,7 +61,7 @@ test("Windows complete commands preserve Unicode cwd, scope, reuse, native stdin
     assert.equal(result.execMode,fastExec?"persistent-shell":"isolated");
     const record=JSON.parse(result.stdout.trim());
     assert.equal(record.text,text+"\r\n","native child receives the exact UTF-8 pipeline text");
-    assert.equal(path.resolve(record.cwd),path.resolve(f.cwd));
+    assert.equal(await fs.realpath(record.cwd),await fs.realpath(f.cwd));
     assert.equal(result.stderr,text);
     const scriptGrammar="using namespace System.Text\nparam([string]$value = "+quote(text)+")\n[Console]::Out.Write([StringBuilder]::new($value).ToString())";
     const grammar=await manager.exec(scriptGrammar,f.cwd,10000);
@@ -77,7 +77,7 @@ test("Windows complete commands preserve Unicode cwd, scope, reuse, native stdin
     assert.equal(second.ok,true,JSON.stringify(second));
     const reused=JSON.parse(second.stdout.trim());
     assert.equal(reused.leaked,false,"per-command variables must not escape their original scope");
-    assert.equal(path.resolve(reused.cwd),path.resolve(f.base));
+    assert.equal(await fs.realpath(reused.cwd),await fs.realpath(f.base));
     if(fastExec)assert.equal(reused.pid,record.shellPid,"the same persistent worker handled both requests");
     const failed=await manager.exec("Get-Item -LiteralPath "+quote(path.join(f.cwd,"missing"))+" -ErrorAction Stop",f.cwd,10000);
     assert.equal(failed.ok,false);
@@ -122,14 +122,14 @@ test("Windows interactive startup preserves immediate partial Unicode commands a
   const first=await waitInteractive(()=>jsonFile(initial),"initial interactive Unicode");
   assert.equal(first.text.replace(/\r\n/g,"\n"),text);
   assert.equal(first.pid,shell.pid);
-  assert.equal(path.resolve(first.cwd),path.resolve(f.cwd));
+  assert.equal(await fs.realpath(first.cwd),await fs.realpath(f.cwd));
   manager.write(shell.sessionId,"& "+quote(process.execPath)+" "+quote(child)+" "+quote(output)+" "+quote(ready));
   await waitInteractive(async()=>{try{await fs.access(ready);return true;}catch(error){if(error.code==="ENOENT")return false;throw error;}},"native child readiness");
   const literal=text+"\n$(throw 'must stay data')\n";
   manager.write(shell.sessionId,literal+terminator,false);
   const read=await waitInteractive(()=>jsonFile(output),"raw native stdin");
   assert.equal(read.text,literal,"write() must not evaluate or base64-wrap child stdin");
-  assert.equal(path.resolve(read.cwd),path.resolve(f.cwd));
+  assert.equal(await fs.realpath(read.cwd),await fs.realpath(f.cwd));
   manager.write(shell.sessionId,"[IO.File]::WriteAllText("+quote(state)+", (@{text=$unicodeSession; pid=$PID; cwd=(Get-Location).Path} | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))");
   const last=await waitInteractive(()=>jsonFile(state),"interactive state after child");
   assert.deepEqual(last,first,"native child completion must preserve shell state and cwd");

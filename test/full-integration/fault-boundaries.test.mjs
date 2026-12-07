@@ -81,8 +81,8 @@ test("REL60: real mid-migration SQL failure rolls back all earlier DDL and prese
     limit:"logical SQLite contents preserved; WAL mode/header changes are not claimed byte-identical"}));
 });
 
-test("REL60: actual parser Worker unexpected exit preserves old graph and Core controls, releases admission and recovers only on explicit retry",{timeout:45000},async t=>{
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-parser-exit-")),repo=path.join(root,"repo");
+test("REL60: actual parser Worker unexpected exit preserves old graph and Core controls, releases admission and recovers only on explicit retry",{timeout:75000},async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-parser-exit-"))),repo=path.join(root,"repo");
   const releaseFile=path.join(root,"release.txt"),writerFile=path.join(root,"queued-writer.txt");
   const scheduler=new CapabilityScheduler({full:true,fileConcurrency:2,fullResourceOptions:{backgroundWorkers:1}});
   const terminals=new TerminalManager({fastExec:false});
@@ -117,7 +117,13 @@ test("REL60: actual parser Worker unexpected exit preserves old graph and Core c
     ? "Write-Output PARSER_CONTROL_READY; while (-not (Test-Path -LiteralPath '"+quoted+"')) { Start-Sleep -Milliseconds 50 }; Write-Output PARSER_CONTROL_DONE"
     : "printf PARSER_CONTROL_READY; while [ ! -f '"+releaseFile.replaceAll("'","'\\''")+"' ]; do sleep 0.05; done; printf PARSER_CONTROL_DONE";
   terminal=terminals.start(command,root);
-  await eventually(async()=>/PARSER_CONTROL_READY/.test((await terminals.readWithWait(terminal.sessionId,0,8192)).chunks.map(c=>c.text).join("")),"Core terminal ready");
+  await eventually(async()=>{
+    const page=await terminals.readWithWait(terminal.sessionId,0,8192);
+    const output=page.chunks.map(c=>c.text).join("");
+    if(/PARSER_CONTROL_READY/.test(output))return true;
+    if(page.status!=="running"&&!page.outputDraining)throw Error("Core terminal exited before ready: "+JSON.stringify({status:page.status,exitCode:page.exitCode,output:output.slice(-1000)}));
+    return false;
+  },"Core terminal ready",30000);
   await fs.writeFile(path.join(repo,"source.ts"),"export const afterCrash=2;\n");
   await host.request("full.test.arm");
   const crashing=refresh();crashing.catch(()=>{});

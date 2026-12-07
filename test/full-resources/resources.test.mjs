@@ -111,14 +111,14 @@ test("pressure defers background, one demand sampler resumes it; external child 
 });
 
 test("real owned writer holds reservation after request, quarantine and verified exit before next writer",async t=>{
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-writer-"));
-  const file=path.join(dir,"write.log");
+  const dir=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-writer-")));
+  const file=path.join(dir,"write.log"),releaseFile=path.join(dir,"release-writer");
   const pm=new ProcessManager();
   const child=spawn(process.execPath,["-e",
-    "const fs=require('fs'); const p=process.argv[1];const t=setInterval(()=>fs.appendFileSync(p,'x'),25);setTimeout(()=>{clearInterval(t);},2200);",file],
+    "const fs=require('fs'); const p=process.argv[1],release=process.argv[2];const t=setInterval(()=>{if(fs.existsSync(release))clearInterval(t);else fs.appendFileSync(p,'x');},25);const limit=setTimeout(()=>clearInterval(t),60000);limit.unref();",file,releaseFile],
     {windowsHide:true,stdio:"ignore"});
   const exited=once(child,"exit");
-  t.after(async()=>{await exited;await fs.rm(dir,{recursive:true,force:true});});
+  t.after(async()=>{await fs.writeFile(releaseFile,"release");await exited;await fs.rm(dir,{recursive:true,force:true});});
   let badProof=true,persisted=false;
   const scheduler=new CapabilityScheduler({full:true,fullResourceOptions:{
     proveStopped:async record=>{
@@ -145,6 +145,7 @@ test("real owned writer holds reservation after request, quarantine and verified
   lifecycle.drain();assert.equal(lifecycle.snapshot().readyToRestart,false);
   let nextWriter=false;
   const waiting=run(scheduler,[key],()=>{nextWriter=true;});
+  await fs.writeFile(releaseFile,"release");
   await exited;lease.rootExited();
   assert.equal((await scheduler.fullAdmission.reconcile(lease.id)).released,false);
   badProof=false;
@@ -203,7 +204,7 @@ test("known absent launch still waits for durable release; public diagnostics do
 });
 
 test("canonical paths respect trusted target checks, recovery gate and disposable disk policy",async t=>{
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-path-"));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const dir=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-path-")));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const target=path.join(dir,"not-yet","x");
   assert.equal(await canonicalFileResource(target,{checkTarget:value=>value===target}),await canonicalFileResource(path.join(dir,"not-yet",".","x"),{checkTarget:()=>true}));
   await assert.rejects(canonicalFileResource(target,{checkTarget:()=>false}),{code:"full_unauthorized"});

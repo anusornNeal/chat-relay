@@ -158,7 +158,9 @@ test("process filtering and persistent exec accept a typographic apostrophe as d
   try {
     const result = await manager.exec("[Console]::Write((Get-Location).Path)", dir, 8000);
     assert.equal(result.ok, true, result.error);
-    assert.equal(path.resolve(result.stdout.trim()), path.resolve(dir));
+    // Get-Location may expand an 8.3 or junction spelling of TEMP.
+    // Compare existing directory identities without changing the input under test.
+    assert.equal(fs.realpathSync(result.stdout.trim()), fs.realpathSync(dir));
   } finally { await manager.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

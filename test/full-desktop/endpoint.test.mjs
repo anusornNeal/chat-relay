@@ -22,7 +22,7 @@ async function client(bootstrap,consumerId,sockets){
 
 for(const action of [null,"job.output","changes.list","changes.diff"]){
   test("presentation disconnect aborts "+(action??"snapshot")+" and a recreated view can read",{timeout:7500},async t=>{
-    const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-view-"));
+    const directory=await fs.mkdtemp(path.join(process.platform==="darwin"?"/private/tmp":os.tmpdir(),"relay-view-"));
     const sockets=[],started=deferred(),stopped=deferred();let endpoint,calls=0;
     t.after(async()=>{for(const socket of sockets)socket.destroy();await endpoint?.close();await fs.rm(directory,{recursive:true,force:true});});
     const read=({signal})=>{
@@ -49,7 +49,7 @@ for(const action of [null,"job.output","changes.list","changes.diff"]){
 }
 
 test("accepted agent.quit survives renderer disconnect and endpoint shutdown",{timeout:7500},async t=>{
-  const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-quit-"));
+  const directory=await fs.mkdtemp(path.join(process.platform==="darwin"?"/private/tmp":os.tmpdir(),"relay-quit-"));
   const sockets=[],accepted=deferred(),release=deferred(),settled=deferred();let endpoint,quitSignal;
   t.after(async()=>{release.resolve();for(const socket of sockets)socket.destroy();await endpoint?.close();await fs.rm(directory,{recursive:true,force:true});});
   endpoint=await createPresentationEndpoint({ownerEpoch:"quit-epoch",directory,snapshot:async()=>({}),command:async({action,input,signal})=>{

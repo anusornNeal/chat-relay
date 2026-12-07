@@ -11,7 +11,7 @@ import {ArtifactWorkspaces,createWorkspaceService} from "../../packages/full-run
 const principal={accountId:"account",agentId:"agent",scopes:["read","write","terminal"]};
 const git=(cwd,...args)=>execFileSync("git",["-C",cwd,...args],{encoding:"utf8",windowsHide:true}).trim();
 async function fixture(t){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-workspaces-"));
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-workspaces-")));
   const repo=path.join(root,"repo"),artifactRoot=path.join(root,"artifacts");
   await fs.mkdir(repo);await fs.mkdir(artifactRoot);
   git(repo,"init","-b","main");git(repo,"config","user.email","test@example.test");git(repo,"config","user.name","Relay test");
