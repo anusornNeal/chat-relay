@@ -22,6 +22,16 @@ test("Core-first excludes retired providers and dependencies but preserves sessi
   assert.throws(()=>assertCoreFirstArchive(manifest,new Map([[prefix+"node_modules/unexpected/index.js",{}]])),/core_first_retired_runtime/);
   assert.doesNotThrow(()=>assertCoreFirstArchive({metadata:{},capabilities:["full.intelligence"]},new Map([[prefix+"intelligence/graph/parse.mjs",{}]])));
 });
+test("native Slint sources own embedded assets and their original license",async()=>{
+  const nativeRoot=new URL("../../apps/full-desktop-native/",import.meta.url);
+  const source=await fs.readFile(new URL("ui/desktop.slint",nativeRoot),"utf8");
+  const imports=[...source.matchAll(/import "([^"]+\.ttf)";/g)].map(m=>m[1]);
+  assert.deepEqual(imports,["../assets/fonts/LINESeedSansTH-Regular.ttf","../assets/fonts/LINESeedSansTH-Bold.ttf"]);
+  for(const file of imports)assert.ok((await fs.stat(new URL(file,new URL("ui/",nativeRoot)))).size>0);
+  assert.match(await fs.readFile(new URL("assets/fonts/OFL-LINE-Seed.txt",nativeRoot),"utf8"),/SIL OPEN FONT LICENSE/i);
+  assert.ok(source.includes('@image-url("../assets/icon.png")'));
+  assert.ok((await fs.stat(new URL("assets/icon.png",nativeRoot))).size>0);
+});
 test("Core-first host opens and persists sessions without retired providers",async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),"relay-core-first-")),provider=createSessionProvider();
   t.after(async()=>{await provider.close();await fs.rm(directory,{recursive:true,force:true,maxRetries:3,retryDelay:100});});

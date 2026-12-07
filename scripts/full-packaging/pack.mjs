@@ -175,6 +175,10 @@ export async function buildCandidate({output,version,mode="headless",binary,offl
       assert(typeof binary==="string"&&binary.length>0,"native_binary_required");
       const native=path.join(root,"gui",process.platform==="win32"?"chat-relay-full-desktop.exe":"chat-relay-full-desktop");
       await copyRegular(path.resolve(binary),native);await verifyNativeBinary(native);
+      if(guiRenderer==="slint-skia-software"){
+        // Slint embeds LINE Seed Sans TH; carry its original OFL notice in the archive.
+        await copyRegular(path.join(repo,"apps/full-desktop-native/assets/fonts/OFL-LINE-Seed.txt"),path.join(root,"licenses/OFL-LINE-Seed.txt"));
+      }
     }else assert(!binary,"headless_must_not_include_gui");
     // Helpers are built for this actual target only and covered by the signed
     // archive. Runtime availability additionally requires the provider probe.

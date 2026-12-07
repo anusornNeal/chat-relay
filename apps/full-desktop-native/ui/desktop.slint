@@ -1,6 +1,6 @@
 import { ListView, TextEdit, ComboBox, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
-import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Regular.ttf";
-import "../../full-desktop/src/assets/fonts/LINESeedSansTH-Bold.ttf";
+import "../assets/fonts/LINESeedSansTH-Regular.ttf";
+import "../assets/fonts/LINESeedSansTH-Bold.ttf";
 
 export struct Row { id: string, title: string, subtitle: string, trailing: string, tone: color, icon: string, metrics: string, failed: bool, running: bool, kind: string, depth: int, interactive: bool, expandable: bool, expanded: bool, added: string, removed: string }
 component SmallButton inherits Rectangle {
@@ -124,7 +124,7 @@ component InlineItem inherits Rectangle {
     if root.entry.kind == "" || root.entry.kind == "activity" || root.entry.kind == "file" || root.entry.kind == "advanced": Entry { height: parent.height; entry: root.entry; selected: root.selected; clicked => { root.clicked(); } }
 }
 export component RelayTray inherits SystemTrayIcon {
-    icon: @image-url("../../full-desktop/src-tauri/icons/icon.png");
+    icon: @image-url("../assets/icon.png");
     tooltip: "Chat Relay"; callback open(); callback quit-agent();
     clicked => { root.open(); }
     Menu {

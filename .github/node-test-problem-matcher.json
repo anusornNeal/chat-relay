@@ -1,0 +1,17 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "relay-node-test",
+      "severity": "error",
+      "pattern": [
+        {
+          "regexp": "^(test at (test[\\\\/][A-Za-z0-9_./\\\\-]+\\.mjs):(\\d+):(\\d+))$",
+          "message": 1,
+          "file": 2,
+          "line": 3,
+          "column": 4
+        }
+      ]
+    }
+  ]
+}

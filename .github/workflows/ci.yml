@@ -53,6 +53,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:platform
+      - name: Annotate failing Node test locations
+        shell: bash
+        run: echo "::add-matcher::.github/node-test-problem-matcher.json"
       - run: npm run test:hardening
       - run: node test/runner-ownership-smoke.mjs
       - run: node scripts/verify-publish.mjs
