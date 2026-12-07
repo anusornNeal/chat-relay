@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { POWERSHELL_UTF8_SETUP, powerShellUtf8Script, powerShellStdinEnvelope } from "./windows-powershell.mjs";
+import { POWERSHELL_UTF8_SETUP, powerShellUtf8Script, powerShellStdinEnvelope, powerShellLiteral } from "./windows-powershell.mjs";
 import {
   createTerminalSessionId,
   terminalContinuityConfig,
@@ -100,7 +100,7 @@ export function shellForPlatform(platform, preferredShell) {
 function terminateProcessTree(platform, pid) {
   if (platform === "win32") {
     return new Promise((resolve) => {
-      execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], () => resolve());
+      execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { timeout: 5000, windowsHide: true }, () => resolve());
     });
   }
   return new Promise((resolve) => {
@@ -108,16 +108,57 @@ function terminateProcessTree(platform, pid) {
       try { process.kill(pid, "SIGTERM"); } catch {}
     }
     setTimeout(() => {
-      try { process.kill(-pid, "SIGKILL"); } catch {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
+      // A finished root PID may have been reused. Only target the detached group.
+      try { process.kill(-pid, "SIGKILL"); } catch {}
       resolve();
     }, 150);
   });
 }
 
-function quotePowerShell(value) {
-  return "'" + String(value).replace(/'/g, "''") + "'";
+// execFile does not forward its detached option to spawn. On POSIX create a
+// dedicated process group so cancellation can stop the shell and its children.
+function execManaged(platform, file, args, options, callback) {
+  if (platform === "win32") return execFile(file, args, options, callback);
+  const child = spawn(file, args, {
+    cwd: options.cwd, detached: true, stdio: ["pipe", "pipe", "pipe"],
+  });
+  const output = { stdout: [], stderr: [] };
+  const bytes = { stdout: 0, stderr: 0 };
+  let done = false, failure = null, timer;
+  function finish(error) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    callback(error, Buffer.concat(output.stdout).toString("utf8"), Buffer.concat(output.stderr).toString("utf8"));
+  }
+  function abort(error) {
+    if (done || failure) return;
+    failure = error;
+    // Close inherited pipes once termination has been requested, even if an
+    // intentionally detached descendant no longer belongs to this group.
+    const termination = child.pid ? terminateProcessTree(platform, child.pid) : Promise.resolve();
+    void termination.finally(() => {
+      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      finish(failure);
+    });
+  }
+  for (const name of ["stdout", "stderr"]) {
+    child[name].on("data", chunk => {
+      if (done || failure) return;
+      const remaining = options.maxBuffer - bytes[name];
+      output[name].push(chunk.subarray(0, remaining));
+      bytes[name] += Math.min(chunk.length, remaining);
+      if (chunk.length > remaining) abort(new Error(name + " maxBuffer exceeded"));
+    });
+  }
+  child.stdin.on("error", () => {});
+  child.once("error", finish);
+  child.once("close", (code, signal) => {
+    const error = failure ?? (code === 0 ? null : Object.assign(new Error("Command failed with " + (signal || "exit code " + code)), { code }));
+    finish(error);
+  });
+  timer = setTimeout(() => abort(new Error("Command timed out after " + options.timeout + "ms")), options.timeout);
+  return child;
 }
 
 function quotePosix(value) {
@@ -138,11 +179,11 @@ function persistentExecScript(platform, command, cwd, marker) {
   const endSuffix = "__";
 
   if (platform === "win32") {
-    const psCommand = quotePowerShell(command);
-    const psCwd = quotePowerShell(cwd);
-    const psBegin = quotePowerShell(begin);
-    const psEndPrefix = quotePowerShell(endPrefix);
-    const psEndSuffix = quotePowerShell(endSuffix);
+    const psCommand = powerShellLiteral(command);
+    const psCwd = powerShellLiteral(cwd);
+    const psBegin = powerShellLiteral(begin);
+    const psEndPrefix = powerShellLiteral(endPrefix);
+    const psEndSuffix = powerShellLiteral(endSuffix);
     const script = [
       "& {",
       "  [Console]::Out.Write(" + psBegin + ")",
@@ -201,6 +242,9 @@ class PersistentExecWorker {
     this.current = null;
     this.reserved = false;
     this.idleTimer = null;
+    this.closed = false;
+    this.closePromise = null;
+    this.terminations = new Set();
   }
 
   get busy() {
@@ -208,6 +252,7 @@ class PersistentExecWorker {
   }
 
   async run(command, cwd, timeoutMs, signal) {
+    if (this.closed) return closedExecResult();
     if (signal?.aborted) {
       return { ok: false, exitCode: 1, stdout: "", stderr: "", error: "cancelled", cancelled: true, execMode: "persistent-shell" };
     }
@@ -217,6 +262,7 @@ class PersistentExecWorker {
     this.reserved = true;
     try {
       await this.#ensureStarted();
+      if (this.closed) return closedExecResult();
       if (signal?.aborted) {
         return { ok: false, exitCode: 1, stdout: "", stderr: "", error: "cancelled", cancelled: true, execMode: "persistent-shell" };
       }
@@ -316,7 +362,7 @@ class PersistentExecWorker {
   }
 
   scheduleIdleClose(idleMs) {
-    if (this.busy || !this.child) return;
+    if (this.closed || this.busy || !this.child) return;
     clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
       if (!this.busy) void this.#terminate();
@@ -325,9 +371,22 @@ class PersistentExecWorker {
   }
 
   close() {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
     clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    void this.#terminate();
+    const current = this.current;
+    this.current = null;
+    if (current) {
+      clearTimeout(current.timer);
+      current.resolve({ ...closedExecResult(), stdout: current.stdout, stderr: current.stderr });
+    }
+    this.closePromise = (async () => {
+      await this.startPromise?.catch(() => {});
+      await this.#terminate();
+      await Promise.allSettled(this.terminations);
+    })();
+    return this.closePromise;
   }
 
   async #ensureStarted() {
@@ -502,8 +561,15 @@ class PersistentExecWorker {
     if (!child) return;
     try { child.stdin?.end(); } catch {}
     if (child.exitCode !== null || child.signalCode !== null) return;
-    await terminateProcessTree(this.platform, child.pid);
+    if (!child.pid) return;
+    const termination = terminateProcessTree(this.platform, child.pid);
+    this.terminations.add(termination);
+    try { await termination; } finally { this.terminations.delete(termination); }
   }
+}
+
+function closedExecResult() {
+  return { ok: false, exitCode: 1, stdout: "", stderr: "", error: "terminal_closed" };
 }
 
 class PersistentExecPool {
@@ -514,9 +580,12 @@ class PersistentExecPool {
     this.idleMs = idleMs;
     this.workers = [];
     this.queue = [];
+    this.closed = false;
+    this.closePromise = null;
   }
 
   exec(command, cwd, timeoutMs, signal) {
+    if (this.closed) return Promise.resolve(closedExecResult());
     if (signal?.aborted) {
       return Promise.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "", error: "cancelled", cancelled: true, execMode: "persistent-shell" });
     }
@@ -550,15 +619,20 @@ class PersistentExecPool {
   }
 
   close() {
-    for (const worker of this.workers) worker.close();
-    this.workers.length = 0;
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
     while (this.queue.length > 0) {
       const job = this.queue.shift();
-      job.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "", error: "terminal_closed" });
+      job.cleanupAbort?.();
+      job.resolve(closedExecResult());
     }
+    this.closePromise = Promise.allSettled(this.workers.map(worker => worker.close()));
+    this.workers.length = 0;
+    return this.closePromise;
   }
 
   #pump() {
+    if (this.closed) return;
     while (this.queue.length > 0) {
       let worker = this.workers.find((item) => !item.busy);
       if (!worker && this.workers.length < this.size) {
@@ -612,6 +686,9 @@ export class TerminalManager {
     this.platform = options.platform ?? process.platform;
     this.shell = shellForPlatform(this.platform, options.shell);
     this.sessions = new Map();
+    this.isolatedExecs = new Set();
+    this.closing = false;
+    this.closePromise = null;
     this.spawnSession = options.spawnSession ?? spawn;
     this.terminateSession = options.terminateSession ?? terminateProcessTree;
     this.completionSequence = 0;
@@ -657,6 +734,7 @@ export class TerminalManager {
   }
 
   async exec(command, cwd, timeoutMs) {
+    if (this.closing) return closedExecResult();
     validateCommand(command);
     const resolvedCwd = safeCwd(cwd);
     const timeout = normalizeTimeout(timeoutMs);
@@ -670,6 +748,7 @@ export class TerminalManager {
       this.fastExecStats.unavailable += 1;
     }
 
+    if (this.closing) return closedExecResult();
     this.fastExecStats.isolated += 1;
     return this.#execIsolated(command, resolvedCwd, timeout);
   }
@@ -689,7 +768,7 @@ export class TerminalManager {
 
   #execIsolated(command, resolvedCwd, timeout) {
     return new Promise((resolve) => {
-      execFile(
+      const child = execManaged(this.platform,
         this.shell.file,
         this.shell.commandArgs(command),
         {
@@ -699,6 +778,7 @@ export class TerminalManager {
           maxBuffer: MAX_EXEC_BUFFER,
         },
         (error, stdout, stderr) => {
+          this.isolatedExecs.delete(child);
           resolve({
             ok: !error,
             exitCode: typeof error?.code === "number" ? error.code : (error ? 1 : 0),
@@ -709,6 +789,8 @@ export class TerminalManager {
           });
         },
       );
+      this.isolatedExecs.add(child);
+      child.once("exit", () => this.isolatedExecs.delete(child));
     });
   }
 
@@ -723,8 +805,28 @@ export class TerminalManager {
   }
 
   close() {
-    for (const session of this.sessions.values()) this.#notifyWaiters(session);
-    this.fastExecPool?.close();
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    const drains = [];
+    // Fence new work first: cancellation callbacks must not launch queued jobs.
+    for (const batch of this.batches.values()) {
+      if (!batch.endedAt) drains.push(this.batchCancel(batch.batchId));
+    }
+    for (const session of this.sessions.values()) {
+      this.#notifyWaiters(session);
+      // Full-owned jobs use their own identity-validated containment provider.
+      if (!session.owned && session.status === "running" && session.pid) {
+        drains.push(this.terminateSession(this.platform, session.pid));
+      }
+    }
+    for (const child of this.isolatedExecs) {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        drains.push(terminateProcessTree(this.platform, child.pid));
+      }
+    }
+    drains.push(this.fastExecPool?.close());
+    this.closePromise = Promise.allSettled(drains);
+    return this.closePromise;
   }
 
   start(command, cwd, observability) {
@@ -941,6 +1043,7 @@ export class TerminalManager {
   }
 
   batchStart(jobs, options = {}) {
+    if (this.closing) throw new Error("terminal_closed");
     this.#cleanup();
     if (!Array.isArray(jobs) || jobs.length < 2 || jobs.length > MAX_BATCH_SIZE) {
       throw new Error("invalid_batch_size");
@@ -1101,6 +1204,7 @@ export class TerminalManager {
   }
 
   #spawnSession({ type, command, cwd, args, observability, owned = null }) {
+    if (this.closing) throw new Error("terminal_closed");
     this.#cleanup();
     const open = [...this.sessions.values()].filter(session => !session.closed).length;
     if (open >= MAX_SESSIONS) throw new Error("too_many_sessions");
@@ -1205,6 +1309,7 @@ export class TerminalManager {
   }
 
   #drainBatchQueue() {
+    if (this.closing) return;
     while (this.activeBatchJobs < this.batchConcurrency && this.batchQueue.length > 0) {
       const next = this.batchQueue.findIndex((entry) => {
         const batch = this.batches.get(entry.batchId);
@@ -1246,7 +1351,7 @@ export class TerminalManager {
     };
 
     const runIsolated = () => {
-      const child = execFile(
+      const child = execManaged(this.platform,
         this.shell.file,
         this.shell.commandArgs(job.command),
         {
@@ -1254,7 +1359,6 @@ export class TerminalManager {
           timeout: job.timeoutMs,
           windowsHide: true,
           maxBuffer: MAX_EXEC_BUFFER,
-          detached: this.platform !== "win32",
         },
         (error, stdout, stderr) => {
           const exitCode = typeof error?.code === "number" ? error.code : (error ? 1 : 0);

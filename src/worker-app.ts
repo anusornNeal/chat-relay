@@ -580,6 +580,9 @@ const ADMIN_SECURITY_MUTATION_PATHS = new Set([
   "/admin/api/users/admin",
   "/admin/api/agents/retire",
   "/admin/api/sessions/revoke",
+  "/admin/api/admin-sessions/revoke",
+  "/admin/session/logout",
+  "/admin/users/login",
 ]);
 type TimedSecurityCacheEntry<T> = { value: T; expiresAt: number };
 type ResolvedAgentAccess = { agentId: string; scopes: string[] };
@@ -2552,7 +2555,13 @@ export default {
       (authRequest) => authenticateUser(authRequest, env),
       env,
     );
-    if (authResponse) return authResponse;
+    if (authResponse) {
+      if (authResponse.ok && request.method === "POST" &&
+          ["/auth/device/token", "/auth/session/revoke", "/auth/logout"].includes(path)) {
+        invalidateLocalSecurityCaches();
+      }
+      return authResponse;
+    }
 
     if (path.startsWith("/admin/")) {
       if (request.method === "GET" && ["/admin/api/overview", "/admin/api/summary"].includes(path)) {

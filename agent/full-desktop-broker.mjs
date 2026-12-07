@@ -332,7 +332,12 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
       requestQuit();return {acknowledged:true};
     }
     const recordedOutput=action==="job.output"&&typeof input.jobId==="string"&&input.jobId.startsWith(recordedJobPrefix);
-    const localRead=localMonitor&&(["activity.detail","activity.diff","changes.list","changes.diff"].includes(action)||recordedOutput);
+    // Captures are intentionally local; live workspace reads need current grants.
+    const recordedChanges=action==="changes.diff"&&typeof input.relativePath==="string"&&input.relativePath.startsWith("recorded:");
+    // Reserved capture identifiers must never reach a live workspace provider.
+    if(recordedChanges)require(localChanges,"full_presentation_permission_denied");
+    const localRead=localMonitor&&(["activity.detail","activity.diff"].includes(action)||recordedOutput||recordedChanges||
+      action==="changes.list"&&typeof readChanges!=="function");
     require(!signal?.aborted,"full_cancelled_before_start");
     if(!localRead)await refreshAuthority(true,signal);
     const commands=commandAvailability();
@@ -353,7 +358,7 @@ export function createDesktopService({principal,dispatch,allowTerminal=false,aut
         (action==="changes.list"||typeof input.relativePath==="string"),"full_invalid_presentation_input");
       const expectedAuthority=authorityVersion;
       try{
-        const invocation=permitted("full.session.snapshot",{taskSessionId:input.taskSessionId,consumerId:"presentation-changes"},true);
+        const invocation=permitted("full.session.snapshot",{taskSessionId:input.taskSessionId,consumerId:"presentation-changes"},localRead);
         // A recorded identifier is never interpreted as a filesystem path.
         if(localChanges&&action==="changes.diff"&&input.relativePath.startsWith("recorded:"))return recordedDiff(input.taskSessionId,input.relativePath);
         const result=typeof readChanges==="function"?await readChanges(invocation,input,signal,redactPresentationText):{taskSessionId:input.taskSessionId,state:"unavailable",reason:"This session has no ready Git workspace."};

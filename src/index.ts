@@ -4,7 +4,7 @@ import { Audit } from "./audit";
 import { Registry } from "./registry";
 import { Usage } from "./usage";
 import { Learning } from "./learning";
-import { AGENT_PROTOCOL_VERSION, agentConnectionGeneration, agentLiveness, appendAgentConnectionEvent, emptyAgentDiagnostics, isAuthoritativeAgentSocket, nextAgentConnectionGeneration, normalizeAgentHealth, normalizeAgentHello, normalizeAgentLifecycle, normalizeAgentText, readAgentAttachment, recordAgentProcessEpoch, selectLatestAgentSocket, writeAgentAttachment, type AgentConnectionEventType, type AgentDiagnostics, type AgentSocketAttachment } from "./agent-state";
+import { AGENT_PROTOCOL_VERSION, agentConnectionGeneration, agentLiveness, appendAgentConnectionEvent, emptyAgentDiagnostics, isAuthoritativeAgentSocket, nextAgentConnectionGeneration, normalizeAgentHealth, normalizeAgentHello, normalizeAgentLifecycle, normalizeAgentText, readAgentAttachment, recordAgentProcessEpoch, revokeAgentSocket, selectLatestAgentSocket, writeAgentAttachment, type AgentConnectionEventType, type AgentDiagnostics, type AgentSocketAttachment } from "./agent-state";
 import workerApp, { publishDashboard } from "./worker-app";
 import { MAX_BYTES, error, hasPayload } from "./http-utils";
 import { monitorAccountId, monitorActivityId, normalizeLearnMonitorMetadata } from "../packages/full-contracts/monitor-metadata.mjs";
@@ -506,19 +506,10 @@ export class Relay extends DurableObject {
       ...this.ctx.getWebSockets(),
     ])];
     this.agent = null;
-    for (const socket of sockets) {
-      try {
-        socket.send(JSON.stringify({ control: "credential_revoked" }));
-        setTimeout(() => {
-          try { socket.close(4001, "credential_revoked"); } catch {}
-        }, 250);
-      } catch {
-        try { socket.close(4001, "credential_revoked"); } catch {}
-      }
-    }
+    for (const socket of sockets) revokeAgentSocket(socket);
     this.failPending(503, "agent_disconnected");
     if (sockets.length > 0) this.recordConnectionEvent("revoked", 4001);
-    this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents", "calls"]));
+    this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents"]));
     return Response.json({ ok: true, disconnected: sockets.length });
   }
 
@@ -568,7 +559,7 @@ export class Relay extends DurableObject {
         } catch {}
         this.agent = null;
         this.failPending(503, "agent_incompatible");
-        this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents", "calls"]));
+        this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents"]));
         try { socket.close(4002, "protocol_incompatible"); } catch {}
         return;
       }
@@ -658,7 +649,7 @@ export class Relay extends DurableObject {
     this.agent = null;
     this.failPending(503, "agent_disconnected");
     this.recordConnectionEvent(type, closeCode);
-    this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents", "calls"]));
+    this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents"]));
   }
 
   private failPending(status: number, code: string): void {
@@ -681,7 +672,7 @@ export class Relay extends DurableObject {
       try { staleAgent.close(4000, "heartbeat_timeout"); } catch {}
       this.failPending(503, "agent_stale");
       this.recordConnectionEvent("stale", 4000);
-      this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents", "calls"]));
+      this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents"]));
       return error(503, "agent_stale", { lastSeenAt: liveness.lastSeenAt, heartbeatTtlMs: liveness.heartbeatTtlMs });
     }
 

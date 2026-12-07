@@ -1,4 +1,5 @@
 import { hashToken, newToken, normalizeAgentId } from "./registry";
+import { secureEqual } from "./auth-crypto";
 import { clearGoogleStateCookie, finishGoogleLogin, googleLoginSuccessPage, startGoogleLogin } from "./google-auth";
 import { completeGoogleConnectorAuthorization } from "./oauth";
 import { completeGoogleDeviceAuthorization } from "./device-auth";
@@ -24,7 +25,7 @@ const error = (status: number, code: string, details?: unknown) =>
   Response.json({ error: code, ...(details === undefined ? {} : { details }) }, { status });
 
 const authorized = (request: Request, token: string) =>
-  request.headers.get("authorization") === `Bearer ${token}`;
+  secureEqual(request.headers.get("authorization") ?? "", `Bearer ${token}`);
 
 const ADMIN_COOKIE = "chat_relay_admin";
 

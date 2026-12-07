@@ -650,7 +650,7 @@ export class Registry extends DurableObject {
     if (!id || !tokenHash) return json({ error: "invalid_rotation" }, 400);
     const user = await this.ctx.storage.get<UserRecord>(key.user(id));
     if (!user) return json({ error: "user_not_found" }, 404);
-    await this.ctx.storage.delete(key.userToken(user.tokenHash));
+    if (user.tokenHash) await this.ctx.storage.delete(key.userToken(user.tokenHash));
     user.tokenHash = tokenHash;
     await this.ctx.storage.put({
       [key.user(id)]: user,
@@ -755,8 +755,6 @@ export class Registry extends DurableObject {
     try { agentId = normalizeAgentId(String(body?.agentId ?? "")); }
     catch { return json({ error: "invalid_agent_id" }, 400); }
 
-    await this.cleanupExpiredAuthArtifacts();
-
     if (!(await this.consumeRateLimit(
       key.deviceStartRate(sourceHash),
       DEVICE_START_MAX,
@@ -764,6 +762,7 @@ export class Registry extends DurableObject {
     ))) {
       return json({ error: "rate_limited" }, 429);
     }
+    await this.cleanupExpiredAuthArtifacts();
 
     if (await this.ctx.storage.get(key.deviceUserCode(userCode))) {
       return json({ error: "user_code_collision" }, 409);
@@ -851,88 +850,78 @@ export class Registry extends DurableObject {
     const deviceCodeHash = String(body?.deviceCodeHash ?? "");
     if (!deviceCodeHash) return json({ error: "device_code_required" }, 400);
 
-    const device = await this.ctx.storage.get<DeviceAuthRecord>(key.device(deviceCodeHash));
-    if (!device) return json({ error: "invalid_device_code" }, 400);
-    if (isExpired(device.expiresAt)) {
-      await this.ctx.storage.delete([key.device(deviceCodeHash), key.deviceUserCode(device.userCode)]);
+    // Pending device polls must stay cheap. Re-read all authority inside the
+    // transaction after the asynchronous token hashing has finished.
+    const deviceKey = key.device(deviceCodeHash);
+    const initial = await this.ctx.storage.get<DeviceAuthRecord>(deviceKey);
+    if (!initial) return json({ error: "invalid_device_code" }, 400);
+    if (isExpired(initial.expiresAt)) {
+      await this.ctx.storage.delete([deviceKey, key.deviceUserCode(initial.userCode)]);
       return json({ error: "expired_token" }, 400);
     }
-    if (device.status === "pending") return json({ error: "authorization_pending" }, 428);
-    if (device.status === "consumed" || !device.userId) return json({ error: "invalid_grant" }, 400);
-
-    const user = await this.ctx.storage.get<UserRecord>(key.user(device.userId));
-    if (!user?.enabled || user.deletedAt || !user.googleSub) return json({ error: "account_unavailable" }, 403);
-
-    let agentId = device.agentId;
-    let [agent, grant] = await Promise.all([
-      this.ctx.storage.get<AgentRecord>(key.agent(agentId)),
-      this.ctx.storage.get<GrantRecord>(key.grant(user.id, agentId)),
-    ]);
-
-    if (agent && agent.ownerUserId !== user.id) {
-      agentId = `${agentId.slice(0, 54)}-${crypto.randomUUID().slice(0, 8)}`;
-      agent = undefined;
-      grant = undefined;
-    }
+    if (initial.status === "pending") return json({ error: "authorization_pending" }, 428);
+    if (initial.status === "consumed" || !initial.userId) return json({ error: "invalid_grant" }, 400);
 
     const agentToken = newToken("agt");
-    const agentTokenHash = await hashToken(agentToken);
-    const now = new Date().toISOString();
-
-    if (agent) {
-      await this.ctx.storage.delete(key.agentToken(agent.tokenHash));
-      agent.tokenHash = agentTokenHash;
-      agent.enabled = true;
-      delete agent.retiredAt;
-      await this.ctx.storage.put({
-        [key.agent(agent.id)]: agent,
-        [key.agentToken(agent.tokenHash)]: agent.id,
-      });
-    } else {
-      agent = {
-        id: agentId,
-        name: device.agentName,
-        tokenHash: agentTokenHash,
-        ownerUserId: user.id,
-        enabled: true,
-        createdAt: now,
-      };
-      await this.ctx.storage.put({
-        [key.agent(agent.id)]: agent,
-        [key.agentToken(agent.tokenHash)]: agent.id,
-      });
-    }
-
-    if (!grant || grant.agentId !== agent.id) {
-      grant = { userId: user.id, agentId: agent.id, scopes: ["*"], createdAt: now };
-      await this.ctx.storage.put(key.grant(user.id, agent.id), grant);
-    }
-
     const userToken = newToken("usr");
-    const userTokenHash = await hashToken(userToken);
-    const session: UserSessionRecord = {
-      userId: user.id,
-      tokenHash: userTokenHash,
-      createdAt: now,
-      expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
-    };
-    await this.ctx.storage.put(key.userSession(userTokenHash), session);
+    const [agentTokenHash, userTokenHash] = await Promise.all([hashToken(agentToken), hashToken(userToken)]);
+    const result = await this.ctx.storage.transaction(async txn => {
+      const device = await txn.get<DeviceAuthRecord>(deviceKey);
+      if (!device) return { response: json({ error: "invalid_device_code" }, 400) };
+      if (isExpired(device.expiresAt)) {
+        await txn.delete([deviceKey, key.deviceUserCode(device.userCode)]);
+        return { response: json({ error: "expired_token" }, 400) };
+      }
+      if (device.status === "pending") return { response: json({ error: "authorization_pending" }, 428) };
+      if (device.status === "consumed" || !device.userId) return { response: json({ error: "invalid_grant" }, 400) };
 
-    await this.ctx.storage.delete([
-      key.device(device.deviceCodeHash),
-      key.deviceUserCode(device.userCode),
-    ]);
-    this.stateCache = undefined;
-    await this.bumpSecurityRevision();
-
-    return json({
-      ok: true,
-      user: publicUser(user),
-      userToken,
-      userTokenExpiresAt: session.expiresAt,
-      agent: { id: agent.id, name: agent.name },
-      agentToken,
+      const user = await txn.get<UserRecord>(key.user(device.userId));
+      if (!user?.enabled || user.deletedAt || !user.googleSub) return { response: json({ error: "account_unavailable" }, 403) };
+      let agentId = device.agentId;
+      let agent = await txn.get<AgentRecord>(key.agent(agentId));
+      if (agent && agent.ownerUserId !== user.id) {
+        agentId = `${agentId.slice(0, 54)}-${crypto.randomUUID().slice(0, 8)}`;
+        agent = await txn.get<AgentRecord>(key.agent(agentId));
+        if (agent) return { response: json({ error: "agent_id_collision" }, 409) };
+      }
+      let grant = await txn.get<GrantRecord>(key.grant(user.id, agentId));
+      const now = new Date().toISOString();
+      if (agent) {
+        await txn.delete(key.agentToken(agent.tokenHash));
+        agent.tokenHash = agentTokenHash;
+        agent.enabled = true;
+        delete agent.retiredAt;
+      } else {
+        agent = { id: agentId, name: device.agentName, tokenHash: agentTokenHash,
+          ownerUserId: user.id, enabled: true, createdAt: now };
+      }
+      await txn.put({
+        [key.agent(agent.id)]: agent,
+        [key.agentToken(agent.tokenHash)]: agent.id,
+      });
+      if (!grant || grant.agentId !== agent.id) {
+        grant = { userId: user.id, agentId: agent.id, scopes: ["*"], createdAt: now };
+        await txn.put(key.grant(user.id, agent.id), grant);
+      }
+      const session: UserSessionRecord = {
+        userId: user.id, tokenHash: userTokenHash, createdAt: now,
+        expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
+      };
+      await txn.put(key.userSession(userTokenHash), session);
+      await txn.delete([deviceKey, key.deviceUserCode(device.userCode)]);
+      const current = await txn.get<number>(SECURITY_REVISION_KEY);
+      const revision = (Number.isSafeInteger(current) && Number(current) >= 0 ? Number(current) : 0) + 1;
+      await txn.put(SECURITY_REVISION_KEY, revision);
+      return { revision, response: json({
+        ok: true, user: publicUser(user), userToken, userTokenExpiresAt: session.expiresAt,
+        agent: { id: agent.id, name: agent.name }, agentToken,
+      }) };
     });
+    if (result.revision !== undefined) {
+      this.stateCache = undefined;
+      this.securityRevisionCache = Math.max(this.securityRevisionCache ?? 0, result.revision);
+    }
+    return result.response;
   }
 
   private async registerOAuthClient(body: any): Promise<Response> {
@@ -1255,9 +1244,12 @@ export class Registry extends DurableObject {
     }
 
     const storageKey = key.googleOAuthState(state);
-    const record = await this.ctx.storage.get<GoogleOAuthStateRecord>(storageKey);
+    const record = await this.ctx.storage.transaction(async txn => {
+      const value = await txn.get<GoogleOAuthStateRecord>(storageKey);
+      if (value) await txn.delete(storageKey);
+      return value;
+    });
     if (!record) return json({ error: "google_oauth_state_not_found" }, 404);
-    await this.ctx.storage.delete(storageKey);
     if (isExpired(record.expiresAt)) {
       return json({ error: "google_oauth_state_expired" }, 410);
     }
@@ -1512,7 +1504,7 @@ export class Registry extends DurableObject {
       ...[...refreshTokens.entries()].filter(([, record]) => record.userId === user.id).map(([entryKey]) => entryKey),
     ];
     if (user.tokenHash) keys.push(key.userToken(user.tokenHash));
-    if (keys.length) await this.ctx.storage.delete([...new Set(keys)]);
+    await this.deleteAuthKeys(keys);
     return keys.length;
   }
 
@@ -1523,8 +1515,15 @@ export class Registry extends DurableObject {
     const keys = [...sessions.entries()]
       .filter(([, session]) => session.userId === userId)
       .map(([sessionKey]) => sessionKey);
-    if (keys.length > 0) await this.ctx.storage.delete(keys);
+    await this.deleteAuthKeys(keys);
     return json({ ok: true, revoked: keys.length });
+  }
+
+  private async deleteAuthKeys(keys: string[]) {
+    const unique = [...new Set(keys)];
+    for (let offset = 0; offset < unique.length; offset += 128) {
+      await this.ctx.storage.delete(unique.slice(offset, offset + 128));
+    }
   }
 
   private async revokeSession(body: any): Promise<Response> {

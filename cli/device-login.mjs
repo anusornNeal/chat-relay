@@ -52,24 +52,29 @@ async function requestJson(url, options = {}, timeoutMs = 10_000) {
   }
 }
 
+export function validateVerificationUrl(value, relayUrl) {
+  if (typeof value !== "string" || /[\u0000-\u0020\u007f]/.test(value)) throw new Error("Invalid device verification URL");
+  const url = new URL(value);
+  const relay = new URL(relayUrl);
+  if (!["https:", "http:"].includes(url.protocol) || url.origin !== relay.origin || url.username || url.password) {
+    throw new Error("Untrusted device verification URL");
+  }
+  return url.href;
+}
+
+export function browserLaunchSpec(url, platform = process.platform) {
+  // Never pass URLs through a command interpreter. Query strings may contain
+  // shell metacharacters, including ordinary '&' parameter separators.
+  if (platform === "win32") return { file: "rundll32.exe", args: ["url.dll,FileProtocolHandler", url] };
+  return { file: platform === "darwin" ? "open" : "xdg-open", args: [url] };
+}
+
 function openBrowser(url) {
   if (process.env.CHAT_RELAY_NO_BROWSER === "1") return false;
   try {
-    if (process.platform === "win32") {
-      const child = spawn("cmd.exe", ["/c", "start", "", url], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.unref();
-      return true;
-    }
-    if (process.platform === "darwin") {
-      const child = spawn("open", [url], { detached: true, stdio: "ignore" });
-      child.unref();
-      return true;
-    }
-    const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
+    const { file, args } = browserLaunchSpec(url);
+    const child = spawn(file, args, { detached: true, stdio: "ignore", windowsHide: true, shell: false });
+    child.on("error", () => console.warn("Unable to open browser. Open the verified URL manually."));
     child.unref();
     return true;
   } catch {
@@ -104,14 +109,15 @@ export async function login(options = {}) {
     throw new Error(`Unable to start device login: ${data.error || response.status}`);
   }
 
+  const verificationUrl = validateVerificationUrl(data.verificationUriComplete, relayUrl);
   console.log("");
   console.log("Chat Relay sign in");
   console.log("------------------");
   console.log(`Code: ${data.userCode}`);
-  console.log(`Open: ${data.verificationUriComplete}`);
+  console.log(`Open: ${verificationUrl}`);
   console.log("");
 
-  const opened = options.noOpen ? false : openBrowser(data.verificationUriComplete);
+  const opened = options.noOpen ? false : openBrowser(verificationUrl);
   console.log(opened ? "Browser opened. Waiting for authorization..." : "Open the URL above to continue.");
 
   const deadline = Date.now() + Number(data.expiresIn || 600) * 1000;

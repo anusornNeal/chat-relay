@@ -15,7 +15,9 @@ function cookieValue(request: Request, name: string) {
   const raw = request.headers.get("cookie") || "";
   for (const part of raw.split(";")) {
     const [key, ...rest] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(rest.join("="));
+    if (key === name) {
+      try { return decodeURIComponent(rest.join("=")); } catch { return ""; }
+    }
   }
   return "";
 }
@@ -65,7 +67,7 @@ async function googleStateKey(secret: string) {
 
 async function signedGoogleState(
   secret: string,
-  payload: { state: string; nonce: string; verifier: string; continuation?: string },
+  payload: { state: string; nonce: string; verifier: string; exp: number; continuation?: string },
 ) {
   const encoded = base64Url(new TextEncoder().encode(JSON.stringify(payload)));
   const signature = await crypto.subtle.sign(
@@ -88,7 +90,7 @@ async function readSignedGoogleState(secret: string, value: string) {
     );
     if (!valid) return null;
     const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(encoded)));
-    if (!payload || typeof payload !== "object") return null;
+    if (!payload || typeof payload !== "object" || !Number.isSafeInteger(payload.exp) || payload.exp <= Date.now()) return null;
     return payload as { state?: unknown; nonce?: unknown; verifier?: unknown; continuation?: unknown };
   } catch {
     return null;
@@ -194,6 +196,7 @@ export async function startGoogleLogin(request: Request, env: GoogleAuthEnv, con
     state,
     nonce,
     verifier,
+    exp: Date.now() + GOOGLE_STATE_TTL_SECONDS * 1000,
     ...(continuation ? { continuation } : {}),
   });
 
@@ -230,24 +233,21 @@ export async function finishGoogleLogin(
   const returnedState = url.searchParams.get("state") || "";
   const code = url.searchParams.get("code") || "";
   const providerError = url.searchParams.get("error") || "";
-  let statePayload: { state?: unknown; nonce?: unknown; verifier?: unknown; continuation?: unknown } | null = null;
-  if (returnedState && stateCall) {
-    const stored = await stateCall("/oauth/google-state/consume", { state: returnedState }).catch(() => null);
-    if (stored?.ok) {
-      const data = await stored.json<any>().catch(() => ({}));
-      statePayload = {
-        state: returnedState,
-        nonce: data.nonce,
-        verifier: data.verifier,
-        continuation: data.continuation,
-      };
-    }
+  // Authenticate the initiating browser before consuming the one-time state.
+  // In production, a missing/consumed DO record must not fall back to a cookie.
+  const statePayload = await readSignedGoogleState(
+    env.GOOGLE_CLIENT_SECRET, cookieValue(request, GOOGLE_STATE_COOKIE),
+  );
+  if (!returnedState || statePayload?.state !== returnedState || !statePayload.nonce || !statePayload.verifier) {
+    return { ok: false, response: googleError("Google sign-in state is invalid or expired.") };
   }
-  if (!statePayload) {
-    statePayload = await readSignedGoogleState(
-      env.GOOGLE_CLIENT_SECRET,
-      cookieValue(request, GOOGLE_STATE_COOKIE),
-    );
+  if (stateCall) {
+    const stored = await stateCall("/oauth/google-state/consume", { state: returnedState }).catch(() => null);
+    const data = stored?.ok ? await stored.json<any>().catch(() => null) : null;
+    if (!data || data.nonce !== statePayload.nonce || data.verifier !== statePayload.verifier ||
+        (data.continuation || "") !== (statePayload.continuation || "")) {
+      return { ok: false, response: googleError("Google sign-in state is invalid or expired.") };
+    }
   }
   const state = typeof statePayload?.state === "string" ? statePayload.state : "";
   const nonce = typeof statePayload?.nonce === "string" ? statePayload.nonce : "";

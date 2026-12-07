@@ -152,7 +152,7 @@ test("historical diff handles empty, newline and distant edits",()=>{
    assert.deepEqual([stats.additions,stats.deletions],[add,del]);
  }
 });
-test("local monitor snapshots and historical diff never authorize through Cloudflare; remote output still does",async()=>{
+test("local monitor snapshots and historical diff stay offline; live workspace and remote output require current grants",async()=>{
  const principal={accountId:"owner",agentId:"agent",scopes:["read","terminal"]};
  let authCalls=0,dispatchCalls=0;
  const monitor=createMonitorActivity();
@@ -165,16 +165,24 @@ test("local monitor snapshots and historical diff never authorize through Cloudf
    assert.equal(view.monitor.activity[0].hasDetails,true);
    assert.equal((await service.command({action:"activity.detail",input:{activityId:"monitor-1"}})).files[0].path,"a.kt");
    assert.match((await service.command({action:"activity.diff",input:{activityId:"monitor-1",fileId:"0"}})).text,/-old\n\+new/);
-   await service.command({action:"changes.list",input:{taskSessionId:"s"}});
-   await service.command({action:"changes.diff",input:{taskSessionId:"s",relativePath:"a.kt"}});
+   // A local capture does not imply authority to inspect a live workspace.
  }
  assert.equal(authCalls,0);assert.equal(dispatchCalls,0);
+ await assert.rejects(service.command({action:"changes.list",input:{taskSessionId:"s"}}),/offline/);
+ await assert.rejects(service.command({action:"changes.diff",input:{taskSessionId:"s",relativePath:"a.kt"}}),/offline/);
  await assert.rejects(service.command({action:"job.output",input:{taskSessionId:"s",jobId:"j",afterSeq:0}}),/offline/);
- assert.equal(authCalls,1);
+ assert.equal(authCalls,3);
  const view=await service.snapshot({cursor,consumerId:"gui"});
  assert.equal(view.monitor.activity.length,1);
- assert.equal(authCalls,1);
+ assert.equal(authCalls,3);
  await assert.rejects(service.command({action:"activity.diff",input:{activityId:"monitor-1",fileId:"../secret"}}),/full_invalid_presentation_input/);
+});
+test("reserved recorded change identifiers cannot reach a live workspace provider",async()=>{
+ const principal={accountId:"owner",agentId:"agent",scopes:["read"]};
+ let reads=0;
+ const service=createDesktopService({principal,localMonitor:true,authorizePrincipal:async()=>principal,dispatch:async()=>({ok:true}),readChanges:async()=>{reads++;return {taskSessionId:"s",state:"ready",files:[]};}});
+ await assert.rejects(service.command({action:"changes.diff",input:{taskSessionId:"s",relativePath:"recorded:fixture"}}),/full_presentation_permission_denied/);
+ assert.equal(reads,0);
 });
 test("local search shows bounded actual pattern and avoids empty successful terminal details",()=>{
  assert.deepEqual(describeLocalSearch({action:"fs.search.start",path:"src",pattern:"refreshAuthority"}),{query:"refreshAuthority",searchScope:"src"});

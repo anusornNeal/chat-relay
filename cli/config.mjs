@@ -55,7 +55,11 @@ function parseEnvFile(file) {
 }
 
 function migrateLegacyConfig() {
-  const legacyPath = path.resolve(".dev.vars");
+  // Import old development credentials only when the user explicitly chooses
+  // a trusted absolute file. Never discover credentials from an arbitrary CWD.
+  const legacyPath = process.env.CHAT_RELAY_LEGACY_CONFIG;
+  if (!legacyPath) return null;
+  if (!path.isAbsolute(legacyPath)) throw new Error("CHAT_RELAY_LEGACY_CONFIG must be an absolute path");
   if (!fs.existsSync(legacyPath)) return null;
   const legacy = parseEnvFile(legacyPath);
   if (!legacy.RELAY_URL || !legacy.CALLER_TOKEN || !legacy.AGENT_TOKEN) return null;

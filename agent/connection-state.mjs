@@ -76,6 +76,8 @@ export class AgentConnectionState {
 
   markConnecting(now = Date.now()) {
     this.state = "connecting";
+    this.connectedAt = null;
+    this.socketErrorForConnection = null;
     this.nextReconnectAt = null;
     this.nextReconnectDelayMs = null;
     this.connectingAt = isoTime(now);
@@ -109,8 +111,15 @@ export class AgentConnectionState {
     this.lastConnectionDurationMs = Number.isFinite(connectedAtMs)
       ? Math.max(0, Math.trunc(Number(now) - connectedAtMs))
       : null;
+    this.connectedAt = null;
     this.reconnectAttempt += 1;
     this.reconnectCount += 1;
+  }
+
+  disconnectDelay(code, reason, { now = Date.now(), fastMs = 250, stableMs = 30_000, random = Math.random } = {}) {
+    this.markDisconnected(code, reason, now);
+    return Number(code) === 1006 && this.lastConnectionDurationMs !== null &&
+      this.lastConnectionDurationMs >= stableMs ? fastMs : this.nextDelay(random);
   }
 
   markSocketError(reason) {

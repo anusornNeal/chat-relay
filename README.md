@@ -45,6 +45,8 @@ npx @anusornneal/chat-relay@latest remote
 
 On the first run, Chat Relay opens browser-based device authorization. Choose **Continue with Google and authorize computer**, sign in with the same Google account used for the ChatGPT connector, then return to the terminal. Device sign-in requires configured Google OAuth and does not accept a local username/password.
 
+The one-time Google sign-in state is valid for ten minutes and bound to the initiating browser; existing authenticated session lifetimes and connector refresh behavior are unchanged. Legacy development configuration is imported only when `CHAT_RELAY_LEGACY_CONFIG` explicitly points to a trusted absolute file; the CLI no longer auto-imports `.dev.vars` from the current directory.
+
 The CLI saves the device credentials in your user profile using Windows DPAPI or macOS Keychain when available (with a permission-restricted file fallback), so later you can reconnect with the same command:
 
 ```bash

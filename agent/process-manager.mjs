@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { powerShellLiteral } from "./windows-powershell.mjs";
 
 function execCommand(file, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -64,12 +65,13 @@ export class ProcessManager {
 
   async list(filter = "") {
     if (this.platform === "win32") {
-      const escaped = String(filter).replace(/'/g, "''");
-      const where = escaped
-        ? ` | Where-Object { $_.Name -like '*${escaped}*' -or $_.CommandLine -like '*${escaped}*' }`
+      const query = String(filter);
+      const pattern = query ? "$pattern = " + powerShellLiteral("*" + query + "*") + "; " : "";
+      const where = query
+        ? " | Where-Object { $_.Name -like $pattern -or $_.CommandLine -like $pattern }"
         : "";
       const script =
-        "$items = Get-CimInstance Win32_Process" + where +
+        pattern + "$items = Get-CimInstance Win32_Process" + where +
         " | Select-Object ProcessId,Name,CommandLine,ExecutablePath;" +
         "$items | ConvertTo-Json -Compress -Depth 3";
       const stdout = await execPowerShell(script);

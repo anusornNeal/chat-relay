@@ -1,5 +1,6 @@
 export type AgentSocketAttachment = {
   ownerUserId?: string;
+  credentialRevoked?: boolean;
   connectionGeneration?: number;
   connectedAt?: number;
   lastSeenAt?: number;
@@ -322,15 +323,24 @@ function legacyAgentSocketTimestamp(socket: WebSocket): number {
   return typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp >= 0 ? timestamp : 0;
 }
 
+export function revokeAgentSocket(socket: WebSocket): void {
+  // Persist a fence before sending the close frame; hibernation/recovery must
+  // not resurrect a revoked socket even if the peer delays the close handshake.
+  writeAgentAttachment(socket, { credentialRevoked: true });
+  try { socket.send(JSON.stringify({ control: "credential_revoked" })); } catch {}
+  try { socket.close(4001, "credential_revoked"); } catch {}
+}
+
 export function selectLatestAgentSocket(sockets: WebSocket[]): WebSocket | null {
-  const generated = sockets.filter((socket) => agentConnectionGeneration(socket) !== null);
+  const eligible = sockets.filter(socket => readAgentAttachment(socket).credentialRevoked !== true);
+  const generated = eligible.filter((socket) => agentConnectionGeneration(socket) !== null);
   if (generated.length > 0) {
     return generated.reduce((latest, socket) =>
       agentConnectionGeneration(socket)! > agentConnectionGeneration(latest)! ? socket : latest);
   }
 
   // Compatibility for sockets accepted before connection generations existed.
-  const legacy = sockets.filter((socket) => readAgentAttachment(socket).connectionGeneration === undefined);
+  const legacy = eligible.filter((socket) => readAgentAttachment(socket).connectionGeneration === undefined);
   if (legacy.length === 0) return null;
   return legacy.reduce((latest, socket) =>
     legacyAgentSocketTimestamp(socket) > legacyAgentSocketTimestamp(latest) ? socket : latest);

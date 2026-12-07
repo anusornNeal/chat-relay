@@ -4,6 +4,13 @@
 export const POWERSHELL_UTF8_SETUP =
   "try { $OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { throw };";
 
+// Represent caller-supplied text as data, not PowerShell syntax. In particular,
+// PowerShell accepts typographic quotes as string delimiters.
+export function powerShellLiteral(value) {
+  const encoded = Buffer.from(String(value), "utf16le").toString("base64");
+  return "([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" + encoded + "')))";
+}
+
 function encodePowerShellScript(script) {
   return Buffer.from(script, "utf16le").toString("base64");
 }

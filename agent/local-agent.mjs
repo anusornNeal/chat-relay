@@ -473,12 +473,10 @@ function sendSocketResponse(socket, requestId, payload, meta) {
 
 function scheduleReconnect(code, reason) {
   if (stopping || reauthorizationRequired) return;
-  const stableConnectionMs = connectionState.connectedAt
-    ? Math.max(0, Date.now() - Date.parse(connectionState.connectedAt))
-    : 0;
-  connectionState.markDisconnected(code, reason);
-  const isTransientAbnormalClose = Number(code) === 1006 && stableConnectionMs >= FAST_RECONNECT_STABLE_MS;
-  const delay = isTransientAbnormalClose ? FAST_RECONNECT_MS : connectionState.nextDelay();
+  const delay = connectionState.disconnectDelay(code, reason, {
+    fastMs: FAST_RECONNECT_MS,
+    stableMs: FAST_RECONNECT_STABLE_MS,
+  });
   connectionState.scheduleReconnect(delay);
   emitUi("connection", {
     state: "reconnecting",
@@ -824,17 +822,22 @@ function shutdown(reason) {
 }
 
 function exitWithFullDrain(code,delay=0) {
-  if(!fullRuntime&&!fullStarting){if(delay)setTimeout(()=>process.exit(code),delay);else setImmediate(()=>process.exit(code));return;}
   void (async()=>{
+    const terminalDrain=terminals.close();
+    let exitCode=code;
     try {
-      const runtime=fullRuntime??await fullStarting;
-      const result=await runtime.dispose();
-      if(!result?.confirmed||result.code!==0||result.forced){
-        plainError("Full shutdown requires guarded recovery before further scoped writes.");
-        process.exit(FULL_STARTUP_EXIT_CODE);
+      if(fullRuntime||fullStarting){
+        const runtime=fullRuntime??await fullStarting;
+        const result=await runtime.dispose();
+        if(!result?.confirmed||result.code!==0||result.forced){
+          plainError("Full shutdown requires guarded recovery before further scoped writes.");
+          exitCode=FULL_STARTUP_EXIT_CODE;
+        }
       }
-    }catch{process.exit(FULL_STARTUP_EXIT_CODE);}
-    process.exit(code);
+    }catch{exitCode=FULL_STARTUP_EXIT_CODE;}
+    await terminalDrain;
+    if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+    process.exit(exitCode);
   })();
 }
 
