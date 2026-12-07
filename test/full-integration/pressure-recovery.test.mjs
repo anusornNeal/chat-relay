@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -79,7 +80,7 @@ async function connect(bootstrap,consumerId){
 }
 
 test("REL52/53: real child indexing/AST cancellation preserves revisions and Core terminal control under managed pressure",{timeout:90000},async t=>{
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-pressure-"))),repo=path.join(root,"repo");
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-pressure-"))),repo=path.join(root,"repo");
   const count=1024;
   let memoryPressure=false,host,production,terminal;
   const scheduler=new CapabilityScheduler({full:true,fileConcurrency:1,fullResourceOptions:{

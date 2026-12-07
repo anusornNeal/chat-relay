@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -23,7 +24,7 @@ async function bounded(promise,ms=8000){
   finally{clearTimeout(timer);}
 }
 async function fixture(t,{supervised=false}={}){
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"full-dispose-drain-"))),repo=path.join(root,"repo");
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"full-dispose-drain-"))),repo=path.join(root,"repo");
   const entered=deferred(),release=deferred(),recovering=deferred(),recovered=deferred();
   let runtime,edit,edits=0;
   t.after(async()=>{

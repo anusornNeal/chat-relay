@@ -18,6 +18,7 @@ on:
       - 'test/full-*/**'
       - 'test/windows-unicode-transport.test.mjs'
       - 'test/audit-hardening.test.mjs'
+      - 'test/fixtures/canonical-directory.mjs'
       - '.github/workflows/full-candidate.yml'
       - '.github/node-test-problem-matcher.json'
   pull_request:
@@ -36,6 +37,7 @@ on:
       - 'test/full-*/**'
       - 'test/windows-unicode-transport.test.mjs'
       - 'test/audit-hardening.test.mjs'
+      - 'test/fixtures/canonical-directory.mjs'
       - '.github/workflows/full-candidate.yml'
       - '.github/node-test-problem-matcher.json'
 permissions:

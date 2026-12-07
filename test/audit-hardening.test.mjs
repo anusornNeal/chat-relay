@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
+import { assertSameFixtureDirectory } from "./fixtures/canonical-directory.mjs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -160,7 +161,7 @@ test("process filtering and persistent exec accept a typographic apostrophe as d
     assert.equal(result.ok, true, result.error);
     // Get-Location may expand an 8.3 or junction spelling of TEMP.
     // Compare existing directory identities without changing the input under test.
-    assert.equal(fs.realpathSync(result.stdout.trim()), fs.realpathSync(dir));
+    assertSameFixtureDirectory(result.stdout.trim(), dir);
   } finally { await manager.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

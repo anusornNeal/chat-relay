@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -18,7 +19,7 @@ const principal={accountId:"boundary-owner",agentId:"boundary-agent",scopes:["re
 const git=(cwd,...args)=>execFileSync("git",["-C",cwd,...args],{encoding:"utf8",windowsHide:true}).trim();
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
 async function fixture(t){
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-boundary-"))),repo=path.join(root,"repo"),artifactRoot=path.join(root,"artifacts");
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-boundary-"))),repo=path.join(root,"repo"),artifactRoot=path.join(root,"artifacts");
   await fs.mkdir(repo);await fs.mkdir(artifactRoot);
   git(repo,"init","-b","main");git(repo,"config","core.autocrlf","false");git(repo,"config","user.name","Boundary fixture");git(repo,"config","user.email","fixture@example.invalid");
   await fs.writeFile(path.join(repo,".gitignore"),".workspace/\n");

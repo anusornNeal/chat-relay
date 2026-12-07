@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -33,7 +34,7 @@ function archive(entries){
   return Buffer.concat([...blocks,Buffer.alloc(1024)]);
 }
 async function fixture(t,{holdRequests=false}={}){
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"full-preparation-")));
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"full-preparation-")));
   const children=[],waiters=[];
   let forkSpy;
   t.after(async()=>{

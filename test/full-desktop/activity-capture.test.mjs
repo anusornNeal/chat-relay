@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -55,7 +56,7 @@ test("capture is bounded, excludes credentials and does not expose raw commands"
   assert.equal(terminal.exitCode,1);assert.ok(!JSON.stringify(terminal).includes("secret"));
 });
 test("large source edits retain compact historical hunks without retaining whole files",async t=>{
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-large-edit-")));
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-large-edit-")));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const files=new FileManager(root),target=path.join(root,"large.kt");
   const before=Array.from({length:2400},(_,i)=>"val field"+i+" = "+i+" // existing source text\r\n").join("");
@@ -216,7 +217,7 @@ test("activity IPC requires current read authority, supports lazy diff and expir
 });
 
 test("write, append, rewrite and delete produce real bounded historical diffs",async t=>{
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-write-diff-")));
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-write-diff-")));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const files=new FileManager(root),dir=path.join(root,".workspace");
   await fs.mkdir(dir);
@@ -258,7 +259,7 @@ test("write, append, rewrite and delete produce real bounded historical diffs",a
   assert.equal(projectActivityDetails(directory).files[0].diffAvailable,false);
 });
 test("write does not follow links outside the authorized root",async t=>{
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-write-boundary-")));
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-write-boundary-")));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const allowed=path.join(root,"allowed"),outside=path.join(root,"outside");
   await fs.mkdir(allowed);await fs.mkdir(outside);

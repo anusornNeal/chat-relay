@@ -10,6 +10,7 @@ import {fileURLToPath} from "node:url";
 import {createRequire} from "node:module";
 import {DatabaseSync} from "node:sqlite";
 import {provisionOperatorFixture} from "../../test/operator-fixture.mjs";
+import {canonicalFixtureDirectory} from "../../test/fixtures/canonical-directory.mjs";
 import {fullStateDirectory,supportedFullNode} from "../../cli/full-launch.mjs";
 import {processTreeSnapshot} from "./performance-processes.mjs";
 import {jobIsSettled} from "../../packages/full-contracts/index.mjs";
@@ -20,7 +21,7 @@ const repo=fileURLToPath(new URL("../../",import.meta.url));
 const candidate=path.resolve(process.argv[2]||"");
 const raw=JSON.parse(await fs.readFile(path.join(candidate,"manifest.unsigned.json"),"utf8"));
 assert.equal(raw.metadata.mode,"headless");assert.equal(raw.schema.writeVersion,3);
-const root=await fs.mkdtemp(path.join(os.tmpdir(),"relay-remote-smoke-"));
+const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-remote-smoke-")));
 const home=path.join(root,"home"),allowed=path.join(root,"allowed"),source=path.join(root,"source");
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 // The installed provider runs PowerShell on Windows and /bin/sh on Linux.

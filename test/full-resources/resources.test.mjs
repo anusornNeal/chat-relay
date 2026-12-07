@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -111,7 +112,7 @@ test("pressure defers background, one demand sampler resumes it; external child 
 });
 
 test("real owned writer holds reservation after request, quarantine and verified exit before next writer",async t=>{
-  const dir=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-writer-")));
+  const dir=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-writer-")));
   const file=path.join(dir,"write.log"),releaseFile=path.join(dir,"release-writer");
   const pm=new ProcessManager();
   const child=spawn(process.execPath,["-e",
@@ -204,7 +205,7 @@ test("known absent launch still waits for durable release; public diagnostics do
 });
 
 test("canonical paths respect trusted target checks, recovery gate and disposable disk policy",async t=>{
-  const dir=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-path-")));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const dir=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-resource-path-")));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const target=path.join(dir,"not-yet","x");
   assert.equal(await canonicalFileResource(target,{checkTarget:value=>value===target}),await canonicalFileResource(path.join(dir,"not-yet",".","x"),{checkTarget:()=>true}));
   await assert.rejects(canonicalFileResource(target,{checkTarget:()=>false}),{code:"full_unauthorized"});

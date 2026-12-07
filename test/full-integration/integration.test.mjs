@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -16,7 +17,7 @@ import {planVerification} from "../../packages/full-runtime/src/verification/ind
 const principal={accountId:"account",agentId:"agent",scopes:["read","write","terminal"]};
 const git=(cwd,...args)=>execFileSync("git",["-C",cwd,...args],{encoding:"utf8",windowsHide:true});
 test("local P0: actual worktree, Core admission, AST, context handoff, durable revision, impact and evidence across restart",async t=>{
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-integrated-"))),repo=path.join(root,"repo"),directory=path.join(root,"state");
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-integrated-"))),repo=path.join(root,"repo"),directory=path.join(root,"state");
   await fs.mkdir(repo);git(repo,"init","-b","main");git(repo,"config","user.email","test@example.test");git(repo,"config","user.name","Relay test");
   await fs.writeFile(path.join(repo,".gitignore"),".workspace/\n");
   await fs.writeFile(path.join(repo,"value.ts"),"export const value=1;\n");

@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -18,7 +19,7 @@ import {createAuthorizedFullInvocation,parseAuthorizedFullInvocation,parseRemote
 const git=(root,...args)=>execFileSync("git",["-C",root,...args],{encoding:"utf8",windowsHide:true,stdio:["ignore","pipe","pipe"],
   env:{...Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^GIT_/i.test(key))),GIT_CONFIG_NOSYSTEM:"1"}});
 async function fixture(t,{commit=true}={}){
-  const directory=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-changes-")));
+  const directory=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-changes-")));
   const root=path.join(directory,"repo"),home=path.join(directory,"home");
   await fs.mkdir(root);await fs.mkdir(home);
   // Hosted runners can have global LFS filters. Positive fixtures should use

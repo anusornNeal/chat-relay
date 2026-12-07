@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -44,7 +45,7 @@ test("official versions isolate trust from local development caches and each oth
 });
 
 test("public Full ignores obsolete local release overrides, even malformed ones",async t=>{
-  const home=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-official-only-")));t.after(()=>fs.rm(home,{recursive:true,force:true}));
+  const home=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-official-only-")));t.after(()=>fs.rm(home,{recursive:true,force:true}));
   const pinPath=path.join(home,"pin.json"),publicKey=generateKeyPairSync("ed25519").publicKey.export({type:"spki",format:"pem"});
   const options={home,pinPath,coreVersion:"2.0.2",platform:"win32",arch:"x64"};
   await fs.writeFile(path.join(home,"full-release.json"),"not valid JSON");

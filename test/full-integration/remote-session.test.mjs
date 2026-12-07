@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -121,7 +122,7 @@ test("supervised session provider isolates accounts, applies CAS and preserves d
 });
 
 test("explicit durable task sessions survive host restart without creating a workspace",async t=>{
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-explicit-session-")));
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-explicit-session-")));
   const sessionDirectory=path.join(root,"state");
   const artifact={artifactId:"b".repeat(64),executablePath:fileURLToPath(new URL("../../packages/full-runtime/src/host/bootstrap.mjs",import.meta.url)),capabilities:["full.host","full.sessions"]};
   let runtime;

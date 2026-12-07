@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test,{before,after} from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -15,7 +16,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
 let root,helper;
 before(async()=>{
   if(!windows)return;
-  root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-native-job-")));
+  root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-native-job-")));
   helper=path.join(root,"job.exe");
   execFileSync("rustc",["--edition=2021","-C","opt-level=s","-C","panic=abort",fileURLToPath(new URL("../../packages/full-runtime/src/resources/windows-job.rs",import.meta.url)),"-o",helper],{timeout:120000,windowsHide:true});
 });

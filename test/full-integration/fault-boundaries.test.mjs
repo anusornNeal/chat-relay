@@ -1,3 +1,4 @@
+import {canonicalFixtureDirectory} from "../fixtures/canonical-directory.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -82,7 +83,7 @@ test("REL60: real mid-migration SQL failure rolls back all earlier DDL and prese
 });
 
 test("REL60: actual parser Worker unexpected exit preserves old graph and Core controls, releases admission and recovers only on explicit retry",{timeout:75000},async t=>{
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"relay-parser-exit-"))),repo=path.join(root,"repo");
+  const root=canonicalFixtureDirectory(await fs.mkdtemp(path.join(os.tmpdir(),"relay-parser-exit-"))),repo=path.join(root,"repo");
   const releaseFile=path.join(root,"release.txt"),writerFile=path.join(root,"queued-writer.txt");
   const scheduler=new CapabilityScheduler({full:true,fileConcurrency:2,fullResourceOptions:{backgroundWorkers:1}});
   const terminals=new TerminalManager({fastExec:false});
