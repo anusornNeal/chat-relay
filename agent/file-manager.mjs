@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { constants } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { deduplicateSearchPreviews } from "./fs-batch-preview.mjs";
@@ -221,7 +222,26 @@ export class FileManager {
     return base;
   }
 
-  async #batchPath(input, base, create = false) {
+  async #resolveMissing(input) {
+    let ancestor = path.resolve(input);
+    const missing = [];
+    for (;;) {
+      try { await fs.lstat(ancestor); }
+      catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) throw error;
+        missing.unshift(path.basename(ancestor));
+        ancestor = parent;
+        continue;
+      }
+      const canonical = await this.#resolveExisting(ancestor);
+      if (missing.length && !(await fs.stat(canonical)).isDirectory()) throw new Error("not_a_directory");
+      return path.join(canonical, ...missing);
+    }
+  }
+
+  async #batchPath(input, base, create = false, allowMissing = false) {
     if (typeof input !== "string" || !input || input.includes("\0")) throw new Error("invalid_path");
     if (process.platform === "win32" && input.replace(/^[a-z]:/i, "").includes(":")) {
       throw new Error("invalid_path");
@@ -237,16 +257,35 @@ export class FileManager {
       if (base && !within(base, parent)) throw new Error("path_outside_base");
       return path.join(parent, path.basename(target));
     }
-    const canonical = await this.#resolveExisting(target);
+    let canonical;
+    try { canonical = await this.#resolveExisting(target); }
+    catch (error) {
+      if (!allowMissing || error?.code !== "ENOENT") throw error;
+      canonical = await this.#resolveMissing(target);
+    }
     if (base && !within(base, canonical)) throw new Error("path_outside_base");
     return canonical;
   }
 
-  async stat(input) {
-    const target = await this.#resolveExisting(input);
-    const info = await fs.stat(target);
+  async stat(input, missingOk = false) {
+    await this.#batchPath(input, null);
+    let target, info;
+    try {
+      target = await this.#resolveExisting(input);
+      info = await fs.stat(target);
+    } catch (error) {
+      if (missingOk !== true || error?.code !== "ENOENT") throw error;
+      const missing = await this.#resolveMissing(input);
+      // An external creator may have won the race; never return a false absence for an existing path.
+      try { return {...await this.stat(missing), exists: true}; }
+      catch (retryError) {
+        if (retryError?.code !== "ENOENT") throw retryError;
+        return {path: missing, exists: false};
+      }
+    }
     return {
       path: target,
+      ...(missingOk === true ? {exists: true} : {}),
       type: info.isDirectory() ? "directory" : info.isFile() ? "file" : "other",
       size: info.size,
       modifiedAt: info.mtime.toISOString(),
@@ -455,8 +494,8 @@ export class FileManager {
     const loadBatchOp = async (operation) => {
       const op = String(operation?.op || "");
       if (typeof operation?.path !== "string" || !operation.path) throw new Error("invalid_path");
-      const target = batchBase ? await this.#batchPath(operation.path, batchBase) : operation.path;
-      if (op === "stat") return { kind: "stat", value: await this.stat(target) };
+      const target = batchBase ? await this.#batchPath(operation.path, batchBase, false, op === "stat" && operation.missingOk === true) : operation.path;
+      if (op === "stat") return { kind: "stat", value: await this.stat(target, operation.missingOk) };
       if (op === "read") return { kind: "read", value: await this.#loadFileLines(target) };
       if (op === "list") return { kind: "list", value: await this.#loadListEntries(target, operation.depth, operation.offset, operation.limit) };
       if (op === "search") {
@@ -575,10 +614,14 @@ export class FileManager {
   }
 
   // One entry per file, multiple exact replacements per entry. Separate from read-only batch.
-  editMany(operations, basePath, {strictPaths=false}={}) {
-    const run = this.editBatchTail.then(() => this.#editMany(operations, basePath,strictPaths));
+  #queueMutation(work) {
+    const run = this.editBatchTail.then(work);
     this.editBatchTail = run.catch(() => {});
     return run;
+  }
+
+  editMany(operations, basePath, {strictPaths=false}={}) {
+    return this.#queueMutation(() => this.#editMany(operations, basePath,strictPaths));
   }
 
   async #editMany(operations, basePath, strictPaths) {
@@ -620,31 +663,7 @@ export class FileManager {
         if (create) {
           updated = utf8Bytes(operation.content, MAX_WRITE_BYTES);
         } else {
-          const info = await fs.lstat(target);
-          if (!info.isFile() || info.isSymbolicLink()) throw new Error("not_a_file");
-          if (info.size > MAX_WRITE_BYTES * 8) throw new Error("file_too_large");
-          original = await fs.readFile(target);
-          if (original.length > MAX_WRITE_BYTES * 8) throw new Error("file_too_large");
-          if (original.includes(0)) throw new Error("invalid_utf8");
-          let text;
-          try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original); }
-          catch { throw new Error("invalid_utf8"); }
-          mode = info.mode & 0o777;
-          if (!Array.isArray(operation.edits) || !operation.edits.length || operation.edits.length > 20) throw new Error("invalid_edit");
-          const crlf = text.includes("\r\n") && !text.replace(/\r\n/g, "").includes("\n");
-          const eol = value => crlf ? value.replace(/\r?\n/g, "\r\n") : value;
-          for (const edit of operation.edits) {
-            if (typeof edit?.oldText !== "string" || !edit.oldText || typeof edit.newText !== "string" ||
-                !edit.oldText.isWellFormed() || !edit.newText.isWellFormed()) throw new Error("invalid_edit");
-            const expected = edit.expectedReplacements ?? 1;
-            if (!Number.isInteger(expected) || expected < 1 || expected > 100) throw new Error("invalid_edit");
-            const parts = text.split(eol(edit.oldText));
-            const matches = parts.length - 1;
-            if (matches !== expected) throw new Error("replacement_count_mismatch:" + matches);
-            text = parts.join(eol(edit.newText));
-            replacements += matches;
-          }
-          updated = utf8Bytes(text, MAX_WRITE_BYTES * 8);
+          ({ original, mode, updated, replacements } = await this.#prepareEdit(target, operation.edits));
         }
         await this.#commitBatchFile(target, original, updated, mode, base);
         recordActivityEdit(row.index,row.path,original,updated,create?"added":"modified",target);
@@ -658,13 +677,49 @@ export class FileManager {
       ...(succeeded === results.length ? {} : { error: "batch_edit_partial_failure" }), results };
   }
 
-  async #commitBatchFile(target, original, updated, mode, base) {
+  async #prepareEdit(target, edits) {
+    const info = await fs.lstat(target);
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error("not_a_file");
+    if (info.size > MAX_WRITE_BYTES * 8) throw new Error("file_too_large");
+    const original = await fs.readFile(target);
+    if (original.length > MAX_WRITE_BYTES * 8) throw new Error("file_too_large");
+    if (original.includes(0)) throw new Error("invalid_utf8");
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original); }
+    catch { throw new Error("invalid_utf8"); }
+    const mode = info.mode & 0o777;
+    if (!Array.isArray(edits) || !edits.length || edits.length > 20) throw new Error("invalid_edit");
+    const crlf = text.includes("\r\n") && !text.replace(/\r\n/g, "").includes("\n");
+    const eol = value => crlf ? value.replace(/\r?\n/g, "\r\n") : value;
+    let replacements = 0;
+    for (const edit of edits) {
+      if (typeof edit?.oldText !== "string" || !edit.oldText || typeof edit.newText !== "string" ||
+          !edit.oldText.isWellFormed() || !edit.newText.isWellFormed()) throw new Error("invalid_edit");
+      const expected = edit.expectedReplacements ?? 1;
+      if (!Number.isInteger(expected) || expected < 1 || expected > 100) throw new Error("invalid_edit");
+      const parts = text.split(eol(edit.oldText));
+      const matches = parts.length - 1;
+      if (matches !== expected) throw new Error("replacement_count_mismatch:" + matches);
+      text = parts.join(eol(edit.newText));
+      replacements += matches;
+    }
+    const updated = utf8Bytes(text, MAX_WRITE_BYTES * 8);
+    return { original, mode, updated, replacements };
+  }
+
+  async #commitBatchFile(target, original, updated, mode, base, append = false) {
     const parent = await this.#resolveExisting(path.dirname(target));
     if (base && !within(base, parent)) throw new Error("path_outside_base");
     if (path.relative(parent, path.dirname(target)) !== "") throw new Error("target_changed");
     const temporary = path.join(parent, ".chat-relay-" + randomUUID() + ".tmp");
     try {
-      await fs.writeFile(temporary, updated, { flag: "wx", ...(mode === undefined ? {} : { mode }) });
+      if (append && original !== null) {
+        await fs.copyFile(target, temporary, constants.COPYFILE_EXCL);
+        await fs.appendFile(temporary, updated);
+      } else {
+        await fs.writeFile(temporary, updated, { flag: "wx", ...(mode === undefined ? {} : { mode }) });
+      }
+      if (mode !== undefined) await fs.chmod(temporary, mode);
       const currentParent = await this.#resolveExisting(parent);
       if (path.relative(parent, currentParent) !== "") throw new Error("target_changed");
       if (original === null) {
@@ -672,8 +727,15 @@ export class FileManager {
         await fs.link(temporary, target);
       } else {
         const info = await fs.lstat(target);
-        if (!info.isFile() || info.isSymbolicLink() || info.size !== original.length ||
-            !(await fs.readFile(target)).equals(original)) throw new Error("target_changed");
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error("target_changed");
+        // Exact edits use a byte snapshot. Streaming writes use a stat snapshot
+        // to avoid loading an arbitrarily large existing file into memory.
+        const unchanged = Buffer.isBuffer(original)
+          ? info.size === original.length && (await fs.readFile(target)).equals(original)
+          : info.dev === original.dev && info.ino === original.ino &&
+            info.size === original.size && info.mtimeMs === original.mtimeMs &&
+            info.ctimeMs === original.ctimeMs;
+        if (!unchanged) throw new Error("target_changed");
         // Atomic replacement per file, not a transaction across files or an OS-level CAS.
         await fs.rename(temporary, target);
       }
@@ -706,50 +768,45 @@ export class FileManager {
     };
   }
 
-  async write(input, content, mode = "rewrite") {
-    if (typeof content !== "string" || Buffer.byteLength(content, "utf8") > MAX_WRITE_BYTES) {
-      throw new Error("content_too_large");
-    }
-    if (mode !== "append" && mode !== "rewrite") throw new Error("invalid_write_mode");
-    let target, created = false;
-    // Authorize existing symlink destinations and new canonical parents.
-    try { target = await this.#resolveExisting(input); }
-    catch (error) {
-      if (error?.code !== "ENOENT") throw error;
-      const requested = path.resolve(String(input));
-      try { await fs.lstat(requested); throw new Error("target_changed"); }
-      catch (e) { if (e?.code !== "ENOENT") throw e; }
-      const parent = await this.#resolveExisting(path.dirname(requested));
-      target = path.join(parent, path.basename(requested));
-      created = true;
-    }
-    const append = mode === "append";
-    const before = created ? null : await captureActivityBefore(input,target,Buffer.byteLength(content,"utf8"),append);
-    // Do not misreport a concurrent creator as our own creation.
-    await fs.writeFile(target,content,{encoding:"utf8",flag:created?"wx":append?"a":"w"});
-    const after = before === undefined ? undefined : append && before !== null
-      ? Buffer.concat([before,Buffer.from(content,"utf8")]) : content;
-    recordActivityEdit(0,input,before,after,created?"added":"modified",target);
-    return this.stat(target);
+  write(input, content, mode = "rewrite") {
+    return this.#queueMutation(async () => {
+      if (typeof content !== "string" || Buffer.byteLength(content, "utf8") > MAX_WRITE_BYTES) {
+        throw new Error("content_too_large");
+      }
+      if (mode !== "append" && mode !== "rewrite") throw new Error("invalid_write_mode");
+      const bytes = utf8Bytes(content, MAX_WRITE_BYTES);
+      await this.#batchPath(input, null);
+      let target, original = null, created = false;
+      try { target = await this.#resolveExisting(input); }
+      catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        const requested = path.resolve(String(input));
+        try { await fs.lstat(requested); throw new Error("target_changed"); }
+        catch (e) { if (e?.code !== "ENOENT") throw e; }
+        const parent = await this.#resolveExisting(path.dirname(requested));
+        target = path.join(parent, path.basename(requested));
+        created = true;
+      }
+      if (!created) original = await fs.lstat(target);
+      if (original && (!original.isFile() || original.isSymbolicLink())) throw new Error("not_a_file");
+      const append = mode === "append";
+      const before = original === null ? null : await captureActivityBefore(input,target,bytes.length,append);
+      await this.#commitBatchFile(target, original, bytes, original ? original.mode & 0o777 : undefined, null, append);
+      const after = before === undefined ? undefined : append && before !== null
+        ? Buffer.concat([before,bytes]) : bytes;
+      recordActivityEdit(0,input,before,after,original===null?"added":"modified",target);
+      return this.stat(target);
+    });
   }
 
-  async edit(input, oldText, newText, expectedReplacements = 1) {
-    if (typeof oldText !== "string" || oldText.length === 0 || typeof newText !== "string") {
-      throw new Error("invalid_edit");
-    }
-    const target = await this.#resolveExisting(input);
-    const text = await fs.readFile(target, "utf8");
-    const parts = text.split(oldText);
-    const matches = parts.length - 1;
-    const expected = Number(expectedReplacements) || 1;
-    if (matches !== expected) {
-      throw new Error(`replacement_count_mismatch:${matches}`);
-    }
-    const updated = parts.join(newText);
-    if (Buffer.byteLength(updated, "utf8") > MAX_WRITE_BYTES * 8) throw new Error("file_too_large");
-    await fs.writeFile(target, updated, "utf8");
-    recordActivityEdit(0,input,text,updated,"modified",target);
-    return { path: target, replacements: matches };
+  edit(input, oldText, newText, expectedReplacements = 1) {
+    return this.#queueMutation(async () => {
+      const target = await this.#resolveExisting(await this.#batchPath(input, null));
+      const {original, mode, updated, replacements} = await this.#prepareEdit(target, [{oldText, newText, expectedReplacements}]);
+      await this.#commitBatchFile(target, original, updated, mode, null);
+      recordActivityEdit(0,input,original,updated,"modified",target);
+      return {path:target,replacements};
+    });
   }
 
   async mkdir(input) {
@@ -815,12 +872,30 @@ export class FileManager {
     try {
       const limit = Math.min(Math.max(Number(maxResults) || 100, 1), 500);
       const needle = pattern.toLowerCase();
-      const queue = [target];
+      const info = await fs.stat(target);
+      const queue = info.isDirectory() ? [target] : [];
+      if (info.isFile()) {
+        session.scanned = 1;
+        const name = path.basename(target);
+        if (searchType === "files" && name.toLowerCase().includes(needle)) {
+          session.results.push({path: target, name, type: "file"});
+        } else if (searchType === "content" && !SEARCH_BINARY_EXTENSIONS.has(path.extname(name).toLowerCase())) {
+          const found = await matchSearchContent(target, needle, Boolean(prefetchedContent));
+          if (found) {
+            const matched = prefetchedContent ? found.match : found;
+            session.results.push(matched);
+            if (prefetchedContent) prefetchedContent.set(matched.path, found.content);
+          }
+        }
+      } else if (!info.isDirectory()) throw new Error("unsupported_search_target");
       let queueHead = 0;
 
       while (queueHead < queue.length && session.results.length < limit && session.scanned < MAX_SEARCH_FILES) {
         const current = queue[queueHead++];
-        const items = await fs.readdir(current, { withFileTypes: true }).catch(() => []);
+        const items = await fs.readdir(current, { withFileTypes: true }).catch(error => {
+          if (current === target) throw error;
+          return [];
+        });
         items.sort((a, b) => a.name.localeCompare(b.name));
         // Prefetch up to eight independent file reads without changing BFS result order.
         // Speculative reads may exceed the logical result cap by at most one small window.

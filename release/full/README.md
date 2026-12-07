@@ -4,29 +4,29 @@ Full is an optional first-party artifact. Lite keeps its npm whitelist and does 
 
 ## Build and verify
 
-From the repository root, use a supported Node version and native build tools for the actual target. Windows needs Rust for its Job Object helper. Linux needs GCC with C11 support for its PID-namespace helper; building the GUI also needs the Rust/Tauri and system GUI dependencies. Headless packaging does not need a GUI build.
+From the repository root, use a supported Node version and native build tools for the actual target. Windows needs Rust for its Job Object helper. Linux needs GCC with C11 support for its PID-namespace helper. The official GUI target is Windows x64 using Slint and Rust. Headless packaging does not need a GUI build.
 
 ```text
-npm ci --prefix apps/full-desktop
-npm run build --prefix apps/full-desktop
-cargo build --release --locked --manifest-path apps/full-desktop/src-tauri/Cargo.toml
+npm ci
+cargo build --release --locked --manifest-path apps/full-desktop-native/Cargo.toml
+cargo test --release --locked --manifest-path apps/full-desktop-native/Cargo.toml
 node scripts/full-packaging/pack.mjs --output .workspace/full-candidates --version 0.0.0-candidate.8 --mode headless
-node scripts/full-packaging/pack.mjs --output .workspace/full-candidates --version 0.0.0-candidate.8 --mode gui --binary <built executable>
+node scripts/full-packaging/pack.mjs --output .workspace/full-candidates --version 0.0.0-candidate.8 --mode gui --binary apps/full-desktop-native/target/release/chat-relay-full-desktop.exe --guiRenderer slint-skia-software
 node scripts/full-packaging/smoke.mjs <candidate directory>
 node scripts/full-packaging/remote-smoke.mjs <headless candidate directory>
-node scripts/full-packaging/native-smoke.mjs <built executable>
+node scripts/full-packaging/slint-smoke.mjs apps/full-desktop-native/target/release/chat-relay-full-desktop.exe .workspace/native-slint-qa
 node scripts/full-packaging/performance.mjs <headless candidate> --gui <gui candidate> --runtime-root <short project-owned directory> --output <report.json>
 ```
 
 The performance fixture accepts `--runtime-root` to place disposable state/cache files under a short project-owned path, such as the project `.workspace/builds` directory, when the checkout is deeply nested. It uses the same real CLI and artifacts. Each measured runner must exit cleanly, release its store owner and leave no observed process identity alive; GUI rows additionally require the same named GUI process at readiness and both idle boundaries. Cleanup observations and budget misses/unknowns are reported separately. Default measurement is 5 seconds of idle time and 40 requests per route.
 
-The packer copies the Core-first subset of tracked runtime/contracts into a private stage, with no TypeScript parser installation or intelligence/verification providers, and compiles the target helper from that staged source: `native/relay-full-job.exe` with Rust on Windows, or `native/relay-full-job` with GCC on Linux. Packaging is native to the executing OS and architecture; it does not claim that cross-compilation or an untested target works. It refuses source changes during packaging and records the exact source fingerprint and binary digests. The separately built GUI is explicitly marked as requiring source/build evidence; a binary hash does not prove how it was built. Windows uses native Win32 controls without WebView2. macOS uses Tauri/WKWebView and Linux uses Tauri/GTK 3/WebKitGTK 4.1.
+The packer copies the Core-first subset of tracked runtime/contracts into a private stage, with no TypeScript parser installation or intelligence/verification providers, and compiles the target helper from that staged source: `native/relay-full-job.exe` with Rust on Windows, or `native/relay-full-job` with GCC on Linux. Packaging is native to the executing OS and architecture; it does not claim that cross-compilation or an untested target works. It refuses source changes during packaging and records the exact source fingerprint and binary digests. The separately built GUI is explicitly marked as requiring source/build evidence; a binary hash does not prove how it was built. The current Windows x64 companion uses Slint without WebView2. macOS/Linux GUI builds are not current official targets.
 
 Linux metadata records the GCC version, compiler target and flags, plus the builder Node runtime's reported libc version when available. This is build provenance, not a minimum compatible glibc version or a static-linking guarantee. The resulting helper needs its matching system loader/libc and a Linux environment that permits unprivileged user/PID/private mount namespaces, mounting private procfs inside the owned PID namespace, and the pidfd operations exercised by the provider's startup probe. A blocked namespace policy must leave job capabilities unavailable; packaging success alone does not override that runtime check.
 
 The packer, offline signer and installed closure smoke share native-file validation: declared job capabilities require the exact target helper, an executable archive entry, a matching digest and a matching target header. Extra native helpers or undeclared executable files are rejected. Installed POSIX files must retain their execute bit. Header/digest/closure checks do not execute the helper and are reported separately from the provider probe and actual job/recovery journeys.
 
-The matrix workflow builds on actual OS/architecture runners, verifies target headers, exercises the installed closure and attempts the native GUI smoke (Linux uses Xvfb). A workflow definition is not a passed CI run. Native platform signing/notarization, unavailable OS runners and public distribution remain separate release gates.
+The candidate workflow builds the current Windows x64 Slint GUI and checks headless compatibility separately on Windows, macOS and Linux. A workflow definition is not a passed CI run. Native platform signing/notarization, unavailable OS runners and public distribution remain separate release gates.
 
 ## Explicit signing
 

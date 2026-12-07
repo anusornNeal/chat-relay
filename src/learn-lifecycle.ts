@@ -8,7 +8,7 @@ const STATE = "learning_lifecycle_state_v1";
 const HISTORY = "learning_lifecycle_revision_v1";
 const EVENTS = "learning_lifecycle_event_v1";
 const META = "learning_lifecycle_meta_v1";
-type Sql = { exec<T=any>(query:string,...args:any[]):{toArray():T[]} };
+type Sql = Pick<SqlStorage, "exec">;
 export type LearnValidityStatus = "valid" | "needs-review" | "deprecated";
 export type LearnValidity = {
   memory_id:string; status:LearnValidityStatus; revision:number;

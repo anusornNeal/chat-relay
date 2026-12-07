@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createPresentationModel,normalizeSnapshot,jobLabel} from "../../apps/full-desktop/src/model.mjs";
-import {fixtureSnapshot} from "../../apps/full-desktop/src/fixture.mjs";
+import {createPresentationModel,normalizeSnapshot,jobLabel} from "../fixtures/legacy-desktop/model.mjs";
+import {fixtureSnapshot} from "../fixtures/legacy-desktop/fixture.mjs";
 test("explicit selection, refresh, tab and host epoch boundaries",async()=>{
   let raw=fixtureSnapshot();const m=createPresentationModel({snapshot:async()=>raw});
   assert.equal(m.events({kind:"events",cursor:raw.cursor}),true);

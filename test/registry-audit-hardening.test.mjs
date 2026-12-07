@@ -14,8 +14,11 @@ const bundled = await build({
 const { Registry } = await import("data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].text).toString("base64"));
 
 function makeRegistry() {
-  let data = new Map(), queue = Promise.resolve();
+  let data = new Map(), queue = Promise.resolve(), alarmAt = null;
   const api = map => ({
+    async getAlarm() { return alarmAt; },
+    async setAlarm(value) { alarmAt = Number(value); },
+    async deleteAlarm() { alarmAt = null; },
     async get(key) { return structuredClone(map.get(key)); },
     async put(key, value) {
       for (const [k, v] of typeof key === "string" ? [[key, value]] : Object.entries(key)) map.set(k, structuredClone(v));
@@ -25,11 +28,15 @@ function makeRegistry() {
       assert.ok(keys.length <= 128, "DO delete batch exceeds 128 keys");
       for (const k of keys) map.delete(k);
     },
-    async list({ prefix }) {
-      return new Map([...map].filter(([k]) => k.startsWith(prefix)).map(([k,v])=>[k,structuredClone(v)]));
+    async list({ prefix = "", startAfter = "", limit = Infinity } = {}) {
+      return new Map([...map].filter(([k]) => k.startsWith(prefix) && k > startAfter)
+        .sort(([a],[b])=>a<b?-1:a>b?1:0).slice(0,limit).map(([k,v])=>[k,structuredClone(v)]));
     },
   });
   const storage = {
+    getAlarm: () => api(data).getAlarm(),
+    setAlarm: value => api(data).setAlarm(value),
+    deleteAlarm: () => api(data).deleteAlarm(),
     get: (...args) => api(data).get(...args),
     put: (...args) => api(data).put(...args),
     delete: (...args) => api(data).delete(...args),
@@ -51,7 +58,7 @@ function makeRegistry() {
       { method:"POST", body:JSON.stringify(body) }));
     return { status:response.status, ...(await response.json()) };
   }
-  return { storage, call };
+  return { storage, call, registry };
 }
 test("concurrent approved device exchanges issue exactly one session and one agent credential", async () => {
   const { storage, call } = makeRegistry();
@@ -80,6 +87,30 @@ test("Google DO state can be consumed only once under concurrent callbacks", asy
   assert.equal((await call("/oauth/google-state/create",{state,nonce:"n".repeat(43),verifier:"v".repeat(64)})).status,200);
   const responses = await Promise.all(Array.from({length:8}, () => call("/oauth/google-state/consume",{state})));
   assert.equal(responses.filter(r => r.status===200).length,1);
+});
+
+test("scheduled auth cleanup advances past live pages and preserves unexpired sessions and active rate blocks", async () => {
+  const {storage,call,registry}=makeRegistry();
+  const live=new Date(Date.now()+90*86400000).toISOString();
+  const dead=new Date(Date.now()-3600000).toISOString();
+  for(let i=0;i<620;i++) await storage.put("us:a"+String(i).padStart(4,"0"),{expiresAt:live,userId:"live"});
+  await storage.put("us:z-expired",{expiresAt:dead,userId:"expired"});
+  await storage.put("us:non-expiring",{userId:"legacy"});
+  await storage.put("login-attempt:expired",{windowStartedAt:dead,count:3});
+  await storage.put("login-attempt:blocked",{windowStartedAt:dead,blockedUntil:live,count:6});
+  await storage.put("device:stale",{expiresAt:dead,userCode:"ABCD-EFGH"});
+  await storage.put("device-code:ABCD-EFGH","new-device");
+  const first=await call("/ops/cleanup",{limit:10});
+  assert.equal(first.incomplete,true);
+  assert.ok(first.scanned<=512);
+  assert.ok(await storage.getAlarm());
+  await registry.alarm();
+  assert.equal(await storage.get("us:z-expired"),undefined);
+  assert.equal(await storage.get("login-attempt:expired"),undefined);
+  assert.ok(await storage.get("login-attempt:blocked"));
+  assert.equal(await storage.get("device-code:ABCD-EFGH"),"new-device");
+  assert.equal(await storage.get("us:a0000").then(x=>x.expiresAt),live);
+  assert.ok(await storage.get("us:non-expiring"));
 });
 
 test("revocation handles more than 128 session keys without touching other users", async () => {

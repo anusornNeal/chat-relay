@@ -200,7 +200,9 @@ ChatGPT talks only to the cloud MCP endpoint. The local computer opens the outbo
 
 - ChatGPT MCP authentication uses OAuth 2.1 authorization code flow with PKCE.
 - Local computers use browser/device authorization; raw agent tokens do not need to be copied manually.
-- Filesystem access is constrained to configured allowed roots.
+- Filesystem access is constrained to configured allowed roots. `stat_path` and batch stat accept `missingOk: true` on updated agents to distinguish absent paths from permission errors.
+- Terminal and process scopes are separate privileges: commands run with the local OS account permissions. The command blocklist is defense in depth, not a filesystem sandbox. Only grant terminal access to trusted users and avoid elevated agents.
+- Temporary export storage is capped per relay agent (64 artifacts / 16 MiB); expired data is reclaimed before rejecting new exports. Auth housekeeping reclaims expired records without shortening session lifetimes.
 - Access is scope-based: read, write, terminal, process, desktop read, and desktop control can be granted separately.
 - Desktop access is disabled by default.
 - Stored credentials are hashed server-side where applicable.

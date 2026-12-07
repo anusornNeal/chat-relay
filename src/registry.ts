@@ -260,17 +260,30 @@ const SECURITY_MUTATION_PATHS = new Set([
   "/session/logout-agent",
 ]);
 
+const CLEANUP_SCHEDULE_PATHS = new Set([
+  "/device/start", "/device/approve", "/device/exchange", "/oauth/client/register",
+  "/oauth/password", "/oauth/google-state/create", "/oauth/code/create", "/oauth/code/exchange",
+  "/oauth/refresh/exchange", "/admin-session/create", "/admin-session/create-for-user",
+]);
+
 export class Registry extends DurableObject {
+  private cleanupAlarmAt: number | null = null;
   private stateCache?: { expiresAt: number; data: any };
   private securityRevisionCache: number | null = null;
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
-    const body = request.method === "GET" ? null : await request.json().catch(() => null);
+    const body = request.method === "GET" ? null : await request.json<any>().catch(() => null);
     if (request.method !== "GET" && STATE_MUTATION_PATHS.has(path)) this.stateCache = undefined;
     if (request.method !== "GET" && SECURITY_MUTATION_PATHS.has(path)) await this.bumpSecurityRevision();
 
+    const response = await this.dispatch(path, body, request.method);
+    if (request.method !== "GET" && body && CLEANUP_SCHEDULE_PATHS.has(path)) await this.ensureCleanupAlarm().catch(() => { /* Keep completed auth mutations successful; retry scheduling on the next auth call. */ });
+    return response;
+  }
+
+  private async dispatch(path: string, body: any, method: string): Promise<Response> {
     switch (path) {
       case "/bootstrap": return this.bootstrap(body);
       case "/users/create": return this.createUser(body);
@@ -312,7 +325,7 @@ export class Registry extends DurableObject {
       case "/sessions/list": return this.listSessions(body);
       case "/sessions/revoke-user": return this.revokeUserSessions(body);
       case "/session/logout-agent": return this.logoutAgent(body);
-      case "/security/revision": return request.method === "GET" ? this.securityRevision() : json({ error: "method_not_allowed" }, 405);
+      case "/security/revision": return method === "GET" ? this.securityRevision() : json({ error: "method_not_allowed" }, 405);
       case "/auth/user": return this.authUser(body);
       case "/auth/agent": return this.authAgent(body);
       case "/agent-access": return this.agentAccess(body);
@@ -397,7 +410,7 @@ export class Registry extends DurableObject {
 
     await this.ctx.storage.put({
       [key.user(user.id)]: user,
-      [key.userToken(user.tokenHash)]: user.id,
+      [key.userToken(String(body.userTokenHash))]: user.id,
       [key.agent(agent.id)]: agent,
       [key.agentToken(agent.tokenHash)]: agent.id,
       [key.grant(user.id, agent.id)]: grant,
@@ -428,7 +441,7 @@ export class Registry extends DurableObject {
     };
     await this.ctx.storage.put({
       [key.user(id)]: user,
-      [key.userToken(user.tokenHash)]: id,
+      [key.userToken(String(body.tokenHash))]: id,
     });
     return json({ ok: true, user: { id: user.id, name: user.name, enabled: user.enabled } }, 201);
   }
@@ -479,7 +492,7 @@ export class Registry extends DurableObject {
     if (!user || !agent) return json({ error: "principal_not_found" }, 404);
 
     const allowed = new Set(["*", "read", "write", "terminal", "process", "desktop_read", "desktop_control", "admin"]);
-    const scopes = [...new Set(body.scopes.map(String))].filter((scope) => allowed.has(scope));
+    const scopes = [...new Set<string>(body.scopes.map(String))].filter((scope) => allowed.has(scope));
     if (scopes.length === 0) return json({ error: "scopes_required" }, 400);
 
     const grant: GrantRecord = {
@@ -693,52 +706,87 @@ export class Registry extends DurableObject {
     return true;
   }
 
+  // Schedule housekeeping only for auth operations that can create expiring
+  // records; normal MCP calls and authorization reads never touch the alarm.
+  private async ensureCleanupAlarm() {
+    const next = Date.now() + 24 * 60 * 60 * 1000;
+    if (this.cleanupAlarmAt !== null && this.cleanupAlarmAt <= next && this.cleanupAlarmAt > Date.now()) return;
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing === null || existing > next) {
+      await this.ctx.storage.setAlarm(next);
+      this.cleanupAlarmAt = next;
+    } else this.cleanupAlarmAt = existing;
+  }
+
+  async alarm(): Promise<void> {
+    this.cleanupAlarmAt = null;
+    await this.cleanupExpiredAuthArtifacts();
+  }
+
   private async cleanupExpiredAuthArtifacts(limitValue: unknown = 250) {
     const maxDeletes = Math.min(1000, Math.max(1, Math.floor(Number(limitValue) || 250)));
     const now = Date.now();
     const sources = [
-      { prefix: "device:", device: true },
-      { prefix: "us:", device: false },
-      { prefix: "admin-session:", device: false },
-      { prefix: "oauth-consent:", device: false },
-      { prefix: "oauth-code:", device: false },
-      { prefix: "oauth-access:", device: false },
-      { prefix: "oauth-refresh:", device: false },
-      { prefix: "oauth-refresh-replay:", device: false },
-      { prefix: "google-oauth-state:", device: false },
+      { prefix: "device:", device: true, rateMs: 0 },
+      ...["us:", "admin-session:", "oauth-consent:", "oauth-code:", "oauth-access:",
+        "oauth-refresh:", "oauth-refresh-replay:", "google-oauth-state:"].map(prefix => ({prefix, device:false, rateMs:0})),
+      { prefix:"login-attempt:", device:false, rateMs:LOGIN_WINDOW_MS },
+      { prefix:"device-start-rate:", device:false, rateMs:DEVICE_START_WINDOW_MS },
+      { prefix:"device-approve-rate:", device:false, rateMs:DEVICE_APPROVE_WINDOW_MS },
+      { prefix:"oauth-register-rate:", device:false, rateMs:OAUTH_REGISTER_WINDOW_MS },
     ];
-    let scanned = 0;
-    let deletedRecords = 0;
-    let deletedKeys = 0;
-
-    for (const source of sources) {
-      if (deletedRecords >= maxDeletes) break;
-      const records = await this.ctx.storage.list<any>({
-        prefix: source.prefix,
-        limit: 1000,
-      });
-      for (const [storageKey, record] of records) {
-        scanned++;
-        if (!record?.expiresAt || Date.parse(String(record.expiresAt)) > now) continue;
-        const keys = [storageKey];
-        if (source.device && record.userCode) keys.push(key.deviceUserCode(String(record.userCode)));
-        await this.ctx.storage.delete(keys);
-        deletedRecords++;
-        deletedKeys += keys.length;
-        if (deletedRecords >= maxDeletes) break;
+    const cursorKey = "ops:cleanup:cursor:v1";
+    const outcome = await this.ctx.storage.transaction(async txn => {
+      // Continue after the last inspected key, including live rows. This
+      // prevents the first page of active sessions starving later expired ones.
+      const cursor = await txn.get<{index:number; after?:string; nextExpiry:number|null}>(cursorKey);
+      let index = cursor?.index ?? 0;
+      let after = cursor?.after;
+      let nextExpiry = cursor?.nextExpiry ?? null;
+      let scanned = 0, deletedRecords = 0;
+      const keys: string[] = [];
+      const maxScan = 512;
+      while (index < sources.length && scanned < maxScan && deletedRecords < maxDeletes) {
+        const source = sources[index];
+        const limit = Math.min(128, maxScan - scanned);
+        const records = await txn.list<any>({prefix:source.prefix, limit, ...(after ? {startAfter:after} : {})});
+        let processed = 0;
+        for (const [storageKey, record] of records) {
+          if (deletedRecords >= maxDeletes) break;
+          scanned++; processed++; after = storageKey;
+          const windowEnd = source.rateMs ? Date.parse(String(record?.windowStartedAt)) + source.rateMs : NaN;
+          const blocked = source.rateMs && record?.blockedUntil ? Date.parse(String(record.blockedUntil)) : NaN;
+          const expiry = source.rateMs
+            ? (Number.isFinite(blocked) ? Math.max(windowEnd, blocked) : windowEnd)
+            : Date.parse(String(record?.expiresAt ?? ""));
+          if (!Number.isFinite(expiry)) continue; // never remove non-expiring/unknown records
+          if (expiry > now) {
+            nextExpiry = nextExpiry === null ? expiry : Math.min(nextExpiry, expiry);
+            continue;
+          }
+          keys.push(storageKey);
+          if (source.device && record.userCode) {
+            const alias = key.deviceUserCode(String(record.userCode));
+            if (await txn.get(alias) === storageKey.slice(source.prefix.length)) keys.push(alias);
+          }
+          deletedRecords++;
+        }
+        if (processed === records.size && records.size < limit) { index++; after = undefined; }
       }
-    }
-
-    const status = {
-      ranAt: new Date().toISOString(),
-      scanned,
-      deletedRecords,
-      deletedKeys,
-      maxDeletes,
-      bounded: true,
-    };
-    await this.ctx.storage.put("ops:cleanup:last", status);
-    return status;
+      const unique = [...new Set(keys)];
+      for (let i = 0; i < unique.length; i += 128) await txn.delete(unique.slice(i, i + 128));
+      const incomplete = index < sources.length;
+      const next = incomplete ? now + 60_000 : nextExpiry === null ? (cursor ? now + 24 * 60 * 60 * 1000 : null) : Math.min(now + 24 * 60 * 60 * 1000, Math.max(now + 60 * 60 * 1000, nextExpiry));
+      if (incomplete) await txn.put(cursorKey, {index, after, nextExpiry});
+      else await txn.delete(cursorKey);
+      if (next === null) await txn.deleteAlarm();
+      else await txn.setAlarm(next);
+      const status = {ranAt:new Date(now).toISOString(), scanned, deletedRecords, deletedKeys:unique.length, maxDeletes, bounded:true, incomplete};
+      await txn.put("ops:cleanup:last", status);
+      return {status, next};
+    });
+    this.cleanupAlarmAt = outcome.next;
+    return outcome.status;
   }
 
   private async startDevice(body: any): Promise<Response> {
@@ -762,8 +810,6 @@ export class Registry extends DurableObject {
     ))) {
       return json({ error: "rate_limited" }, 429);
     }
-    await this.cleanupExpiredAuthArtifacts();
-
     if (await this.ctx.storage.get(key.deviceUserCode(userCode))) {
       return json({ error: "user_code_collision" }, 409);
     }

@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createPresentationModel,normalizeSnapshot,jobLabel} from "../../apps/full-desktop/src/model.mjs";
-import {activityView,connectionView,diffLines,durationLabel,sessionLabel,verificationLabel} from "../../apps/full-desktop/src/format.mjs";
-import {createViewStateStore} from "../../apps/full-desktop/src/view-state.mjs";
-import {fixtureSnapshot} from "../../apps/full-desktop/src/fixture.mjs";
+import {createPresentationModel,normalizeSnapshot,jobLabel} from "../fixtures/legacy-desktop/model.mjs";
+import {activityView,connectionView,diffLines,durationLabel,sessionLabel,verificationLabel} from "../fixtures/legacy-desktop/format.mjs";
+import {createViewStateStore} from "../fixtures/legacy-desktop/view-state.mjs";
+import {fixtureSnapshot} from "../fixtures/legacy-desktop/fixture.mjs";
 
 function raw(scopeId="scope-a"){
   const value=fixtureSnapshot();

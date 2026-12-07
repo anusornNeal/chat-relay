@@ -16,8 +16,9 @@ test("dashboard has one small, self-contained design system", () => {
   assert.doesNotMatch(css, /@import|cdn.jsdelivr.net/);
   assert.equal((css.match(/^\.ledger-table\{/gm) || []).length, 1, "one primary comparison table");
   assert(!css.includes(".learn-detail-more{"), "remove styling for an inert control");
-  assert(Buffer.byteLength(css, "utf8") < 64_000, "prevent uncompressed CSS bloat");
-  assert(gzipSync(css).length < 16_000, "keep CSS transfer lightweight");
+  // Include all three former stylesheet layers in the budget (85,896 bytes / 18,398 gzip before consolidation).
+  assert(Buffer.byteLength(css.replace(/\r\n/g,"\n"), "utf8") <= 85_900, "do not grow the combined CSS");
+  assert(gzipSync(css).length < 18_000, "combined transfer must improve on the prior three assets");
 });
 
 test("navigation and content remain accessible without creating redundant live announcements", () => {

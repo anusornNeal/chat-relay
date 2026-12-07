@@ -320,16 +320,18 @@ export async function finishGoogleLogin(
 }
 
 export function googleLoginSuccessPage(csrfToken: string, sessionCookie: string): Response {
-  const scriptValue = JSON.stringify(csrfToken);
+  const nonce = crypto.randomUUID().replaceAll("-", "");
+  const scriptValue = JSON.stringify(csrfToken).replace(/</g, "\\u003c");
   const headers = new Headers({
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
   });
+  headers.set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-" + nonce + "'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'");
   headers.append("set-cookie", sessionCookie);
   headers.append("set-cookie", clearGoogleStateCookie());
   return new Response(
     '<!doctype html><meta charset="utf-8"><title>Signed in</title>' +
-      "<script>sessionStorage.setItem('chat_relay_csrf'," + scriptValue +
+      "<script nonce=\"" + nonce + "\">sessionStorage.setItem('chat_relay_csrf'," + scriptValue +
       ");location.replace('/dashboard/');</script>" +
       '<p>Signed in. <a href="/dashboard/">Continue</a></p>',
     { status: 200, headers },

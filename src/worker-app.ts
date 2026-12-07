@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/server";
+import { registryCall, usageStub, auditStub, dashboardStub, learningStub, sharedGroupsStub } from "./do-clients";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { handleDeviceAuth } from "./device-auth";
@@ -11,6 +12,7 @@ import { deliverUsageBatch } from "./usage-batch.mjs";
 import { AGENT_PROTOCOL_VERSION } from "./agent-state";
 import { handleStatusRequest } from "./status-route.mjs";
 import { error, hasPayload, readJson } from "./http-utils";
+import { protectBrowserResponse, safeDecodeURIComponent } from "./browser-security";
 import { readRelayResultMetadata } from "./relay-result";
 import type { LearnChange, LearnRecord } from "./learning";
 import { preferredAgentForContext, routingContext } from "./context-routing";
@@ -32,17 +34,7 @@ import { codingPrepareInput } from "./full-feature-routing.mjs";
 
 const SERVICE_VERSION = String(packageMetadata.version || "0.0.0");
 
-function registryStub(env: Env) {
-  return env.REGISTRY.get(env.REGISTRY.idFromName("global"));
-}
 
-async function registryCall(env: Env, path: string, body?: unknown): Promise<Response> {
-  return registryStub(env).fetch(new Request(`https://registry.internal${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  }));
-}
 
 async function registryJson<T = any>(env: Env, path: string, body?: unknown): Promise<{ response: Response; data: T }> {
   const response = await registryCall(env, path, body);
@@ -51,21 +43,7 @@ async function registryJson<T = any>(env: Env, path: string, body?: unknown): Pr
 }
 
 
-function usageStub(env: Env) {
-  return env.USAGE.get(env.USAGE.idFromName("global"));
-}
 
-function dashboardStub(env: Env) {
-  return env.DASHBOARD.get(env.DASHBOARD.idFromName("global"));
-}
-
-function auditStub(env: Env) {
-  return env.AUDIT.get(env.AUDIT.idFromName("global"));
-}
-
-function sharedGroupsStub(env: Env) {
-  return env.LEARNING.get(env.LEARNING.idFromName("shared-learn-groups:v1"));
-}
 async function readApprovedGroupMemories(env: Env, userId: string, projectKey: string) {
   try {
     const response = await sharedGroupsStub(env).fetch(new Request("https://learning.internal/groups/prepare", {
@@ -81,12 +59,10 @@ async function readApprovedGroupMemories(env: Env, userId: string, projectKey: s
   }
 }
 
-function learningStub(env: Env, user: AuthUser) {
-  return env.LEARNING.get(env.LEARNING.idFromName(user.id));
-}
+
 
 async function learningCall(env: Env, user: AuthUser, path: string, body: unknown) {
-  const response = await learningStub(env, user).fetch(new Request(`https://learning.internal${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+  const response = await learningStub(env, user.id).fetch(new Request(`https://learning.internal${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
   return { ok: response.ok, body: await response.text(), statusCode: response.status };
 }
 
@@ -347,7 +323,7 @@ async function recordConnectorAuthFailure(
 }
 
 function connectorAuthorizeTelemetry(
-  request: Request,
+  request: Pick<Request, "url" | "headers">,
   response: Response,
   hasBrowserSession: boolean,
 ): Record<string, unknown> {
@@ -369,7 +345,7 @@ function connectorAuthorizeTelemetry(
 
 async function recordOAuthTokenFailure(
   env: Env,
-  request: Request,
+  request: Pick<Request, "formData">,
   response: Response,
 ): Promise<void> {
   const form = await request.formData().catch(() => null);
@@ -388,15 +364,7 @@ async function recordOAuthTokenFailure(
   });
 }
 
-export async function publishDashboard(env: Env, topics: string[]): Promise<void> {
-  try {
-    await dashboardStub(env).fetch(new Request("https://dashboard.internal/publish", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topics }),
-    }));
-  } catch {}
-}
+export { publishDashboard } from "./do-clients";
 
 type SafeTiming = {
   workerOverheadMs?: number;
@@ -764,7 +732,7 @@ async function flushUsageEvents(env: Env) {
 
   while (usageEventBuffer.length) {
     const events = usageEventBuffer.splice(0, USAGE_BATCH_MAX_EVENTS);
-    const outcome = await deliverUsageBatch(events, (batch, batchId) =>
+    const outcome = await deliverUsageBatch(events, (batch: UsageEvent[], batchId: string) =>
       usageStub(env).fetch(new Request("https://usage.internal/record-batch", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1095,7 +1063,7 @@ async function callAgent(
   scope: Scope | Scope[],
   requestedAgentId: string | undefined,
   payload: unknown,
-) {
+): Promise<{ok:boolean; body:string; agentId?:string; statusCode:number; exitCode?:number|null; errorCode?:string; errorSource?:string; timing?:SafeTiming}> {
   const scopes = Array.isArray(scope) ? scope : [scope];
   const resolved = await resolveAgentForScopes(env, user.id, scopes, requestedAgentId);
   if (!resolved.ok) {
@@ -1381,7 +1349,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   // OpenAI supplies a tool-name hint for tools/call. Only register that tool
   // on this request, avoiding the CPU cost of registering the entire catalog.
   // Each invocation still gets a fresh server and request-scoped user/env.
-  const registerTool = ((name: string, config: any, callback: any) => {
+  const registerTool = ((name: string, config: any, callback: (args: any, extra: any) => any) => {
     if (requestedTool && name !== requestedTool) return;
     // A raw taskSessionId can otherwise be stripped by input-schema validation.
     // Until the live broker is wired, reject before any legacy tool side effect.
@@ -1389,15 +1357,15 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
     if (toolActivityContexts.get(user)?.fullSessionRequested) {
       return server.registerTool(name, config, async () => unavailable());
     }
-    // Also protect in-memory MCP servers and callers without HTTP metadata.
-    // The additive optional field does not make Full available.
+    // Do not advertise a field that cannot be used. Strict input validation
+    // also fences in-memory and non-HTTP callers before Core side effects.
     if (config.inputSchema && Object.hasOwn(config.inputSchema, "agentId")) {
       return server.registerTool(name, {
-        ...config, inputSchema: { ...config.inputSchema, taskSessionId: z.string().min(1).max(128).optional() },
-      }, async (args: any, extra: any) => args?.taskSessionId !== undefined ? unavailable() : callback(args, extra));
+        ...config, inputSchema: z.strictObject(config.inputSchema),
+      }, callback);
     }
     return server.registerTool(name, config, callback);
-  }) as McpServer["registerTool"];
+  });
 
   if (want("full_session")) registerTool(
     "full_session",
@@ -1446,7 +1414,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
   if (want("learn_prepare")) registerTool(
     "learn_prepare",
     {
-      description: LEARN_BASELINE_CONTEXT + " Lazy phase-aware Learn: call at initial context-sensitive work, then again ONLY when the intent materially changes (for example reading a card to implementing code). Specify phase if known; supply loadedMemoryIds from earlier preparedContext.items to return only new memories. Keep previous context and report each usage receipt once; never call on every tool. Fresh accounts work too. Use ordinary Core tools for coding regardless of complexity; Full requires no separate preparation. No extra preparation for tiny edits.",
+      description: LEARN_BASELINE_CONTEXT + " Specify phase and loadedMemoryIds from earlier envelopes; keep earlier context. Fresh accounts work too. Core tools suffice; skip extra preparation for tiny edits.",
       inputSchema: {
         query: z.string().min(1).max(1200),
         codingComplexity: z.enum(["simple", "complex"]).optional(),
@@ -1738,10 +1706,10 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
 
   if (want("stat_path")) register(
     "stat_path",
-    "Get metadata for a file or directory within the agent allowedRoots (see get_config). Do not use terminal commands to bypass denied paths.",
+    "Get metadata within allowedRoots. missingOk=true returns exists:false for missing paths (supported by newer agents); permission errors remain errors.",
     "read",
-    { path: z.string().min(1).max(2048) },
-    ({ path }) => ({ action: "fs.stat", path }),
+    { path: z.string().min(1).max(2048), missingOk: z.boolean().optional() },
+    ({ path, missingOk }) => ({ action: "fs.stat", path, missingOk }),
   );
 
   if (want("list_directory")) register(
@@ -1805,6 +1773,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
         id: z.string().min(1).max(128).optional(),
         op: z.enum(["stat", "read", "list", "search"]),
         path: z.string().min(1).max(2048),
+        missingOk: z.boolean().optional(),
         depth: z.number().int().min(0).max(3).optional(),
         offset: z.number().int().min(0).optional(),
         length: z.number().int().min(1).max(1000).optional(),
@@ -2464,9 +2433,9 @@ export default {
       const parts = path.split("/").filter(Boolean);
       if (parts.length !== 3) return error(404, "not_found");
 
-      const agentId = decodeURIComponent(parts[1]);
+      const agentId = safeDecodeURIComponent(parts[1]);
       const token = parts[2];
-      if (!/^[a-z0-9_-]{1,64}$/.test(agentId) || !/^[a-f0-9]{32}$/.test(token)) {
+      if (agentId === null || !/^[a-z0-9_-]{1,64}$/.test(agentId) || !/^[a-f0-9]{32}$/.test(token)) {
         return error(404, "not_found");
       }
 
@@ -2478,9 +2447,9 @@ export default {
       const parts = path.split("/").filter(Boolean);
       if (parts.length !== 3) return error(404, "not_found");
 
-      const agentId = decodeURIComponent(parts[1]);
+      const agentId = safeDecodeURIComponent(parts[1]);
       const token = parts[2];
-      if (!/^[a-z0-9_-]{1,64}$/.test(agentId) || !/^[a-f0-9]{32}$/.test(token)) {
+      if (agentId === null || !/^[a-z0-9_-]{1,64}$/.test(agentId) || !/^[a-f0-9]{32}$/.test(token)) {
         return error(404, "not_found");
       }
 
@@ -2499,7 +2468,7 @@ export default {
     if (path.startsWith("/dashboard/") && env.ASSETS) {
       const assetPath = path.slice("/dashboard".length) || "/index.html";
       const resolvedPath = assetPath === "/" ? "/" : assetPath;
-      return env.ASSETS.fetch(new Request(url.origin + resolvedPath, request));
+      return protectBrowserResponse(await env.ASSETS.fetch(new Request(url.origin + resolvedPath, request)), request);
     }
 
     if (path === "/health") {
@@ -2572,7 +2541,7 @@ export default {
           oauthResponse.clone(),
         ));
       }
-      return oauthResponse;
+      return protectBrowserResponse(oauthResponse, request);
     }
 
     const authResponse = await handleDeviceAuth(
@@ -2586,7 +2555,7 @@ export default {
           ["/auth/device/token", "/auth/session/revoke", "/auth/logout"].includes(path)) {
         invalidateLocalSecurityCaches();
       }
-      return authResponse;
+      return protectBrowserResponse(authResponse, request);
     }
 
     if (path.startsWith("/admin/")) {
@@ -2597,7 +2566,7 @@ export default {
       if (response.ok && request.method !== "GET" && ADMIN_SECURITY_MUTATION_PATHS.has(path)) {
         invalidateLocalSecurityCaches();
       }
-      return response;
+      return protectBrowserResponse(response, request);
     }
 
     if (path === "/agent") {
@@ -2661,12 +2630,12 @@ export default {
         request,
         expectedProtocolVersion: AGENT_PROTOCOL_VERSION,
         authenticate: () => authenticateUserResult(request, env),
-        resolveAgent: (userId) => resolveAgent(env, userId, "read"),
-        getAgentAccess: (userId, agentId) => registryJson(env, "/agent-access", {
+        resolveAgent: (userId: string) => resolveAgent(env, userId, "read"),
+        getAgentAccess: (userId: string, agentId: string) => registryJson(env, "/agent-access", {
           userId,
           agentId,
         }),
-        getRelayStatus: (agentId) => env.RELAY.get(env.RELAY.idFromName(agentId))
+        getRelayStatus: (agentId: string) => env.RELAY.get(env.RELAY.idFromName(agentId))
           .fetch("https://relay.internal/status"),
         features: { learn: true },
       });

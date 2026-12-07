@@ -17,7 +17,11 @@ const { Registry, hashToken, handleDeviceAuth, handleAdmin, handleOAuth } = awai
 );
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 const records = new Map();
+let alarmAt = null;
 const storage = {
+  async getAlarm() { return alarmAt; },
+  async setAlarm(value) { alarmAt = Number(value); },
+  async deleteAlarm() { alarmAt = null; },
   async transaction(callback) { return callback(storage); },
   async get(key) { return structuredClone(records.get(key)); },
   async put(key, value) {
@@ -122,11 +126,14 @@ try {
   const wrongState = new URL(callback.url); wrongState.searchParams.set("state", "forged");
   const before = providerRequests;
   assert.equal((await handleAdmin(new Request(wrongState, { headers: callback.headers }), env)).status, 400);
-  // The callback no longer depends on a browser cookie; the one-time server state is authoritative.
+  // Both browser binding and one-time server state are required; a bad callback must not consume the valid state.
+  assert.equal((await handleAdmin(new Request(callback.url), env)).status, 400);
   assert.equal(providerRequests, before);
   const approved = await handleAdmin(callback, env);
   assert.equal(approved.status, 200); assert.match(approved.headers.get("set-cookie"), /Max-Age=0/);
-  assert.equal((await handleAdmin(callback, env)).status, 409); // Signed callback cannot approve twice.
+  const afterApproval = providerRequests;
+  assert.equal((await handleAdmin(callback, env)).status, 400); // Consumed state cannot approve twice.
+  assert.equal(providerRequests, afterApproval);
   const exchangeRevision = await securityRevision();
   const granted = await exchange(first.deviceCode); assert.equal(granted.status, 200);
   assert.equal(await securityRevision(), exchangeRevision + 1); // Successful exchange changes agent/session access.
@@ -146,7 +153,7 @@ try {
     code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
     resource: base + "/mcp", scope: "mcp offline_access", state: "client-state" };
   const connectorStart = await handleOAuth(request("/authorize/google/start?" + new URLSearchParams(params)), registryCall, env);
-  const connector = await handleAdmin(callbackFrom(connectorStart, "alice", {}, null, false), env);
+  const connector = await handleAdmin(callbackFrom(connectorStart, "alice", {}, null, true), env);
   assert.equal(connector.status, 302);
   const authCode = new URL(connector.headers.get("location")).searchParams.get("code");
   const codeRecord = await storage.get("oauth-code:" + await hashToken(authCode));
@@ -193,7 +200,7 @@ try {
   await registryCall("/users/set-enabled", { userId: credentials.user.id, enabled: true });
   const deletedUser = await storage.get("user:" + credentials.user.id); deletedUser.deletedAt = new Date().toISOString();
   await storage.put("user:" + credentials.user.id, deletedUser);
-  assert.equal((await handleAdmin(disabledCallback, env)).status, 403);
+  assert.equal((await handleAdmin(callbackFrom(await approvalStart(disabled.userCode)), env)).status, 403);
   assert.equal((await registryCall("/device/approve", { userCode: disabled.userCode, userId: credentials.user.id })).status, 403);
   delete deletedUser.deletedAt; await storage.put("user:" + credentials.user.id, deletedUser);
   await registryCall("/users/create", { id: "legacy", name: "Legacy", tokenHash: "legacy-token" });

@@ -45,6 +45,20 @@ test("isolated DNS, network reset and heartbeat failures classify without payloa
   assert.equal(classifySocketDisconnect(1006, "socket_closed", null), "abnormal_transport");
 });
 
+test("repeated DNS failures use a longer cap but healthy reconnection restores the normal policy", () => {
+  const state = new AgentConnectionState();
+  for (let i=0;i<12;i++) {
+    state.markConnecting(i*1000);
+    state.markSocketError("ENOTFOUND");
+    const delay=state.disconnectDelay(1006,"socket_closed",{now:i*1000+100,random:()=>0.5});
+    state.scheduleReconnect(delay,i*1000+100);
+  }
+  assert.equal(state.nextReconnectDelayMs,120000);
+  state.markConnected(20000);
+  state.markDisconnected(1006,"socket_closed",21000);
+  assert.equal(state.nextDelay(()=>0.5),2000);
+});
+
 test("randomized jitter remains bounded at every reconnect attempt", () => {
   for (let attempt = 1; attempt <= 1000; attempt++) {
     for (const value of [0, 0.5, 1]) {
@@ -64,9 +78,13 @@ test("in-flight failures explicitly forbid automatic retries of unknown side eff
     const at = source.indexOf('"' + code + '"');
     assert.ok(at >= 0, "missing error: " + code);
     const snippet = source.slice(at, at + 160);
-    if (code !== "agent_disconnected") {
+    if (code !== "agent_disconnected" && code !== "agent_response_too_large") {
       assert.ok(snippet.includes('executionStatus: "unknown"'), code + " must preserve uncertain execution");
       assert.ok(snippet.includes("retrySafe: false"), code + " must forbid blind retry");
+    }
+    if (code === "agent_response_too_large") {
+      assert.match(source,/failPending\(502, "agent_response_too_large"\)/);
+      assert.match(source,/matched\.resolve\(error\(502, "agent_response_too_large", \{maxBytes: matched\.maxResponseBytes, executionStatus: "unknown", retrySafe: false\}/);
     }
   }
   assert.ok(source.includes('pending.resolve(error(status, code, { executionStatus: "unknown", retrySafe: false }))'));

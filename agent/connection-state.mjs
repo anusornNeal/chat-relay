@@ -144,7 +144,8 @@ export class AgentConnectionState {
   }
 
   scheduleReconnect(delayMs, now = Date.now()) {
-    const delay = boundedInteger(delayMs, this.baseReconnectMs, 100, this.maxReconnectMs);
+    const maxMs = this.lastDisconnectCategory === "dns" ? Math.max(120_000, this.maxReconnectMs) : this.maxReconnectMs;
+    const delay = boundedInteger(delayMs, this.baseReconnectMs, 100, maxMs);
     this.nextReconnectDelayMs = delay;
     this.nextReconnectAt = isoTime(Number(now) + delay);
   }
@@ -152,7 +153,7 @@ export class AgentConnectionState {
   nextDelay(random = Math.random) {
     return computeReconnectDelay(this.reconnectAttempt, {
       baseMs: this.baseReconnectMs,
-      maxMs: this.maxReconnectMs,
+      maxMs: this.lastDisconnectCategory === "dns" ? Math.max(120_000, this.maxReconnectMs) : this.maxReconnectMs,
       random,
     });
   }

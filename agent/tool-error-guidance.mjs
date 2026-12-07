@@ -28,6 +28,14 @@ export function toolErrorGuidance(action, message, input = {}) {
       suggestedAction: "Check allowedRoots and use paths within them. Access elsewhere requires an authorized root configuration change; do not bypass using terminal commands.",
     };
   }
+  if (action === "full.invoke" && code.startsWith("full_workspace_")) {
+    return {
+      errorCode: code, retryable: false,
+      reason: "The requested workspace does not satisfy the current binding or ownership contract.",
+      suggestedTool: "full_session",
+      suggestedAction: "Inspect the bound session and actual checkout path, branch and HEAD. Correct the intended binding explicitly; do not retry against a different workspace or bypass ownership checks.",
+    };
+  }
   if (code === "replacement_count_mismatch") {
     return {
       errorCode: code,

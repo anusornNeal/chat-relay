@@ -5,7 +5,8 @@ import { Registry } from "./registry";
 import { Usage } from "./usage";
 import { Learning } from "./learning";
 import { AGENT_PROTOCOL_VERSION, agentConnectionGeneration, agentLiveness, appendAgentConnectionEvent, emptyAgentDiagnostics, isAuthoritativeAgentSocket, nextAgentConnectionGeneration, normalizeAgentHealth, normalizeAgentHello, normalizeAgentLifecycle, normalizeAgentText, readAgentAttachment, recordAgentProcessEpoch, revokeAgentSocket, selectLatestAgentSocket, writeAgentAttachment, type AgentConnectionEventType, type AgentDiagnostics, type AgentSocketAttachment } from "./agent-state";
-import workerApp, { publishDashboard } from "./worker-app";
+import workerApp from "./worker-app";
+import { publishDashboard } from "./do-clients";
 import { MAX_BYTES, error, hasPayload } from "./http-utils";
 import { monitorAccountId, monitorActivityId, normalizeLearnMonitorMetadata } from "../packages/full-contracts/monitor-metadata.mjs";
 import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
@@ -30,6 +31,9 @@ const MAX_NATIVE_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_NATIVE_SCREENSHOT_RESPONSE_BYTES = 3 * 1024 * 1024;
 const TEMP_ARTIFACT_TABLE = "relay_temp_artifact_v3";
 const TEMP_ARTIFACT_SQL_CHUNK_BYTES = 1_850_000;
+const TEMP_ARTIFACT_MAX_STORED_BYTES = 16 * 1024 * 1024;
+const TEMP_ARTIFACT_MAX_STORED_COUNT = 64;
+const LEGACY_TEMP_SWEEP_KEY = "migration:temp-artifact-v3-complete";
 const TEMP_ARTIFACT_MIME_TYPES = new Set([
   "text/plain; charset=utf-8",
   "text/markdown; charset=utf-8",
@@ -61,6 +65,7 @@ export class Relay extends DurableObject {
   private readonly pending = new Map<string, Pending>();
   private readonly relayEnv: Env;
   private diagnosticsWrites: Promise<void> = Promise.resolve();
+  private legacyTempSweepComplete = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -294,6 +299,24 @@ export class Relay extends DurableObject {
       return error(413, screenshotOnly ? "screenshot_too_large" : "artifact_too_large", { maxBytes: maxArtifactBytes });
     }
 
+    // Admission is synchronous with the insert: concurrent requests cannot
+    // both reserve the same space. Only artifact creation pays this cost.
+    const capacity = () => this.ctx.storage.sql.exec<{count: number; bytes: number}>(
+      `SELECT COUNT(DISTINCT token) AS count, COALESCE(SUM(length(data)), 0) AS bytes FROM ${TEMP_ARTIFACT_TABLE}`
+    ).toArray()[0];
+    let usage = capacity();
+    if (usage.count >= TEMP_ARTIFACT_MAX_STORED_COUNT ||
+        usage.bytes + bytes.byteLength > TEMP_ARTIFACT_MAX_STORED_BYTES) {
+      this.ctx.storage.sql.exec(`DELETE FROM ${TEMP_ARTIFACT_TABLE} WHERE expires_at <= ?`, Date.now());
+      usage = capacity();
+      if (usage.count >= TEMP_ARTIFACT_MAX_STORED_COUNT ||
+          usage.bytes + bytes.byteLength > TEMP_ARTIFACT_MAX_STORED_BYTES) {
+        return error(429, "temp_artifact_capacity", {
+          maxCount: TEMP_ARTIFACT_MAX_STORED_COUNT, maxBytes: TEMP_ARTIFACT_MAX_STORED_BYTES,
+        });
+      }
+    }
+
     const requestedTtl = Number(body?.ttlSeconds);
     const ttlSeconds = screenshotOnly
       ? TEMP_ARTIFACT_DEFAULT_TTL_SECONDS
@@ -397,7 +420,7 @@ export class Relay extends DurableObject {
       return error(410, "expired");
     }
 
-    let bytes: Uint8Array;
+    let bytes: Uint8Array<ArrayBuffer>;
     try {
       if (artifact.chunked === true && prefix === "temp-shot:" && Number.isInteger(artifact.chunkCount)) {
         const chunkKeys = Array.from({ length: artifact.chunkCount }, (_, index) => `temp-shot-chunk:${token}:${index}`);
@@ -437,13 +460,14 @@ export class Relay extends DurableObject {
       `DELETE FROM ${TEMP_ARTIFACT_TABLE} WHERE expires_at <= ?`,
       now,
     );
-    const sqlNext = this.ctx.storage.sql.exec<{ expires_at: number | null }>(
-      `SELECT MIN(expires_at) AS expires_at FROM ${TEMP_ARTIFACT_TABLE}`,
-    ).toArray()[0]?.expires_at;
-    let nextExpiry = sqlNext === null || sqlNext === undefined ? null : Number(sqlNext);
+    let nextExpiry: number | null = null;
 
-    // Clean up legacy KV artifacts during rolling upgrades. New artifacts never
-    // enter these prefixes.
+    // Finish the legacy migration once, rather than listing empty KV prefixes
+    // on every SQL artifact expiration. New code never writes those prefixes.
+    if (!this.legacyTempSweepComplete) {
+      this.legacyTempSweepComplete = (await this.ctx.storage.get<boolean>(LEGACY_TEMP_SWEEP_KEY)) === true;
+    }
+    if (!this.legacyTempSweepComplete) {
     const [shots, artifacts] = await Promise.all([
       this.ctx.storage.list<any>({ prefix: "temp-shot:" }),
       this.ctx.storage.list<any>({ prefix: "temp-artifact:" }),
@@ -464,6 +488,20 @@ export class Relay extends DurableObject {
       }
     }
 
+    // A later alarm is still needed while any legacy artifact remains.
+    const liveLegacy = [...shots.values(), ...artifacts.values()].some(artifact =>
+      typeof artifact?.expiresAt === "number" && artifact.expiresAt > now);
+    if (!liveLegacy) {
+      await this.ctx.storage.put(LEGACY_TEMP_SWEEP_KEY, true);
+      this.legacyTempSweepComplete = true;
+    }
+    }
+
+    // Re-read SQL expiry after the awaited legacy sweep, which may overlap a new export.
+    const sqlNext = this.ctx.storage.sql.exec<{ expires_at: number | null }>(
+      `SELECT MIN(expires_at) AS expires_at FROM ${TEMP_ARTIFACT_TABLE}`,
+    ).toArray()[0]?.expires_at;
+    if (sqlNext !== null && sqlNext !== undefined) nextExpiry = nextExpiry === null ? Number(sqlNext) : Math.min(nextExpiry, Number(sqlNext));
     if (nextExpiry === null) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(nextExpiry);
   }
@@ -528,22 +566,30 @@ export class Relay extends DurableObject {
   private handleMessage(socket: WebSocket, data: string | ArrayBuffer): void {
     if (!isAuthoritativeAgentSocket(socket, this.resolveAgent()) || typeof data !== "string") return;
 
-    const requestIdHint = data.slice(0, 256).match(/"requestId"\s*:\s*"([^"]+)"/)?.[1];
-    const pendingHint = requestIdHint ? this.pending.get(requestIdHint) : undefined;
-    const maxResponseBytes = pendingHint?.maxResponseBytes ?? MAX_BYTES;
-    const responseBytes = data.length * 3 <= maxResponseBytes
-      ? data.length
-      : TEXT_ENCODER.encode(data).byteLength;
-    if (responseBytes > maxResponseBytes) {
-      if (!requestIdHint || !pendingHint) return;
-      clearTimeout(pendingHint.timeout);
-      this.pending.delete(requestIdHint);
-      pendingHint.resolve(error(502, "agent_response_too_large", { maxBytes: maxResponseBytes, executionStatus: "unknown", retrySafe: false }));
+    // Bound parsing by the largest negotiated response, not the order of JSON keys.
+    // The request-specific limit is enforced using the parsed top-level ID.
+    if (data.length > MAX_NATIVE_SCREENSHOT_RESPONSE_BYTES) {
+      this.failPending(502, "agent_response_too_large");
+      try { socket.close(1009, "response_too_large"); } catch {}
       return;
     }
-
+    const responseBytes = data.length * 3 <= MAX_BYTES ? data.length : TEXT_ENCODER.encode(data).byteLength;
+    if (responseBytes > MAX_NATIVE_SCREENSHOT_RESPONSE_BYTES) {
+      this.failPending(502, "agent_response_too_large");
+      try { socket.close(1009, "response_too_large"); } catch {}
+      return;
+    }
     let message: unknown;
     try { message = JSON.parse(data); } catch { return; }
+    const id = typeof message === "object" && message !== null ? (message as any).requestId : null;
+    const matched = typeof id === "string" ? this.pending.get(id) : undefined;
+    if (responseBytes > (matched?.maxResponseBytes ?? MAX_BYTES)) {
+      if (!matched) return;
+      clearTimeout(matched.timeout);
+      this.pending.delete(id);
+      matched.resolve(error(502, "agent_response_too_large", {maxBytes: matched.maxResponseBytes, executionStatus: "unknown", retrySafe: false}));
+      return;
+    }
     const control = typeof message === "object" && message !== null
       ? String((message as any).control ?? "")
       : "";
@@ -612,7 +658,7 @@ export class Relay extends DurableObject {
     }
     if (!hasPayload(message) || typeof (message as { requestId?: unknown }).requestId !== "string") return;
 
-    const requestId = (message as { requestId: string }).requestId;
+    const requestId = id as string;
     const pending = this.pending.get(requestId);
     if (!pending) return;
 
@@ -661,7 +707,7 @@ export class Relay extends DurableObject {
   }
 
   private async relay(request: Request): Promise<Response> {
-    const body: unknown = await request.json();
+    const body: unknown = await request.json().catch(() => null);
     if (!hasPayload(body)) return error(400, "payload_required");
     const currentAgent = this.resolveAgent();
     if (!currentAgent) return error(503, "agent_offline");

@@ -56,7 +56,8 @@ export class DashboardHub extends DurableObject {
     }
 
     if (url.pathname === "/publish" && request.method === "POST") {
-      const body = await request.json<DashboardPublishEvent>().catch(() => ({}));
+      const body = await request.json<DashboardPublishEvent>().catch(() => null);
+      if (!body) return Response.json({error:"invalid_json"}, {status:400});
       const topics = normalizeTopics(body.topics);
       if (!topics.length) return Response.json({ ok: true, delivered: 0 });
 

@@ -16,7 +16,7 @@ Baseline: REL-61 commit `214db528aaf6c585bf034e6114d03920c1d7113c`. Candidate me
 | Symbol lookup | Compute folded matching/ranking once per lookup instead of repeatedly inside comparison; preserve ordering and pagination. Temporary match/rank data remains proportional to matching symbols. |
 | Intelligence context | Add criterion-linked declaration/file anchors, bounded lexical control/fallback snippets, literal import specifiers, and honest anchor/provenance metadata. Recompute delivered anchors after trimming and count metadata in the exact byte budget. Default/expanded/raw access remains available without model-tier gates. |
 
-Implementation references: `apps/full-desktop/src/{App.svelte,format.mjs,view-state.mjs}`, `agent/terminal-manager.mjs`, `agent/windows-desktop-runner.mjs`, and `packages/full-runtime/src/{session/store.mjs,intelligence/graph/index.mjs,context/task-focus.mjs,context/index.mjs}`. Replay behavior and compatibility boundaries are detailed in `docs/full/terminal-retention.md`.
+Historical implementation references (original checkout in Git history): `apps/full-desktop/src/{App.svelte,format.mjs,view-state.mjs}`, `agent/terminal-manager.mjs`, `agent/windows-desktop-runner.mjs`, and `packages/full-runtime/src/{session/store.mjs,intelligence/graph/index.mjs,context/task-focus.mjs,context/index.mjs}`. Replay behavior and compatibility boundaries are detailed in `docs/full/terminal-retention.md`.
 
 ## Closed verification
 

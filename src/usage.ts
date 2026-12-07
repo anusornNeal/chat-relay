@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { DashboardTopic } from "./dashboard-hub";
+import { publishDashboard } from "./do-clients";
 import { UsageAggregates } from "./usage-aggregates";
 import { DailyOptionalBudget } from "./usage-budget.mjs";
 import { UsageBatchReceipts } from "./usage-batch-receipts.mjs";
@@ -9,20 +9,7 @@ type UsageEnv = {
   USAGE_DASHBOARD_PUBLISH_DAILY_BUDGET?: string;
 };
 
-async function publishDashboard(
-  env: UsageEnv,
-  topics: DashboardTopic[],
-  userId?: string,
-) {
-  try {
-    const stub = env.DASHBOARD.get(env.DASHBOARD.idFromName("global"));
-    await stub.fetch(new Request("https://dashboard.internal/publish", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topics, ...(userId ? { userId } : {}) }),
-    }));
-  } catch {}
-}
+
 
 export type UsageEvent = {
   userId: string;

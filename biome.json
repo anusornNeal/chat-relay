@@ -1,0 +1,20 @@
+{
+  "files": {
+    "includes": [
+      "src/browser-security.ts",
+      "src/do-clients.ts"
+    ]
+  },
+  "formatter": {
+    "enabled": false
+  },
+  "assist": {
+    "enabled": false
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended"
+    }
+  }
+}

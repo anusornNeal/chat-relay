@@ -3,13 +3,15 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - 'apps/full-desktop/**'
+      - 'apps/full-desktop-native/**'
       - 'packages/full-*/**'
       - 'cli/mod-*.mjs'
       - 'cli/full-*.mjs'
       - 'cli/remote.mjs'
       - 'agent/**'
-      - 'src/worker-app.ts'
+      - 'src/**'
+      - 'tsconfig.json'
+      - 'biome.json'
       - 'package*.json'
       - 'scripts/full-packaging/**'
       - 'test/full-*/**'
@@ -19,63 +21,40 @@ permissions:
   contents: read
 jobs:
   candidate:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: windows-latest, platform: win32, arch: x64}
-          - {os: windows-11-arm, platform: win32, arch: arm64}
-          - {os: macos-15-intel, platform: darwin, arch: x64}
-          - {os: macos-15, platform: darwin, arch: arm64}
-          - {os: ubuntu-24.04, platform: linux, arch: x64}
-          - {os: ubuntu-24.04-arm, platform: linux, arch: arm64}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SLINT_STYLE: fluent
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.1'
-      - name: Verify native target (no cross-arch claim)
-        env:
-          EXPECTED_PLATFORM: ${{ matrix.platform }}
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: node -e "if(process.platform!==process.env.EXPECTED_PLATFORM||process.arch!==process.env.EXPECTED_ARCH)process.exit(1)"
-      - name: Linux system prerequisites
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev xvfb
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install pinned frontend
-        working-directory: apps/full-desktop
-        run: npm ci --no-audit --no-fund
-      - name: Frontend build
-        working-directory: apps/full-desktop
-        run: npm run build
-      - name: Build native executable
-        run: cargo build --locked --release --manifest-path apps/full-desktop/src-tauri/Cargo.toml
-      - name: Windows terminal Unicode regression
-        if: runner.os == 'Windows'
-        run: node --test --test-concurrency=1 test/windows-unicode-transport.test.mjs
-      - name: Candidate artifact smoke
+      - run: npm ci --no-audit --no-fund
+      - name: Verify official Windows x64 target
+        run: node -e "if(process.platform!=='win32'||process.arch!=='x64')process.exit(1)"
+      - name: Full regression with real Windows path alias
+        run: node scripts/full-packaging/windows-path-smoke.mjs
+      - name: Build and test Slint
+        run: |
+          cargo build --locked --release --manifest-path apps/full-desktop-native/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release --manifest-path apps/full-desktop-native/Cargo.toml
+          exit $LASTEXITCODE
+      - name: Windows terminal and packaging contracts
+        run: node --test --test-concurrency=1 test/windows-unicode-transport.test.mjs test/full-integration/windows-powershell-exit.test.mjs test/full-distribution/*.test.mjs test/full-packaging/*.test.mjs
+      - name: Build official-format candidate archives
         shell: bash
         run: |
-          binary=apps/full-desktop/src-tauri/target/release/chat-relay-full-desktop
-          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
-          node --test test/full-packaging/*.test.mjs test/full-distribution/*.test.mjs test/full-resources/native-job.test.mjs test/full-resources/linux-native-job.test.mjs test/full-resources/native-outcome.test.mjs test/full-integration/windows-powershell-exit.test.mjs test/full-integration/linux-native-broker.test.mjs
+          set -euo pipefail
           node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode headless
-          node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode gui --binary "$binary"
+          node scripts/full-packaging/pack.mjs --output full-candidates --version 0.0.0-candidate.1 --mode gui --binary apps/full-desktop-native/target/release/chat-relay-full-desktop.exe --guiRenderer slint-skia-software
           for dir in full-candidates/*; do node scripts/full-packaging/smoke.mjs "$dir"; done
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a node scripts/full-packaging/native-smoke.mjs "$binary"
-          else
-            node scripts/full-packaging/native-smoke.mjs "$binary"
-          fi
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            node scripts/full-packaging/native-state-smoke.mjs "$binary" --output full-candidates/native-state-smoke.json
-          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: unsigned-full-${{ matrix.platform }}-${{ matrix.arch }}
+          name: unsigned-full-win32-x64
           path: full-candidates/
           if-no-files-found: error
   remote-headless:

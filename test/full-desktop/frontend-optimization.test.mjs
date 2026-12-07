@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {activityRows,filterActivityRows} from "../../apps/full-desktop/src/format.mjs";
-import {createViewStateStore} from "../../apps/full-desktop/src/view-state.mjs";
+import {activityRows,filterActivityRows} from "../fixtures/legacy-desktop/format.mjs";
+import {createViewStateStore} from "../fixtures/legacy-desktop/view-state.mjs";
 
 test("cached time labels preserve locale, midnight and live timezone changes in an isolated process",()=>{
-  const moduleUrl=new URL("../../apps/full-desktop/src/format.mjs",import.meta.url).href;
+  const moduleUrl=new URL("../fixtures/legacy-desktop/format.mjs",import.meta.url).href;
   const source=`
     import assert from "node:assert/strict";
     import {timeLabel,resetTimeFormatter} from ${JSON.stringify(moduleUrl)};

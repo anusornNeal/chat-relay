@@ -2,7 +2,7 @@
 
 ## REL-61 presentation revision
 
-REL-61 replaces the Windows native-controls renderer with the approved Tauri 2/Svelte 5 workspace UI. X disposes the window/WebView while the native tray and existing Core/host/jobs remain. Reopen creates a fresh authorized view and restores only scoped metadata. The new acceptance measures actual visible versus tray resource use, repeated reopen and sustained-stream behavior; it has no agreed absolute memory cap. See [the current companion contract](../../apps/full-desktop/README.md). The REL-44/REL-60 evidence below belongs to the earlier candidates and cannot establish the redesigned renderer's performance or lifecycle.
+The current official Windows x64 companion uses Slint and session-free monitoring. See [the current companion contract](../../apps/full-desktop-native/README.md). The REL-61 Tauri/Svelte and REL-44/REL-60 evidence below is historical, not acceptance evidence for Slint. Retired source is available in Git history.
 
 ## Historical REL-44 decision — 30 November 2026
 

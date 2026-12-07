@@ -1,5 +1,7 @@
 import { hashToken, newToken, normalizeAgentId } from "./registry";
+import { registryStub, registryCall, usageStub, auditStub, dashboardStub, learningStub, sharedGroupsStub as sharedGroupStub, publishDashboard } from "./do-clients";
 import { secureEqual } from "./auth-crypto";
+import { safeDecodeURIComponent } from "./browser-security";
 import { clearGoogleStateCookie, finishGoogleLogin, googleLoginSuccessPage, startGoogleLogin } from "./google-auth";
 import { completeGoogleConnectorAuthorization } from "./oauth";
 import { completeGoogleDeviceAuthorization } from "./device-auth";
@@ -66,7 +68,7 @@ function readCookie(request: Request, name: string) {
   const raw = request.headers.get("cookie") || "";
   for (const part of raw.split(";")) {
     const [key, ...value] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(value.join("="));
+    if (key === name) return safeDecodeURIComponent(value.join("=")) ?? "";
   }
   return "";
 }
@@ -105,37 +107,7 @@ export async function browserSessionUser(request: Request, env: AdminEnv) {
   return auth.data.user as { id: string; authProvider?: string; enabled?: boolean; admin?: boolean };
 }
 
-function registryStub(env: AdminEnv) {
-  return env.REGISTRY.get(env.REGISTRY.idFromName("global"));
-}
 
-async function registryCall(env: AdminEnv, path: string, body?: unknown) {
-  return registryStub(env).fetch(new Request(`https://registry.internal${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  }));
-}
-
-function usageStub(env: AdminEnv) {
-  return env.USAGE.get(env.USAGE.idFromName("global"));
-}
-
-function auditStub(env: AdminEnv) {
-  return env.AUDIT.get(env.AUDIT.idFromName("global"));
-}
-
-function dashboardStub(env: AdminEnv) {
-  return env.DASHBOARD.get(env.DASHBOARD.idFromName("global"));
-}
-
-function learningStub(env: AdminEnv, userId: string) {
-  return env.LEARNING.get(env.LEARNING.idFromName(userId));
-}
-
-function sharedGroupStub(env: AdminEnv) {
-  return env.LEARNING.get(env.LEARNING.idFromName("shared-learn-groups:v1"));
-}
 async function sharedGroupCall(env: AdminEnv, path: string, actorId: string, data: Record<string, unknown> = {}) {
   return sharedGroupStub(env).fetch(new Request("https://learning.internal" + path, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...data, actorId }),
@@ -154,15 +126,7 @@ async function learningCall(env: AdminEnv, userId: string, path: string, body: u
   }));
 }
 
-async function publishDashboard(env: AdminEnv, topics: string[], userId?: string) {
-  try {
-    await dashboardStub(env).fetch(new Request("https://dashboard.internal/publish", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topics, ...(userId ? { userId } : {}) }),
-    }));
-  } catch {}
-}
+
 
 type SafeAuditActor = {
   kind: "operator" | "admin-user" | "user" | "anonymous" | "system";
@@ -903,7 +867,8 @@ export async function handleAdmin(request: Request, env: AdminEnv): Promise<Resp
   }
 
   if (path.startsWith("/admin/api/users/") && request.method === "GET") {
-    const id = decodeURIComponent(path.slice("/admin/api/users/".length));
+    const id = safeDecodeURIComponent(path.slice("/admin/api/users/".length));
+    if (id === null) return error(400, "invalid_path");
     const state = await registryState(env);
     const user = (state.users ?? []).find((item: any) => item.id === id);
     if (!user) return error(404, "user_not_found");
@@ -954,7 +919,8 @@ export async function handleAdmin(request: Request, env: AdminEnv): Promise<Resp
   }
 
   if (path.startsWith("/admin/api/agents/") && request.method === "GET") {
-    const id = decodeURIComponent(path.slice("/admin/api/agents/".length));
+    const id = safeDecodeURIComponent(path.slice("/admin/api/agents/".length));
+    if (id === null) return error(400, "invalid_path");
     const state = await registryState(env);
     const baseAgent = (state.agents ?? []).find((item: any) => item.id === id);
     if (!baseAgent) return error(404, "agent_not_found");

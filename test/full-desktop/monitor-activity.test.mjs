@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {createMonitorActivity,describeFullMonitorActivity} from "../../agent/monitor-activity.mjs";
 import {describeToolActivity} from "../../agent/toolcall-context.mjs";
 import {createDesktopService} from "../../agent/full-desktop-broker.mjs";
-import {normalizeSnapshot} from "../../apps/full-desktop/src/model.mjs";
+import {normalizeSnapshot} from "../fixtures/legacy-desktop/model.mjs";
 test("Learn mutation preview and commit subject are readable and bounded",()=>{
   const monitor=createMonitorActivity();
   const projection=describeToolActivity({action:"terminal.exec",command:"git add -- a.kt; git commit -m 'Fix: show activity details'",cwd:"C:/Users/user/Projects/sample"},["C:/Users/user/Projects"]);

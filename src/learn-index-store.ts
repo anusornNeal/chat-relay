@@ -4,7 +4,7 @@ const SOURCE = "learning_memory_v1";
 const INDEX = "learning_metadata_index_v1";
 const META = "learning_metadata_index_meta_v1";
 const VERSION = 3;
-type Sql = {exec<T = any>(query:string,...args:any[]):{toArray():T[]}};
+type Sql = Pick<SqlStorage, "exec">;
 const required = `CASE WHEN NEW.memory_key='flowly-implementation-workflow'
   OR NEW.memory_key LIKE 'required-%' OR NEW.memory_key LIKE 'required:%'
   OR NEW.memory_key LIKE 'core-%' OR NEW.memory_key LIKE 'core:%'

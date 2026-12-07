@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import type { Env } from "./env";
 import { activityPreview } from "../packages/full-contracts/presentation-redaction.mjs";
 import { canonicalLearnProjectKey } from "./project-identity";
 import { SharedLearnGroups } from "./shared-learn";
@@ -347,7 +348,7 @@ export class Learning extends DurableObject {
 
   private privateInitialized = false;
 
-  constructor(ctx: DurableObjectState, env: unknown) {
+  constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.usage = new LearnUsageStore(this.ctx.storage.sql,
       this.ctx.storage.transactionSync?.bind(this.ctx.storage));
@@ -969,7 +970,7 @@ export class Learning extends DurableObject {
     }
     const result = this.lifecycle.changeStatus(id, body?.status,
       body?.reason, body?.evidenceRef, body?.sourceFingerprint);
-    return Response.json(result, { status: result.ok ? 200 : result.statusCode });
+    return Response.json(result, { status: "statusCode" in result ? result.statusCode : 200 });
   }
 
   private async restoreLifecycleRevision(request: Request) {
@@ -980,7 +981,7 @@ export class Learning extends DurableObject {
     }
     const result = this.lifecycle.restore(id, body?.revision,
       body?.reason, body?.evidenceRef);
-    return Response.json(result, { status: result.ok ? 200 : result.statusCode });
+    return Response.json(result, { status: "statusCode" in result ? result.statusCode : 200 });
   }
 
   private async get(request: Request) {

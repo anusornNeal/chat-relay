@@ -54,9 +54,11 @@ test("real MCP registration rejects session-bound write before any relay/registr
   t.after(() => client.close());
   await server.connect(serverTransport);
   await client.connect(clientTransport);
+  const catalog = await client.listTools();
+  assert.equal(Object.hasOwn(catalog.tools[0].inputSchema.properties,"taskSessionId"),false);
   const result = await client.callTool({ name: "write_file", arguments: { agentId: "fixture", taskSessionId: "other-session", path: "fixture.txt", content: "must not write", mode: "rewrite" } });
   assert.equal(result.isError, true);
-  assert.equal(JSON.parse(result.content[0].text).error, "full_unavailable");
+  assert.match(result.content[0].text, /taskSessionId|full_unavailable|unrecognized/i);
   assert.equal(accesses, 0);
 });
 

@@ -1,5 +1,6 @@
 import { hashToken, newToken } from "./registry";
 import { startGoogleLogin, type GoogleAuthEnv } from "./google-auth";
+import { browserContentPolicy } from "./browser-security";
 
 type RegistryCall = (path: string, body?: unknown) => Promise<Response>;
 
@@ -241,7 +242,7 @@ ${hidden}
 </form>`
     : "";
 
-  return htmlPage(
+  const response = htmlPage(
     "Authorize Chat Relay",
     `<h1>Authorize ${htmlEscape(client.clientName)}</h1>
 <p>${googleEnabled && !showPassword ? "Continue with Google to connect ChatGPT to your permitted computers." : "Use the owner recovery account to connect ChatGPT."}</p>
@@ -252,6 +253,10 @@ ${recoveryLink}
 ${recoveryDivider}
 ${recoveryForm}`,
   );
+  // The registered owner-recovery callback may be cross-origin after form POST.
+  // Limit that redirect to the exact previously validated callback origin.
+  response.headers.set("Content-Security-Policy", browserContentPolicy(params.resource, undefined, showPassword ? params.redirectUri : undefined));
+  return response;
 }
 
 function redirectWithCode(params: AuthorizeParams, code: string): Response {

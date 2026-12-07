@@ -108,7 +108,7 @@ export function appendAgentConnectionEvent(
   const closeCode = Number(event.closeCode);
   const entry = {
     type: event.type,
-    at: new Date(Number.isFinite(event.at) ? event.at : Date.now()).toISOString(),
+    at: new Date(typeof event.at === "number" && Number.isFinite(event.at) ? event.at : Date.now()).toISOString(),
     ...(Number.isInteger(closeCode) && closeCode >= 0 && closeCode <= 4999 ? { closeCode } : {}),
   };
   const disconnected = event.type !== "accepted";
@@ -138,7 +138,7 @@ export function recordAgentProcessEpoch(
   const processId = Number.isInteger(rawProcessId) && rawProcessId >= 0 && rawProcessId <= 0x7fffffff ? rawProcessId : null;
   if (processStartedAt === null && processId === null) return current;
 
-  const seenAt = new Date(Number.isFinite(input.seenAt) ? input.seenAt : Date.now()).toISOString();
+  const seenAt = new Date(typeof input.seenAt === "number" && Number.isFinite(input.seenAt) ? input.seenAt : Date.now()).toISOString();
   const reconnectCount = boundedInteger(health.reconnectCount, 1_000_000);
   const lastDisconnectedAt = safeIsoTimestamp(health.lastDisconnectedAt);
   const lastDisconnectReason = normalizeAgentDiagnosticReason(health.lastDisconnectReason);

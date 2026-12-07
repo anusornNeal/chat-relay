@@ -4,9 +4,7 @@ const RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_RECEIPT_MEMORIES = 32;
 const MEMORY_ID = /^mem_[a-f0-9]{64}$/;
 
-type Sql = {
-  exec<T = any>(query: string, ...bindings: any[]): { toArray(): T[] };
-};
+type Sql = Pick<SqlStorage, "exec">;
 
 export type UsageVerification = { memoryId: string; evidenceRef: string };
 

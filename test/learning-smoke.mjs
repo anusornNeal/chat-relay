@@ -493,7 +493,9 @@ assert.match(learningSource,/PROJECT_CONTEXT_SCAN_LIMIT = 32/,"project-context c
 assert.match(learningSource,/project-context:|PROJECT_CONTEXT_PREFIX/,"project-context compaction must use canonical buckets");
 
 const worker=fs.readFileSync("src/worker-app.ts","utf8");
-assert.match(worker,/env\.LEARNING\.get\(env\.LEARNING\.idFromName\(user\.id\)\)/,"Learning DO must be derived only from authenticated user.id");
+const clients=fs.readFileSync("src/do-clients.ts","utf8");
+assert.match(worker,/learningStub\(env, user\.id\)/,"Learning DO must be derived only from authenticated user.id");
+assert.match(clients,/env\.LEARNING\.get\(env\.LEARNING\.idFromName\(userId\)\)/,"Shared client must preserve account routing");
 assert.ok(worker.includes('learningCall(env, user, "/get"'),"Learn reads must call the account Learning DO directly");
 for (const path of ["/put","/delete","/feedback"]) {
   assert.ok(worker.includes(`learningMutationCall(env, user, "${path}"`),"Learn mutations must use the mutation wrapper");

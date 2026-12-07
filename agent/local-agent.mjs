@@ -276,7 +276,7 @@ async function handlePayload(payload, metadata) {
     }
 
     case "fs.stat":
-      return files.stat(payload.path);
+      return files.stat(payload.path, payload.missingOk);
     case "fs.list":
       return files.list(payload.path, payload.depth, payload.offset, payload.limit, payload.maxBytes);
     case "fs.read":

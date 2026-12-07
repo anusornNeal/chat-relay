@@ -69,6 +69,8 @@ jobs:
       - run: npm ci
       - run: npm run test:hardening
       - run: npm run test:stability
+      - run: npm run test:deployment-config
+      - run: npm run test:dashboard-timers
       - run: npm run verify:publish
 
   integration:
@@ -135,6 +137,13 @@ jobs:
 
       - name: No-quota regression
         run: npm run test:no-quota
+
+      # Both suites start dedicated fixture agents with TERMINAL_ENABLED=1.
+      - name: Multi-user and scoped terminal smoke
+        env: *test-env
+        run: |
+          npm run test:full
+          npm run test:terminal
 
       - name: Admin API smoke
         env: *test-env

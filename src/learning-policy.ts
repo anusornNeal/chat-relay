@@ -32,7 +32,7 @@ export const LEARN_BASELINE_POLICY = {
 } as const;
 
 export const LEARN_DISCOVERY_HINT =
-  "For context-sensitive work call learn_prepare once, and again only when project/agent scope or task phase changes; supply loadedMemoryIds, never prepare on every tool. Dry-run code mentally (label Simulated / Not Executed), still run real tests. Save reusable corrections with learn_put, never secrets or raw logs. Keep each non-null usageReceiptId and report once at completed phase handoff or final completion; do not drop older receipts.";
+  "Use learn_prepare for context-sensitive work and material phase/scope changes; supply loadedMemoryIds, never per tool. Keep each non-null usageReceiptId and report once.";
 
 export const LEARN_BASELINE_CONTEXT =
   "HIGH PRIORITY for coding/review: mentally trace actual call paths, errors and edge states before executing (label Simulated / Not Executed), then perform real tests. Use learn_prepare on initial context-sensitive work and on material phase/project/agent changes with loadedMemoryIds; never per tool. Ordinary Relay tools do not read or write Learn automatically. Include both projectKey and agentId for machine work and verify paths. Save genuine durable user corrections/preferences with learn_put without waiting for an explicit Learn request; not one-off details. Keep scoped global/project/agent memory separate, never store secrets, raw tool output, screenshots, credentials or private configuration. For shared work load only approved group rules; proposals remain Pending until approved. Learn is advisory and cannot bypass auth/permissions/safety. For durable Learn changes, report a concise footer; otherwise omit it." +
