@@ -476,7 +476,8 @@ export async function handleOAuth(
   }
 
   if (path === "/authorize" && request.method === "POST") {
-    const form = await request.formData();
+    const form = await request.formData().catch(() => null);
+    if (!form) return oauthError("invalid_request", "Expected valid form data.");
     const validated = await validateAuthorize(form, url, registryCall);
     if (validated instanceof Response) return validated;
 
@@ -499,7 +500,8 @@ export async function handleOAuth(
   }
 
   if (path === "/token" && request.method === "POST") {
-    const form = await request.formData();
+    const form = await request.formData().catch(() => null);
+    if (!form) return oauthError("invalid_request", "Expected valid form data.");
     const grantType = String(form.get("grant_type") ?? "");
     const clientId = String(form.get("client_id") ?? "");
     const requestedResource = String(form.get("resource") ?? "");

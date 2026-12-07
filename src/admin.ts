@@ -327,6 +327,7 @@ export async function handleAdmin(request: Request, env: AdminEnv): Promise<Resp
     }
 
     const deviceResponse = await completeGoogleDeviceAuthorization(
+      url.origin,
       google.continuation,
       String(identityData.user.id),
       (registryPath, registryBody) => registryCall(env, registryPath, registryBody),

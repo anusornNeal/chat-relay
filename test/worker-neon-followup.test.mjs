@@ -79,6 +79,32 @@ test("registered recovery callback remains permitted by CSP",async()=>{
   assert.equal(res.status,200);
   assert.ok(res.headers.get("content-security-policy").includes("form-action 'self' https://client.example;"));
 });
+test("device approval page and all form error responses permit only the fixed Google origin",async()=>{
+  const origin="https://relay.example";
+  const env={GOOGLE_CLIENT_ID:"fixture",GOOGLE_CLIENT_SECRET:"fixture-secret",
+    REGISTRY:{idFromName:v=>v,get:()=>({fetch:async()=>Response.json({error:"device_code_not_found"},{status:404})})}};
+  const fetchPage=(path,init)=>mod.worker.fetch(new Request(origin+path,init),env,{waitUntil(){}});
+  for(const res of [
+    await fetchPage("/device?user_code=ABCD-EFGH"),
+    await fetchPage("/auth/device/approve",{method:"POST",headers:{origin,"content-type":"application/json"},body:"{}"}),
+    await fetchPage("/auth/device/approve",{method:"POST",headers:{origin},body:new URLSearchParams({userCode:"ABCD-EFGH"})}),
+  ]){
+    assert.ok([200,400,404].includes(res.status));
+    assert.match(await res.text(),/action="\/auth\/device\/approve"/);
+    assert.equal(res.headers.get("content-security-policy").split("; ").find(x=>x.startsWith("form-action")), "form-action 'self' https://accounts.google.com");
+    assert.equal(res.headers.get("referrer-policy"),"same-origin");
+  }
+});
+test("malformed OAuth form requests fail closed with 400 before registry access",async()=>{
+  for(const endpoint of ["/authorize","/token"]){
+    for(const type of ["application/json","multipart/form-data; boundary=missing"]){
+      const res=await mod.worker.fetch(new Request("https://relay.example"+endpoint,{method:"POST",headers:{"content-type":type},body:"{"}),{REGISTRY:{idFromName(){throw Error("unexpected registry access");}}},{waitUntil(){}});
+      assert.equal(res.status,400);
+      assert.equal((await res.json()).error,"invalid_request");
+      assert.equal(res.headers.get("cache-control"),"no-store");
+    }
+  }
+});
 test("browser policy prevents framing and preserves nonce-protected Google completion",async()=>{
   const req=new Request("https://relay.example/dashboard/");
   const res=await mod.worker.fetch(req,{ASSETS:{fetch:async()=>new Response("<html></html>",{headers:{"content-type":"text/html"}})}},{waitUntil(){}});

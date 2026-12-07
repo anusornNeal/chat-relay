@@ -1,6 +1,7 @@
 import { formatUserCode, randomCode } from "./auth-crypto";
 import { hashToken, newToken } from "./registry";
 import { clearGoogleStateCookie, startGoogleLogin, type GoogleAuthEnv } from "./google-auth";
+import { browserContentPolicy } from "./browser-security";
 
 type AuthUser = { id: string; name: string; login?: string | null };
 type RegistryCall = (path: string, body?: unknown) => Promise<Response>;
@@ -50,9 +51,9 @@ async function sourceHash(request: Request): Promise<string> {
   return hashToken(source);
 }
 
-function loginPage(userCode: string, errorMessage = "", status = 200): Response {
+function loginPage(origin: string, userCode: string, errorMessage = "", status = 200): Response {
   const code = htmlEscape(userCode);
-  return page(
+  const response = page(
     "Chat Relay sign in",
     `<h1>Connect Chat Relay</h1>
 <p>Continue with your Google account to authorize the computer waiting with this device code. Use the same account as your ChatGPT connector.</p>
@@ -66,6 +67,11 @@ ${errorMessage ? `<div class="error">${htmlEscape(errorMessage)}</div>` : ""}
 </form>`,
     status,
   );
+  // Device approval posts locally, then navigates to the fixed Google OAuth origin.
+  response.headers.set("Content-Security-Policy", browserContentPolicy(origin, undefined, "https://accounts.google.com"));
+  // Preserve the Origin on same-origin form submissions without leaking referrers to Google.
+  response.headers.set("Referrer-Policy", "same-origin");
+  return response;
 }
 
 export async function handleDeviceAuth(
@@ -81,7 +87,7 @@ export async function handleDeviceAuth(
     if (!googleEnv.GOOGLE_CLIENT_ID || !googleEnv.GOOGLE_CLIENT_SECRET) {
       return page("Google sign-in unavailable", "<h1>Google sign-in unavailable</h1><p>Google login is not configured. Contact the relay administrator.</p>", 503);
     }
-    return loginPage(url.searchParams.get("user_code") ?? "");
+    return loginPage(url.origin, url.searchParams.get("user_code") ?? "");
   }
 
   if (path === "/auth/device/start" && request.method === "POST") {
@@ -136,11 +142,11 @@ export async function handleDeviceAuth(
     const userCode = String(form?.get("userCode") ?? "").trim().toUpperCase();
     // Browser input can identify a pending device, never the account approving it.
     if (!form || ["userId", "login", "password", "name"].some((field) => form.has(field))) {
-      return loginPage(userCode, "Use Continue with Google to authorize this computer.", 400);
+      return loginPage(url.origin, userCode, "Use Continue with Google to authorize this computer.", 400);
     }
     const networkHash = await sourceHash(request);
     const lookup = await registryCall("/device/lookup", { userCode, sourceHash: networkHash });
-    if (!lookup.ok) return deviceAuthorizationError(userCode, lookup);
+    if (!lookup.ok) return deviceAuthorizationError(url.origin, userCode, lookup);
     return startGoogleLogin(request, googleEnv, JSON.stringify({
       kind: "device-auth", userCode, sourceHash: networkHash,
     }), {}, registryCall);
@@ -201,7 +207,7 @@ export async function handleDeviceAuth(
   return null;
 }
 
-async function deviceAuthorizationError(userCode: string, response: Response): Promise<Response> {
+async function deviceAuthorizationError(origin: string, userCode: string, response: Response): Promise<Response> {
   const data = await response.json<any>().catch(() => ({}));
   const messages: Record<string, string> = {
     device_code_not_found: "This device code was not found.",
@@ -210,10 +216,11 @@ async function deviceAuthorizationError(userCode: string, response: Response): P
     account_unavailable: "This Google account cannot authorize this computer.",
     rate_limited: "Too many authorization attempts from this network. Try again later.",
   };
-  return loginPage(userCode, messages[data.error] ?? "Unable to authorize this device.", response.status);
+  return loginPage(origin, userCode, messages[data.error] ?? "Unable to authorize this device.", response.status);
 }
 
 export async function completeGoogleDeviceAuthorization(
+  origin: string,
   continuation: string | undefined,
   userId: string,
   registryCall: RegistryCall,
@@ -231,7 +238,7 @@ export async function completeGoogleDeviceAuthorization(
     const approved = await registryCall("/device/approve", {
       userCode: payload.userCode, sourceHash: payload.sourceHash, userId,
     });
-    if (!approved.ok) response = await deviceAuthorizationError(payload.userCode, approved);
+    if (!approved.ok) response = await deviceAuthorizationError(origin, payload.userCode, approved);
     else {
       const data = await approved.json<any>();
       response = page("Chat Relay connected",

@@ -3,7 +3,7 @@
 export function browserContentPolicy(origin: string, nonce?: string, validatedRedirectUri?: string): string {
   const url = new URL(origin);
   const socketOrigin = `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}`;
-  // Only a validated registered OAuth callback may extend form-action.
+  // Only a validated registered OAuth callback or a fixed provider origin may extend form-action.
   const redirect = validatedRedirectUri ? new URL(validatedRedirectUri) : null;
   const callbackOrigin = redirect && ["https:", "http:"].includes(redirect.protocol) ? ` ${redirect.origin}` : "";
   return [
@@ -25,7 +25,7 @@ export function protectBrowserResponse(response: Response, request: Request): Re
   const url = new URL(request.url);
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("Referrer-Policy", "no-referrer");
+  if (!headers.has("Referrer-Policy")) headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Frame-Options", "DENY");
   if (url.protocol === "https:") headers.set("Strict-Transport-Security", "max-age=31536000");
   if (headers.get("content-type")?.toLowerCase().includes("text/html") && !headers.has("Content-Security-Policy")) {

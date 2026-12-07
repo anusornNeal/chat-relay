@@ -196,6 +196,8 @@ try {
   await registryCall("/users/set-enabled", { userId: credentials.user.id, enabled: false });
   const disabledResponse = await handleAdmin(disabledCallback, env);
   assert.equal(disabledResponse.status, 403); assert.match(disabledResponse.headers.get("set-cookie"), /Max-Age=0/);
+  assert.ok(disabledResponse.headers.get("content-security-policy").includes("form-action 'self' https://accounts.google.com"));
+  assert.equal(disabledResponse.headers.get("referrer-policy"),"same-origin");
   assert.equal((await exchange(disabled.deviceCode)).status, 428);
   await registryCall("/users/set-enabled", { userId: credentials.user.id, enabled: true });
   const deletedUser = await storage.get("user:" + credentials.user.id); deletedUser.deletedAt = new Date().toISOString();
