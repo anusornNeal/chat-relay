@@ -174,12 +174,17 @@ async function prepareLearnContext(
   const globalScope: LearnScopeSelector = { scope: "global" };
   const explicitProjectKey = normalizeLearnPrepareProjectKey(args.projectKey);
   const explicitAgentId = normalizeLearnPrepareAgentId(args.agentId);
-  // Explicit project/agent scopes are known: query all via one DO request.
+  // Explicit project/agent scopes are known: query all via one DO request,
+  // and overlap the independent Shared Learn DO read when projectKey is explicit.
   const initialScopes: LearnScopeSelector[] = [globalScope];
   if (explicitProjectKey) initialScopes.push({ scope: "project", scopeKey: explicitProjectKey });
   if (explicitAgentId) initialScopes.push({ scope: "agent", scopeKey: explicitAgentId });
+  const speculativeSharedPromise = explicitProjectKey
+    ? readApprovedGroupMemories(env, user.id, explicitProjectKey)
+    : null;
   const globalRead = await readScopes(initialScopes);
   if (!globalRead.ok) {
+    speculativeSharedPromise?.catch(() => []);
     return { ok: false, statusCode: globalRead.statusCode, body: JSON.stringify({ error: "learning_unavailable" }) };
   }
 
@@ -208,20 +213,28 @@ async function prepareLearnContext(
 
   const preferredAgent = preferredAgentForContext(records, projectKey);
   const agentId = explicitAgentId ?? preferredAgent?.agentId ?? null;
+  const sharedPromise = projectKey
+    ? (speculativeSharedPromise && projectKey === explicitProjectKey
+      ? speculativeSharedPromise
+      : (speculativeSharedPromise?.catch(() => []), readApprovedGroupMemories(env, user.id, projectKey)))
+    : (speculativeSharedPromise?.catch(() => []), null);
+
   if (agentId && !explicitAgentId) {
     const agentScope: LearnScopeSelector = { scope: "agent", scopeKey: agentId };
-    const agentRead = await readScopes([agentScope]);
+    const [agentRead, approvedShared] = await Promise.all([
+      readScopes([agentScope]),
+      sharedPromise ?? Promise.resolve([]),
+    ]);
     if (!agentRead.ok) {
       return { ok: false, statusCode: agentRead.statusCode, body: JSON.stringify({ error: "learning_unavailable" }) };
     }
     activeScopes.push(agentScope);
     records.push(...agentRead.items);
     indexEntries.push(...agentRead.entries);
-  }
-
-  if (projectKey) {
-    const approvedShared = await readApprovedGroupMemories(env, user.id, projectKey);
-    records.push(...approvedShared);
+    if (approvedShared.length) records.push(...approvedShared);
+  } else if (sharedPromise) {
+    const approvedShared = await sharedPromise;
+    if (approvedShared.length) records.push(...approvedShared);
   }
   const deduped = [...new Map(records.map((record) => [record.id, record])).values()];
   const relevance = buildLearnRelevanceContext(

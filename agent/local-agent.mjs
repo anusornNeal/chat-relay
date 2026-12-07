@@ -192,8 +192,9 @@ const wsUrl = relayUrl.replace(/^http/, "ws").replace(/\/$/, "") +
 
 function serializeResponse(requestId, payload, meta) {
   const response = JSON.stringify({ requestId, payload, ...(meta ? { meta } : {}) });
-  if (Buffer.byteLength(response, "utf8") <= MAX_RESPONSE_BYTES) return response;
-  return JSON.stringify({
+  const bytes = Buffer.byteLength(response, "utf8");
+  if (bytes <= MAX_RESPONSE_BYTES) return { text: response, bytes };
+  const fallback = JSON.stringify({
     requestId,
     payload: {
       ok: false,
@@ -201,6 +202,7 @@ function serializeResponse(requestId, payload, meta) {
       maxBytes: MAX_RESPONSE_BYTES,
     },
   });
+  return { text: fallback, bytes: Buffer.byteLength(fallback, "utf8") };
 }
 
 async function handlePayload(payload, metadata) {
@@ -468,7 +470,7 @@ function startHeartbeat(socket) {
 
 function sendSocketResponse(socket, requestId, payload, meta) {
   if (socket !== activeSocket || socket.readyState !== WebSocket.OPEN) return;
-  try { socket.send(serializeResponse(requestId, payload, meta)); } catch {}
+  try { socket.send(serializeResponse(requestId, payload, meta).text); } catch {}
 }
 
 function scheduleReconnect(code, reason) {
@@ -644,6 +646,20 @@ function connect() {
           handlerDurationMs = Math.max(0, Date.now() - handlerStartedAt);
         }
       });
+      const responseMeta = {
+        agentQueueWaitMs: scheduleMeta.queueWaitMs,
+        agentHandlerMs: handlerDurationMs,
+        lane: scheduleMeta.lane,
+      };
+      const advised = result && typeof result === "object" && result.ok === false && result.error
+        ? { ...result, ...toolErrorGuidance(action, String(result.error), message.payload) }
+        : result;
+      const serialized = serializeResponse(message.requestId, advised, responseMeta);
+      // Flush the wire response before local usage, diff capture, and monitor UI bookkeeping.
+      if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
+        try { socket.send(serialized.text); } catch {}
+      }
+      const durationMs = Date.now() - startedAt;
       const timing = recentTiming(result?.timing);
       if (result?.ok !== false) {
         if (action === "terminal.batch.start") rememberToolProject(result?.batchId, uiActivity.project);
@@ -656,7 +672,7 @@ function connect() {
         at: new Date().toISOString(),
         action,
         summary: callSummary,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         queueWaitMs: scheduleMeta.queueWaitMs,
         handlerDurationMs,
         lane: scheduleMeta.lane,
@@ -664,16 +680,7 @@ function connect() {
         ...(typeof result?.execMode === "string" ? { execMode: result.execMode } : {}),
         ok: !(result && typeof result === "object" && result.ok === false),
       };
-      const responseMeta = {
-        agentQueueWaitMs: scheduleMeta.queueWaitMs,
-        agentHandlerMs: handlerDurationMs,
-        lane: scheduleMeta.lane,
-      };
-      const advised = result && typeof result === "object" && result.ok === false && result.error
-        ? { ...result, ...toolErrorGuidance(action, String(result.error), message.payload) }
-        : result;
-      const serializedResponse = serializeResponse(message.requestId, advised, responseMeta);
-      const responseBytes = Buffer.byteLength(serializedResponse, "utf8");
+      const responseBytes = serialized.bytes;
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, result); } catch {}
       let activityDetails=captured(result);
       if(monitorTerminalEnabled&&(ownedCore||ownedFull)){
@@ -692,7 +699,7 @@ function connect() {
         action,
         summary: callSummary,
         ok: !(result && typeof result === "object" && result.ok === false)&&!partialFailure,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         responseBytes,
         ...(result && typeof result === "object" && result.ok === false && result.error ? { error: String(result.error) } : partialFailure?{error:"partial_failure"}:{}),
       },activityDetails);
@@ -700,44 +707,42 @@ function connect() {
         if(ownedFull)monitorActivity?.forgetSession(message.payload.input.taskSessionId);
       }
       fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, {
-        ok: !(result && typeof result === "object" && result.ok === false), durationMs: Date.now() - startedAt,
+        ok: !(result && typeof result === "object" && result.ok === false), durationMs,
       });
-      if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
-        try { socket.send(serializedResponse); } catch {}
-      }
     } catch (error) {
-      const recentEntry = {
-        at: new Date().toISOString(),
-        action,
-        summary: callSummary,
-        durationMs: Date.now() - startedAt,
-        queueWaitMs: scheduleMeta.queueWaitMs,
-        handlerDurationMs,
-        lane: scheduleMeta.lane,
-        ok: false,
-        error: error instanceof Error ? error.message : "agent_error",
-      };
       const errorPayload = {
         ok: false,
         error: error instanceof Error ? error.message : "agent_error",
       };
       const advisedError = { ...errorPayload, ...toolErrorGuidance(action, errorPayload.error, message.payload) };
       const serializedError = serializeResponse(message.requestId, advisedError);
-      const responseBytes = Buffer.byteLength(serializedError, "utf8");
+      if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
+        try { socket.send(serializedError.text); } catch {}
+      }
+      const durationMs = Date.now() - startedAt;
+      const recentEntry = {
+        at: new Date().toISOString(),
+        action,
+        summary: callSummary,
+        durationMs,
+        queueWaitMs: scheduleMeta.queueWaitMs,
+        handlerDurationMs,
+        lane: scheduleMeta.lane,
+        ok: false,
+        error: errorPayload.error,
+      };
+      const responseBytes = serializedError.bytes;
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, errorPayload); } catch {}
       emitUi("tool:end", {
         requestId: message.requestId,
         action,
         summary: callSummary,
         ok: false,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         responseBytes,
         error: errorPayload.error,
       },captured(errorPayload));
-      fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, { ok: false, durationMs: Date.now() - startedAt });
-      if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
-        try { socket.send(serializedError); } catch {}
-      }
+      fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, { ok: false, durationMs });
     }
   });
 
