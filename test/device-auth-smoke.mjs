@@ -189,15 +189,23 @@ try {
   const expiringKey = "device:" + await hashToken(expiring.deviceCode);
   const expired = await storage.get(expiringKey); expired.expiresAt = new Date(Date.now()-1).toISOString();
   await storage.put(expiringKey, expired);
-  assert.equal((await handleAdmin(expiringCallback, env)).status, 410);
+  // An expired code reaches device approval and re-renders its retry form.
+  const expiredResponse = await handleAdmin(expiringCallback, env);
+  assert.equal(expiredResponse.status, 410);
+  assert.match(await expiredResponse.text(), /action="\/auth\/device\/approve"/);
+  assert.ok(expiredResponse.headers.get("content-security-policy")?.includes("form-action 'self' https://accounts.google.com"));
+  assert.equal(expiredResponse.headers.get("referrer-policy"),"same-origin");
+  assert.match(expiredResponse.headers.get("set-cookie"), /Max-Age=0/);
   assert.equal((await exchange(expiring.deviceCode)).status, 400);
 
   const disabled = await start("disabled"); const disabledCallback = callbackFrom(await approvalStart(disabled.userCode));
   await registryCall("/users/set-enabled", { userId: credentials.user.id, enabled: false });
   const disabledResponse = await handleAdmin(disabledCallback, env);
   assert.equal(disabledResponse.status, 403); assert.match(disabledResponse.headers.get("set-cookie"), /Max-Age=0/);
-  assert.ok(disabledResponse.headers.get("content-security-policy").includes("form-action 'self' https://accounts.google.com"));
-  assert.equal(disabledResponse.headers.get("referrer-policy"),"same-origin");
+  // Disabled identities fail at Google upsert before device approval. This is
+  // a JSON denial, not an HTML retry form (whose CSP is tested above).
+  assert.match(disabledResponse.headers.get("content-type"),/application\/json/);
+  assert.equal((await disabledResponse.json()).error,"account_unavailable");
   assert.equal((await exchange(disabled.deviceCode)).status, 428);
   await registryCall("/users/set-enabled", { userId: credentials.user.id, enabled: true });
   const deletedUser = await storage.get("user:" + credentials.user.id); deletedUser.deletedAt = new Date().toISOString();

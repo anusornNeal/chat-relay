@@ -44,11 +44,14 @@ async function connectAgent(agentId, token) {
       reject(new Error("unexpected response " + response.statusCode));
     });
   });
+  // Simulate a peer that does not proactively close on a control message.
+  // The relay itself must fence and close a retired connection.
+  socket.revocationControlSeen = false;
   socket.on("message", (raw) => {
     try {
       const message = JSON.parse(raw.toString());
       if (message?.control === "credential_revoked") {
-        socket.close(4001, "credential_revoked");
+        socket.revocationControlSeen = true;
       }
     } catch {}
   });
@@ -147,7 +150,18 @@ if (ownerMismatch.response.status !== 409 || ownerMismatch.data.error !== "owner
 }
 
 const closePromise = new Promise((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error("retired agent socket did not close")), 4000);
+  // A passive ws client only enters CLOSING after the peer sends a Close
+  // frame. Local workerd can retain the TCP transport after that frame.
+  // Dispose this fixture peer, as the real agent does on revocation; the
+  // close event must still report the *server's* code and reason (not 1006).
+  const timer = setTimeout(() => {
+    if(socketA1.readyState===WebSocket.CLOSING && socketA1.revocationControlSeen) {
+      socketA1.terminate();
+    } else {
+      socketA1.terminate();
+      reject(new Error("retired agent did not receive a server Close frame"));
+    }
+  },4000);
   socketA1.once("close", (code, reason) => {
     clearTimeout(timer);
     resolve({ code, reason: reason.toString() });
@@ -165,7 +179,7 @@ if ((retired.data.disconnect?.disconnected || 0) < 1) {
   throw new Error("relay disconnect saw no live sockets: " + retired.text);
 }
 const closed = await closePromise;
-if (closed.code !== 4001 || closed.reason !== "credential_revoked") {
+if (!socketA1.revocationControlSeen || closed.code !== 4001 || closed.reason !== "credential_revoked") {
   throw new Error("retired socket closed incorrectly: " + JSON.stringify(closed));
 }
 
@@ -235,6 +249,6 @@ if (!finalDetail.response.ok ||
   throw new Error("reauthorization lost lifecycle/ownership/grant state: " + finalDetail.text);
 }
 
-socketA1Reauthorized.close();
-socketA2.close();
+socketA1Reauthorized.terminate();
+socketA2.terminate();
 console.log("operator-provisioned device management lifecycle smoke test passed");

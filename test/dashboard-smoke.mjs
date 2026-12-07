@@ -81,13 +81,25 @@ await new Promise((resolve)=>setTimeout(resolve,100));
 let leakedAggregate=false;
 const onOtherUserMessage=(raw)=>{try{const data=JSON.parse(String(raw));if(data?.type==="invalidate"&&data.topics?.includes("overview"))leakedAggregate=true}catch{}};
 userWsB.on("message",onOtherUserMessage);
+async function scopedPing(id,args){
+  const response=await req("/mcp?key="+encodeURIComponent(scopeA.token),{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream","mcp-session-id":"dashboard-ws-scope"},body:JSON.stringify({jsonrpc:"2.0",id,method:"tools/call",params:{name:"ping_agent",arguments:args}})});
+  if(!response.response.ok)throw Error("scoped MCP HTTP failure: "+response.response.status);
+  const line=response.text.split(/\r?\n/).find(value=>value.startsWith("data: "));
+  return line?JSON.parse(line.slice(6)):response.data;
+}
+// Strict public schemas reject extra arguments. Do not confuse HTTP 200
+// with a successful tool call or wait for telemetry from a rejected request.
+const rejected=await scopedPing(990,{agentId:"default",secret:"PRIVATE_SCOPE_ARG"});
+if(!rejected.error&&!rejected.result?.isError)throw Error("strict MCP input unexpectedly accepted an unknown argument");
 const userAggregate=nextJson(userWsA,(x)=>x.type==="invalidate"&&x.topics?.includes("overview"));
 const adminAggregate=nextJson(ws1,(x)=>x.type==="invalidate"&&x.topics?.includes("overview"));
-const scopedRpc=await req("/mcp?key="+encodeURIComponent(scopeA.token),{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream","mcp-session-id":"dashboard-ws-scope"},body:JSON.stringify({jsonrpc:"2.0",id:991,method:"tools/call",params:{name:"ping_agent",arguments:{agentId:"default",secret:"PRIVATE_SCOPE_ARG"}}})});
-if(!scopedRpc.response.ok)throw Error("scoped tool call failed");
+const scopedRpc=await scopedPing(991,{agentId:"default"});
+if(scopedRpc.error||!scopedRpc.result||scopedRpc.result.isError)throw Error("scoped tool call failed: "+JSON.stringify(scopedRpc));
 const summaryAfterTool=await admin("/admin/api/summary");
 if(!summaryAfterTool.response.ok||!summaryAfterTool.data.topTools?.some((item)=>item.tool==="ping_agent"&&item.calls>=1)||!summaryAfterTool.data.buckets?.length||summaryAfterTool.data.detailSampleSize<1)throw Error("dashboard rich overview aggregates missing");
-await Promise.all([userAggregate,adminAggregate]);
+for(const event of await Promise.all([userAggregate,adminAggregate])){
+  if(JSON.stringify(event).includes("PRIVATE_SCOPE_ARG"))throw Error("scoped aggregate leaked private input");
+}
 await new Promise((resolve)=>setTimeout(resolve,250));
 userWsB.off("message",onOtherUserMessage);
 if(leakedAggregate)throw Error("user-scoped aggregate invalidation leaked to another user");
