@@ -213,8 +213,12 @@ export function humanizeToolCall(payload = {}) {
       return `Move ${compactPath(payload.source)} → ${compactPath(payload.destination)}`;
     case "fs.delete":
       return `Delete ${compactPath(payload.path)}${payload.recursive ? " and contents" : ""}`;
-    case "fs.search.start":
-      return `Search "${cleanText(payload.pattern, 72)}" · ${compactPath(payload.path)}`;
+    case "fs.search.start": {
+      const label = Array.isArray(payload.patterns) && payload.patterns.length > 0
+        ? `${payload.patterns.length} pattern${payload.patterns.length === 1 ? "" : "s"}`
+        : `"${cleanText(payload.pattern, 72)}"`;
+      return `Search${payload.regex ? " (regex)" : ""} ${label} · ${compactPath(payload.path)}`;
+    }
     case "fs.search.results":
       return `Read search results · ${number(payload.length, 50)} items from offset ${number(payload.offset)}`;
 

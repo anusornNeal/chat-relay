@@ -40,6 +40,8 @@ export function getAgentCapabilities(options = {}) {
     "filesystem.move",
     "filesystem.delete",
     "filesystem.search",
+    "filesystem.search.multiPattern",
+    "filesystem.search.regex",
     "git.worktree.cleanup",
     "process.list",
     "process.kill",

@@ -1783,6 +1783,9 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
         limit: z.number().int().min(1).max(500).optional(),
         maxBytes: z.number().int().min(1024).max(49152).optional(),
         pattern: z.string().min(1).max(300).optional(),
+        patterns: z.array(z.string().min(1).max(300)).min(1).max(10).optional(),
+        regex: z.boolean().optional(),
+        caseSensitive: z.boolean().optional(),
         searchType: z.enum(["files", "content"]).optional(),
         maxResults: z.number().int().min(1).max(20).optional(),
         previewLines: z.number().int().min(0).max(60).optional(),
@@ -1797,17 +1800,20 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
 
   if (want("start_search")) register(
     "start_search",
-    "Search files/content within allowedRoots. Optional previewLines<=60 includes context around content-match line (filename matches show file start). Batch different patterns via fs_batch search; continue matches with get_more_search_results and previewLines. Skips generated/binary.",
+    "Search files/content within allowedRoots. Default is literal match; pass patterns[] for single-scan multi-pattern search or regex=true for bounded worker-thread regex. Optional previewLines<=60 includes context around content-match line. Batch different searches via fs_batch; continue matches with get_more_search_results. Skips generated/binary.",
     "read",
     {
       path: z.string().min(1).max(2048),
-      pattern: z.string().min(1).max(300),
+      pattern: z.string().min(1).max(300).optional(),
+      patterns: z.array(z.string().min(1).max(300)).min(1).max(10).optional(),
+      regex: z.boolean().optional(),
+      caseSensitive: z.boolean().optional(),
       searchType: z.enum(["files", "content"]).optional(),
       maxResults: z.number().int().min(1).max(500).optional(),
       previewLines: z.number().int().min(0).max(60).optional(),
     },
-    ({ path, pattern, searchType, maxResults, previewLines }) => ({
-      action: "fs.search.start", path, pattern, searchType, maxResults, previewLines,
+    ({ path, pattern, patterns, regex, caseSensitive, searchType, maxResults, previewLines }) => ({
+      action: "fs.search.start", path, pattern, patterns, regex, caseSensitive, searchType, maxResults, previewLines,
     }),
   );
 

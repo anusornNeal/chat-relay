@@ -306,7 +306,11 @@ async function handlePayload(payload, metadata) {
     case "fs.delete":
       return files.remove(payload.path, payload.recursive);
     case "fs.search.start":
-      return files.startSearch(payload.path, payload.pattern, payload.searchType, payload.maxResults, payload.previewLines);
+      return files.startSearch(payload.path, payload.pattern, payload.searchType, payload.maxResults, payload.previewLines, {
+        patterns: payload.patterns,
+        regex: payload.regex,
+        caseSensitive: payload.caseSensitive,
+      });
     case "fs.search.results":
       return files.getSearchResultsWithPreview(payload.sessionId, payload.offset, payload.length, payload.previewLines);
 

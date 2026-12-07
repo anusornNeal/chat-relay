@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { deduplicateSearchPreviews } from "./fs-batch-preview.mjs";
 import {captureActivityBefore,recordActivityEdit} from "./activity-capture.mjs";
 import { EditMismatchError, MAX_BATCH_MISMATCH_BYTES, buildEditMismatchHint } from "./edit-mismatch-hint.mjs";
+import { BoundedRegexPool, validateRegexPatterns } from "./regex-search-worker.mjs";
 
 const MAX_READ_BYTES = 256 * 1024;
 const DEFAULT_READ_RESPONSE_BYTES = 32 * 1024;
@@ -58,26 +59,128 @@ function skipSearchDirectory(name) {
 
 const SEARCH_CONTENT_CONCURRENCY = 8;
 const READ_BATCH_CONCURRENCY = 6;
+const MAX_LITERAL_SEARCH_PATTERNS = 10;
+const MAX_REGEX_SEARCH_PATTERNS = 5;
+const MAX_SEARCH_SCAN_BYTES = 16 * 1024 * 1024;
+const DEFAULT_REGEX_FILE_TIMEOUT_MS = 150;
+const DEFAULT_REGEX_TOTAL_TIMEOUT_MS = 3000;
 
-async function matchSearchContent(fullPath, needle, captureContent = false) {
-  const info = await fs.stat(fullPath).catch(() => null);
-  if (!info || info.size > 1024 * 1024) return null;
-  const bytes = await fs.readFile(fullPath).catch(() => null);
-  if (!bytes || bytes.subarray(0, 1024).includes(0)) return null;
-  const content = bytes.toString("utf8");
-  const index = content.toLowerCase().indexOf(needle);
-  if (index < 0) return null;
+function normalizeSearchQuery(pattern, options = {}) {
+  const regex = options?.regex === true;
+  const caseSensitive = options?.caseSensitive === true;
+  const hasSingle = pattern !== undefined && pattern !== null;
+  const hasMulti = options?.patterns !== undefined && options?.patterns !== null;
+  if (hasSingle === hasMulti) throw new Error("invalid_pattern");
+
+  const maxLen = regex ? 200 : 300;
+  let rawPatterns;
+  if (hasMulti) {
+    if (!Array.isArray(options.patterns) || options.patterns.length === 0) throw new Error("invalid_pattern");
+    const maxCount = regex ? MAX_REGEX_SEARCH_PATTERNS : MAX_LITERAL_SEARCH_PATTERNS;
+    if (options.patterns.length > maxCount) throw new Error("invalid_pattern");
+    rawPatterns = options.patterns;
+  } else {
+    rawPatterns = [pattern];
+  }
+
+  const patterns = [];
+  const seen = new Set();
+  for (const item of rawPatterns) {
+    if (typeof item !== "string" || item.length === 0 || item.length > maxLen) {
+      throw new Error(regex ? "invalid_regex" : "invalid_pattern");
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      patterns.push(item);
+    }
+  }
+
+  if (regex) {
+    validateRegexPatterns(patterns, caseSensitive);
+  }
+
+  return {
+    patterns,
+    needles: caseSensitive ? patterns : patterns.map((item) => item.toLowerCase()),
+    isMulti: hasMulti,
+    regex,
+    caseSensitive,
+  };
+}
+
+function lineNumberAt(content, index) {
   let line = 1;
   let pos = -1;
   while ((pos = content.indexOf("\n", pos + 1)) !== -1 && pos < index) {
     line++;
   }
+  return line;
+}
+
+function matchLiteralText(text, query) {
+  const haystack = query.caseSensitive ? text : text.toLowerCase();
+  let earliest = -1;
+  const matchedPatterns = [];
+  for (let i = 0; i < query.needles.length; i++) {
+    const idx = haystack.indexOf(query.needles[i]);
+    if (idx >= 0) {
+      matchedPatterns.push(query.patterns[i]);
+      if (earliest < 0 || idx < earliest) earliest = idx;
+    }
+  }
+  return earliest >= 0 ? { index: earliest, matchedPatterns } : null;
+}
+
+async function matchFileName(name, query, regexPool, timeoutMs) {
+  if (!query.regex) {
+    return matchLiteralText(name, query);
+  }
+  const res = await regexPool.match({
+    content: name,
+    patterns: query.patterns,
+    caseSensitive: query.caseSensitive,
+    timeoutMs,
+  });
+  if (!res.ok) return res.timedOut ? { timedOut: true } : null;
+  return res.matched ? { index: res.index, matchedPatterns: res.matchedPatterns } : null;
+}
+
+async function matchSearchContent(fullPath, query, captureContent = false, regexPool = null, regexTimeoutMs = DEFAULT_REGEX_FILE_TIMEOUT_MS) {
+  const info = await fs.stat(fullPath).catch(() => null);
+  if (!info || info.size > 1024 * 1024) return null;
+  const bytes = await fs.readFile(fullPath).catch(() => null);
+  if (!bytes || bytes.subarray(0, 1024).includes(0)) return null;
+  const content = bytes.toString("utf8");
+
+  let hit = null;
+  if (query.regex) {
+    const res = await regexPool.match({
+      content,
+      patterns: query.patterns,
+      caseSensitive: query.caseSensitive,
+      timeoutMs: regexTimeoutMs,
+    });
+    if (res.timedOut) return { timedOut: true, bytesRead: bytes.length };
+    if (!res.ok || !res.matched) return { matched: false, bytesRead: bytes.length };
+    hit = { index: res.index, matchedPatterns: res.matchedPatterns };
+  } else {
+    hit = matchLiteralText(content, query);
+    if (!hit) return { matched: false, bytesRead: bytes.length };
+  }
+
+  const line = lineNumberAt(content, hit.index);
   const match = {
     path: fullPath,
     line,
-    preview: content.slice(index, index + 240),
+    preview: content.slice(hit.index, hit.index + 240),
+    ...(query.isMulti || query.regex ? { matchedPatterns: hit.matchedPatterns } : {}),
   };
-  return captureContent ? { match, content } : match;
+  return {
+    matched: true,
+    bytesRead: bytes.length,
+    match,
+    ...(captureContent ? { content } : {}),
+  };
 }
 
 function parseTailLines(value) {
@@ -240,6 +343,18 @@ export class FileManager {
     this.canonicalRootsPromise = null;
     this.searches = new Map();
     this.editBatchTail = Promise.resolve();
+    this.regexPool = null;
+  }
+
+  #getRegexPool() {
+    if (!this.regexPool) {
+      this.regexPool = new BoundedRegexPool();
+    }
+    return this.regexPool;
+  }
+
+  close() {
+    return this.regexPool ? this.regexPool.close() : Promise.resolve();
   }
 
   #getCanonicalRoots() {
@@ -681,7 +796,11 @@ export class FileManager {
       if (op === "search") {
         return {
           kind: "search",
-          value: await this.startSearch(target, operation.pattern, operation.searchType, operation.maxResults ?? 10, operation.previewLines),
+          value: await this.startSearch(target, operation.pattern, operation.searchType, operation.maxResults ?? 10, operation.previewLines, {
+            patterns: operation.patterns,
+            regex: operation.regex,
+            caseSensitive: operation.caseSensitive,
+          }),
         };
       }
       throw new Error("invalid_batch_operation");
@@ -1047,11 +1166,9 @@ export class FileManager {
     }
   }
 
-  async startSearch(input, pattern, searchType = "files", maxResults = 100, previewLines = 0) {
+  async startSearch(input, pattern, searchType = "files", maxResults = 100, previewLines = 0, options = {}) {
     const target = await this.#resolveExisting(input);
-    if (typeof pattern !== "string" || pattern.length === 0 || pattern.length > 300) {
-      throw new Error("invalid_pattern");
-    }
+    const query = normalizeSearchQuery(pattern, options);
     if (!["files", "content"].includes(searchType)) throw new Error("invalid_search_type");
 
     const sessionId = randomUUID();
@@ -1061,6 +1178,7 @@ export class FileManager {
       createdAt: Date.now(),
       results: [],
       scanned: 0,
+      skippedFiles: 0,
       incomplete: false,
       stopReason: null,
       error: null,
@@ -1068,29 +1186,56 @@ export class FileManager {
 
     const wantsPreview = Math.min(60, Math.max(0, Math.trunc(Number(previewLines) || 0))) > 0;
     const prefetchedContent = wantsPreview && searchType === "content" ? new Map() : null;
+    const regexPool = query.regex ? this.#getRegexPool() : null;
+    const regexFileTimeoutMs = Math.max(10, Math.min(2000, Number(options?.regexFileTimeoutMs) || DEFAULT_REGEX_FILE_TIMEOUT_MS));
+    const regexTotalTimeoutMs = Math.max(50, Math.min(10_000, Number(options?.regexTotalTimeoutMs) || DEFAULT_REGEX_TOTAL_TIMEOUT_MS));
+    const maxScanBytes = Math.max(4096, Math.min(MAX_SEARCH_SCAN_BYTES, Number(options?.maxScanBytes) || MAX_SEARCH_SCAN_BYTES));
+    const searchDeadline = query.regex ? Date.now() + regexTotalTimeoutMs : Infinity;
+    let scannedBytes = 0;
 
     try {
       const limit = Math.min(Math.max(Number(maxResults) || 100, 1), 500);
-      const needle = pattern.toLowerCase();
       const info = await fs.stat(target);
       const queue = info.isDirectory() ? [target] : [];
       if (info.isFile()) {
         session.scanned = 1;
         const name = path.basename(target);
-        if (searchType === "files" && name.toLowerCase().includes(needle)) {
-          session.results.push({path: target, name, type: "file"});
+        if (searchType === "files") {
+          const hit = await matchFileName(name, query, regexPool, regexFileTimeoutMs);
+          if (hit?.timedOut) {
+            session.skippedFiles++;
+            session.incomplete = true;
+            session.stopReason = "regex_timeout";
+          } else if (hit) {
+            session.results.push({
+              path: target,
+              name,
+              type: "file",
+              ...(query.isMulti || query.regex ? { matchedPatterns: hit.matchedPatterns } : {}),
+            });
+          }
         } else if (searchType === "content" && !SEARCH_BINARY_EXTENSIONS.has(path.extname(name).toLowerCase())) {
-          const found = await matchSearchContent(target, needle, Boolean(prefetchedContent));
-          if (found) {
-            const matched = prefetchedContent ? found.match : found;
-            session.results.push(matched);
-            if (prefetchedContent) prefetchedContent.set(matched.path, found.content);
+          const found = await matchSearchContent(target, query, Boolean(prefetchedContent), regexPool, regexFileTimeoutMs);
+          if (found?.timedOut) {
+            session.skippedFiles++;
+            session.incomplete = true;
+            session.stopReason = "regex_timeout";
+          } else if (found?.matched) {
+            session.results.push(found.match);
+            if (prefetchedContent && typeof found.content === "string") {
+              prefetchedContent.set(found.match.path, found.content);
+            }
           }
         }
       } else if (!info.isDirectory()) throw new Error("unsupported_search_target");
       let queueHead = 0;
 
-      while (queueHead < queue.length && session.results.length < limit && session.scanned < MAX_SEARCH_FILES) {
+      while (queueHead < queue.length && session.results.length < limit && session.scanned < MAX_SEARCH_FILES && !session.incomplete) {
+        if (query.regex && Date.now() >= searchDeadline) {
+          session.incomplete = true;
+          session.stopReason = "regex_timeout";
+          break;
+        }
         const current = queue[queueHead++];
         const items = await fs.readdir(current, { withFileTypes: true }).catch(error => {
           if (current === target) throw error;
@@ -1099,14 +1244,27 @@ export class FileManager {
         items.sort((a, b) => a.name.localeCompare(b.name));
         // Prefetch up to eight independent file reads without changing BFS result order.
         // Speculative reads may exceed the logical result cap by at most one small window.
-        const windowSize = searchType === "content" ? SEARCH_CONTENT_CONCURRENCY : Math.max(items.length, 1);
+        const windowSize = searchType === "content"
+          ? (query.regex ? 2 : SEARCH_CONTENT_CONCURRENCY)
+          : Math.max(items.length, 1);
         for (let offset = 0; offset < items.length; offset += windowSize) {
+          if (query.regex && Date.now() >= searchDeadline) {
+            session.incomplete = true;
+            session.stopReason = "regex_timeout";
+            break;
+          }
+          if (scannedBytes >= maxScanBytes) {
+            session.incomplete = true;
+            session.stopReason = "scan_budget";
+            break;
+          }
           const group = items.slice(offset, offset + windowSize);
           const captureWindowContent = Boolean(prefetchedContent && prefetchedContent.size < MAX_SEARCH_FIRST_PAGE_RESULTS);
+          const remainingMs = query.regex ? Math.max(10, Math.min(regexFileTimeoutMs, searchDeadline - Date.now())) : regexFileTimeoutMs;
           const contentMatches = searchType === "content"
             ? await Promise.all(group.map((item) =>
               item.isFile() && !SEARCH_BINARY_EXTENSIONS.has(path.extname(item.name).toLowerCase())
-                ? matchSearchContent(path.join(current, item.name), needle, captureWindowContent)
+                ? matchSearchContent(path.join(current, item.name), query, captureWindowContent, regexPool, remainingMs)
                 : null))
             : null;
 
@@ -1121,13 +1279,40 @@ export class FileManager {
             const fullPath = path.join(current, item.name);
             session.scanned++;
 
-            if (searchType === "files" && item.name.toLowerCase().includes(needle)) {
-              session.results.push({ path: fullPath, name: item.name, type: item.isDirectory() ? "directory" : "file" });
+            if (searchType === "files") {
+              const hit = await matchFileName(item.name, query, regexPool, remainingMs);
+              if (hit?.timedOut) {
+                session.skippedFiles++;
+                session.incomplete = true;
+                session.stopReason = "regex_timeout";
+                break;
+              } else if (hit) {
+                session.results.push({
+                  path: fullPath,
+                  name: item.name,
+                  type: item.isDirectory() ? "directory" : "file",
+                  ...(query.isMulti || query.regex ? { matchedPatterns: hit.matchedPatterns } : {}),
+                });
+              }
             } else if (contentMatches?.[index]) {
-              const matched = captureWindowContent ? contentMatches[index].match : contentMatches[index];
-              session.results.push(matched);
-              if (captureWindowContent && prefetchedContent.size < MAX_SEARCH_FIRST_PAGE_RESULTS) {
-                prefetchedContent.set(matched.path, contentMatches[index].content);
+              const outcome = contentMatches[index];
+              scannedBytes += outcome.bytesRead || 0;
+              if (outcome.timedOut) {
+                session.skippedFiles++;
+                session.incomplete = true;
+                session.stopReason = "regex_timeout";
+                break;
+              }
+              if (outcome.matched) {
+                session.results.push(outcome.match);
+                if (captureWindowContent && typeof outcome.content === "string" && prefetchedContent.size < MAX_SEARCH_FIRST_PAGE_RESULTS) {
+                  prefetchedContent.set(outcome.match.path, outcome.content);
+                }
+              }
+              if (scannedBytes >= maxScanBytes) {
+                session.incomplete = true;
+                session.stopReason = "scan_budget";
+                break;
               }
             }
             if (item.isDirectory()) queue.push(fullPath);
@@ -1168,6 +1353,7 @@ export class FileManager {
       status: session.status,
       totalResults: session.results.length,
       scanned: session.scanned,
+      ...(session.skippedFiles > 0 ? { skippedFiles: session.skippedFiles } : {}),
       incomplete: session.incomplete,
       stopReason: session.stopReason,
       error: session.error,

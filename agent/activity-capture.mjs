@@ -43,7 +43,7 @@ export function describeLocalSearch(payload){
   const action=payload?.action==="full.invoke"?payload.operation:payload?.action;
   const input=payload?.action==="full.invoke"?payload.input??{}:payload??{};
   let query="",scope="";
-  if(action==="fs.search.start"){query=input.pattern;scope=displayActivityPath(input.path);}
+  if(action==="fs.search.start"){query=typeof input.pattern==="string"&&input.pattern?input.pattern:Array.isArray(input.patterns)?input.patterns.filter(v=>typeof v==="string").slice(0,4).join(" | "):"";scope=displayActivityPath(input.path);}
   else if(["full.intelligence.search","full.intelligence.symbols"].includes(action)){query=input.query;}
   else if(["terminal.exec","terminal.exec.compact","terminal.start"].includes(action)&&typeof input.command==="string"&&input.command.length<=16000){
     const patterns=[];
