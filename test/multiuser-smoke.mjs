@@ -524,11 +524,14 @@ const oversizeListPage2 = await tool(ownerToken, 94, "list_directory", {
 if (!oversizeListPage2.payload.entries?.length) throw new Error("list_directory continuation returned no entries");
 console.log("bounded directory continuation ok");
 
-const execResult = await tool(ownerToken, 13, "terminal_exec", { command: "Get-Location" });
+// The dedicated fixture agent runs on the same platform as this test.
+const windowsShell = process.platform === "win32";
+const cwdCommand = windowsShell ? "Get-Location" : "pwd";
+const execResult = await tool(ownerToken, 13, "terminal_exec", { command: cwdCommand });
 if (!execResult.payload.ok || execResult.payload.exitCode !== 0) throw new Error("terminal_exec failed");
 
 const started = await tool(ownerToken, 14, "terminal_start", {
-  command: "Write-Output long-start; Start-Sleep -Milliseconds 250; Write-Output long-end",
+  command: windowsShell ? "Write-Output long-start; Start-Sleep -Milliseconds 250; Write-Output long-end" : "echo long-start; sleep 0.25; echo long-end",
 });
 const longText = await waitForText(
   ownerToken,
@@ -542,7 +545,7 @@ if (!longText.includes("long-start") || !longText.includes("long-end")) {
 const shell = await tool(ownerToken, 16, "terminal_start_shell");
 await tool(ownerToken, 17, "terminal_write", {
   sessionId: shell.payload.sessionId,
-  input: "Write-Output interactive-ok",
+  input: windowsShell ? "Write-Output interactive-ok" : "echo interactive-ok",
 });
 const shellText = await waitForText(
   ownerToken,
@@ -585,7 +588,7 @@ if (readerBatch.payload.results?.[0]?.ok !== true ||
   throw new Error("reader batched search access isolation failed");
 }
 await tool(readerUser.token, 652, "write_file", { path: fileB, content: "denied" }, true);
-await tool(readerUser.token, 21, "terminal_exec", { command: "Get-Location" }, true);
+await tool(readerUser.token, 21, "terminal_exec", { command: cwdCommand }, true);
 console.log("scope enforcement ok");
 
 const secondary = await admin("/admin/agents", "POST", {

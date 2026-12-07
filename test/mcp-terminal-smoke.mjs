@@ -176,14 +176,15 @@ const listed = await rpc(1, "tools/list");
 const names = listed.result.tools.map((item) => item.name);
 console.log("tools", names.join(", "));
 
-const execResult = await tool(2, "terminal_exec", { command: "Write-Output terminal-exec-ok" });
+const windowsShell = process.platform === "win32";
+const execResult = await tool(2, "terminal_exec", { command: windowsShell ? "Write-Output terminal-exec-ok" : "echo terminal-exec-ok" });
 if (!execResult.ok || !execResult.stdout.includes("terminal-exec-ok")) {
   throw new Error(`terminal_exec failed: ${JSON.stringify(execResult)}`);
 }
 console.log("exec ok");
 
 const started = await tool(3, "terminal_start", {
-  command: "1..3 | ForEach-Object { Write-Output ('tick ' + $_); Start-Sleep -Milliseconds 150 }",
+  command: windowsShell ? "1..3 | ForEach-Object { Write-Output ('tick ' + $_); Start-Sleep -Milliseconds 150 }" : "for i in 1 2 3; do echo tick $i; sleep 0.15; done",
 });
 let output;
 let afterSeq = 0;
@@ -203,7 +204,7 @@ if (!joined.includes("tick 1") || !joined.includes("tick 3")) {
 console.log("long-running session ok");
 
 const waiting = await tool(72, "terminal_start", {
-  command: "Start-Sleep -Milliseconds 400; Write-Output terminal-wait-ok",
+  command: windowsShell ? "Start-Sleep -Milliseconds 400; Write-Output terminal-wait-ok" : "sleep 0.4; echo terminal-wait-ok",
 });
 const waited = await tool(73, "terminal_read", {
   sessionId: waiting.sessionId, afterSeq: 0, waitMs: 3000,
@@ -217,7 +218,7 @@ const batchStartedAt = Date.now();
 const batch = await tool(20, "terminal_batch_start", {
   concurrency: 4,
   jobs: Array.from({ length: 5 }, (_, index) => ({
-    command: `Start-Sleep -Milliseconds 400; Write-Output batch-${index}`,
+    command: windowsShell ? `Start-Sleep -Milliseconds 400; Write-Output batch-${index}` : `sleep 0.4; echo batch-${index}`,
   })),
 });
 if (!batch.ok || batch.jobs.length !== 5 || Date.now() - batchStartedAt > 2500) {
@@ -242,7 +243,7 @@ const shell = await tool(5, "terminal_start_shell");
 await new Promise((resolve) => setTimeout(resolve, 300));
 await tool(6, "terminal_write", {
   sessionId: shell.sessionId,
-  input: "Write-Output shell-ok",
+  input: windowsShell ? "Write-Output shell-ok" : "echo shell-ok",
 });
 await new Promise((resolve) => setTimeout(resolve, 500));
 const shellOutput = await tool(7, "terminal_read", { sessionId: shell.sessionId, afterSeq: 0 });
@@ -264,8 +265,8 @@ console.log("kill ok");
 const cancelled = await tool(61, "terminal_batch_start", {
   concurrency: 1,
   jobs: [
-    "Start-Sleep -Seconds 5; Write-Output should-not-finish",
-    "Start-Sleep -Seconds 5; Write-Output should-not-start",
+    windowsShell ? "Start-Sleep -Seconds 5; Write-Output should-not-finish" : "sleep 5; echo should-not-finish",
+    windowsShell ? "Start-Sleep -Seconds 5; Write-Output should-not-start" : "sleep 5; echo should-not-start",
   ],
 });
 const cancelResult = await tool(62, "terminal_batch_cancel", { batchId: cancelled.batchId });
