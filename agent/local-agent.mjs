@@ -366,10 +366,10 @@ async function handlePayload(payload, metadata) {
       return terminals.startShell(payload.cwd, payload.observability);
     case "terminal.read":
       if (!terminalEnabled) return { ok: false, error: "terminal_disabled" };
-      return terminals.readWithWait(payload.sessionId, payload.afterSeq, payload.maxChars, payload.waitMs ?? 0);
+      return usage.observeTerminalRead(payload.waitMs ?? 0, observe => terminals.readWithWait(payload.sessionId, payload.afterSeq, payload.maxChars, payload.waitMs ?? 0, undefined, observe));
     case "terminal.read.compact":
       if (!terminalEnabled) return { ok: false, error: "terminal_disabled" };
-      return terminals.readCompact(payload.sessionId, payload.afterSeq, payload.maxChars, payload.waitMs ?? 0, payload.outputMode, payload.outputChars);
+      return usage.observeTerminalRead(payload.waitMs ?? 0, observe => terminals.readCompact(payload.sessionId, payload.afterSeq, payload.maxChars, payload.waitMs ?? 0, payload.outputMode, payload.outputChars, undefined, observe));
     case "terminal.write":
       if (!terminalEnabled) return { ok: false, error: "terminal_disabled" };
       return terminals.write(payload.sessionId, payload.input, payload.appendNewline !== false);

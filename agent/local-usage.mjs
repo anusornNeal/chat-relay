@@ -45,6 +45,49 @@ function add(target, source) {
 }
 function items(value) { return Array.isArray(value) ? value : []; }
 
+// Terminal polling diagnostics are local, bounded and numeric only. The upper
+// bounds include zero (no wait); the last bin is overflow. Percentiles are
+// bucket upper bounds, not falsely precise exact samples.
+const WAIT_BUCKETS = [0,1,10,50,100,250,500,1000,2000,3000,5000,10000,15000,30000,60000];
+const POLL_COUNTERS = ["reads","failed","successfulReads","liveReads","emptyPolls",
+  "requestedWaitTotalMs","actualWaitTotalMs","overlappingStarts"];
+function emptyPoll() {
+  return {...Object.fromEntries(POLL_COUNTERS.map(k=>[k,0])),peakConcurrent:0,
+    requestedHistogram:Array(WAIT_BUCKETS.length+1).fill(0),
+    actualHistogram:Array(WAIT_BUCKETS.length+1).fill(0)};
+}
+function increment(value, by = 1) {
+  return Math.min(Number.MAX_SAFE_INTEGER, boundedCount(value)+boundedCount(by));
+}
+function bucket(histogram, ms) {
+  const i=WAIT_BUCKETS.findIndex(bound=>ms<=bound);
+  const index=i<0?WAIT_BUCKETS.length:i;
+  histogram[index]=increment(histogram[index]);
+}
+function mergePoll(target, source) {
+  for(const key of POLL_COUNTERS) target[key]=increment(target[key],boundedCount(source?.[key]));
+  target.peakConcurrent=Math.max(target.peakConcurrent,boundedCount(source?.peakConcurrent));
+  for(const key of ["requestedHistogram","actualHistogram"]) {
+    for(let i=0;i<target[key].length;i++) target[key][i]=increment(target[key][i],boundedCount(source?.[key]?.[i]));
+  }
+  return target;
+}
+function quantiles(histogram) {
+  const total=histogram.reduce((a,b)=>a+b,0);
+  function percentile(p) {
+    if(!total)return null;
+    let sum=0;
+    for(let i=0;i<histogram.length;i++){
+      sum+=histogram[i];
+      if(sum>=Math.ceil(total*p))return WAIT_BUCKETS[i]??null;
+    }
+    return null;
+  }
+  return {p50UpperMs:percentile(0.50),p95UpperMs:percentile(0.95),p99UpperMs:percentile(0.99),
+    overflow:histogram.at(-1)};
+}
+
+
 function measure(action, entry, payload, result) {
   payload = payload && typeof payload === "object" ? payload : {};
   const row = empty();
@@ -100,6 +143,8 @@ export class LocalUsageHistory {
     this.nextSeq = 1;
     this.retained = 0;
     this.days = new Map();
+    this.pollDays = new Map();
+    this.activeTerminalReads = 0;
     this.lastDay = null;
     this.dirty = false;
     this.timer = null;
@@ -113,6 +158,9 @@ export class LocalUsageHistory {
     const latest = dayKey(now);
     for (const key of this.days.keys()) if (key < earliest || key > latest) {
       this.days.delete(key); this.dirty = true;
+    }
+    for(const key of this.pollDays.keys()) if(key<earliest||key>latest){
+      this.pollDays.delete(key);this.dirty=true;
     }
     this.lastDay = latest;
   }
@@ -132,6 +180,9 @@ export class LocalUsageHistory {
           rows.set(action, add(empty(), values));
         }
         this.days.set(day, rows);
+      }
+      for(const [day,row] of Object.entries(parsed.terminalReads??{})) {
+        if(/^\d{4}-\d{2}-\d{2}$/.test(day)&&row&&typeof row==="object") this.pollDays.set(day,mergePoll(emptyPoll(),row));
       }
       this.#prune();
     } catch (error) {
@@ -161,6 +212,48 @@ export class LocalUsageHistory {
     add(row, measure(action, entry, payload, result));
     this.dirty = true;
     this.#schedule();
+  }
+
+  // The observer receives only the raw page classification and measured wait.
+  // Do not inspect output text or keep request/session IDs. Compact summary
+  // pages may hide output; classify before that transformation.
+  async observeTerminalRead(requestedWaitMs, work) {
+    if (!Number.isInteger(requestedWaitMs)||requestedWaitMs<0||requestedWaitMs>15000) {
+      return work(undefined);
+    }
+    const active=++this.activeTerminalReads;
+    let actualWait=0, successful=false, live=false, emptyOutput=false, completed=false;
+    try {
+      const result=await work((page,elapsed)=>{
+        actualWait=boundedCount(elapsed);
+        successful=page?.ok!==false&&Array.isArray(page?.chunks);
+        live=successful&&(page.status==="running"||page.outputDraining===true);
+        emptyOutput=live&&page.chunks.length===0&&!page.truncated;
+      });
+      completed=true;
+      return result;
+    } finally {
+      this.activeTerminalReads--;
+      try {
+        const now=this.now(),day=dayKey(now);
+        if(day!==this.lastDay)this.#prune(now);
+        let row=this.pollDays.get(day);
+        if(!row){row=emptyPoll();this.pollDays.set(day,row);}
+        const ok=completed&&successful;
+        row.reads=increment(row.reads);
+        row.failed=increment(row.failed,ok?0:1);
+        row.successfulReads=increment(row.successfulReads,ok?1:0);
+        row.liveReads=increment(row.liveReads,ok&&live?1:0);
+        row.emptyPolls=increment(row.emptyPolls,ok&&emptyOutput?1:0);
+        row.overlappingStarts=increment(row.overlappingStarts,active>1?1:0);
+        row.peakConcurrent=Math.max(row.peakConcurrent,active);
+        row.requestedWaitTotalMs=increment(row.requestedWaitTotalMs,requestedWaitMs);
+        row.actualWaitTotalMs=increment(row.actualWaitTotalMs,actualWait);
+        bucket(row.requestedHistogram,requestedWaitMs);
+        bucket(row.actualHistogram,actualWait);
+        this.dirty=true;this.#schedule();
+      } catch { /* Diagnostics must not affect terminal responses. */ }
+    }
   }
 
   #schedule() {
@@ -244,11 +337,19 @@ export class LocalUsageHistory {
     }
     const byTool = [...tools].map(([action, row]) => ({ action, ...row }))
       .sort((a, b) => b.calls - a.calls || a.action.localeCompare(b.action));
+    const terminalReads=emptyPoll();
+    for(const [day,row] of this.pollDays) if(day>=from&&day<=through)mergePoll(terminalReads,row);
+    const pollStats={...terminalReads,waitBucketUpperBoundsMs:[...WAIT_BUCKETS,null],
+      averageRequestedWaitMs:terminalReads.reads?terminalReads.requestedWaitTotalMs/terminalReads.reads:null,
+      averageActualWaitMs:terminalReads.reads?terminalReads.actualWaitTotalMs/terminalReads.reads:null,
+      emptyPollRatio:terminalReads.liveReads?terminalReads.emptyPolls/terminalReads.liveReads:null,
+      requestedPercentiles:quantiles(terminalReads.requestedHistogram),
+      actualPercentiles:quantiles(terminalReads.actualHistogram)};
     const batchReads = byTool.filter(row => row.action === "fs.readMany" || row.action === "fs.batch");
     const batchReadItems = batchReads.reduce((sum, row) => sum + row.readItems, 0);
     return { retentionDays: RETENTION_DAYS, days, from, through, timezone: "UTC",
       persistence: this.persistence, ...(this.loadWarning ? { warning: this.loadWarning } : {}),
-      recentRetained: this.retained, totals, byTool, daily, batchReadItems,
+      recentRetained: this.retained, totals, byTool, daily, batchReadItems, terminalReads:pollStats,
       observedBatchReadCallShare: totals.readBatches + (tools.get("fs.read")?.calls || 0) > 0
         ? totals.readBatches / (totals.readBatches + (tools.get("fs.read")?.calls || 0)) : null,
       averageSuccessfulReadsPerBatch: totals.readBatches ? batchReadItems / totals.readBatches : null };
@@ -258,7 +359,7 @@ export class LocalUsageHistory {
     if (!this.file || !this.dirty) return;
     this.#prune();
     const snapshot = { version: 1, days: Object.fromEntries([...this.days]
-      .map(([day, tools]) => [day, Object.fromEntries(tools)])) };
+      .map(([day, tools]) => [day, Object.fromEntries(tools)])), terminalReads:Object.fromEntries(this.pollDays) };
     const text = JSON.stringify(snapshot);
     const temporary = this.file + "." + randomUUID() + ".tmp";
     try {

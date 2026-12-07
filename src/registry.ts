@@ -261,13 +261,25 @@ const SECURITY_MUTATION_PATHS = new Set([
 ]);
 
 const CLEANUP_SCHEDULE_PATHS = new Set([
-  "/device/start", "/device/approve", "/device/exchange", "/oauth/client/register",
+  "/device/start", "/device/lookup", "/device/approve", "/device/exchange", "/oauth/client/register",
   "/oauth/password", "/oauth/google-state/create", "/oauth/code/create", "/oauth/code/exchange",
   "/oauth/refresh/exchange", "/admin-session/create", "/admin-session/create-for-user",
 ]);
 
+const CLEANUP_RATE_PATHS = new Set([
+  "/device/start", "/device/lookup", "/device/approve", "/oauth/client/register",
+  "/oauth/password", "/admin-session/create",
+]);
+const CLEANUP_CURSOR_KEY = "ops:cleanup:cursor:v1";
+const CLEANUP_FOLLOWUP_MS = 24 * 60 * 60 * 1000;
+type CleanupCursor = {index:number; after?:string; nextExpiry:number|null; rescanAt?:number|null};
+
 export class Registry extends DurableObject {
   private cleanupAlarmAt: number | null = null;
+  private cleanupCursorPending = false;
+  private cleanupRescanAt: number | null = null;
+  // Serialize cleanup and scheduling decisions, not normal auth or MCP reads.
+  private cleanupTail: Promise<unknown> = Promise.resolve();
   private stateCache?: { expiresAt: number; data: any };
   private securityRevisionCache: number | null = null;
 
@@ -279,7 +291,10 @@ export class Registry extends DurableObject {
     if (request.method !== "GET" && SECURITY_MUTATION_PATHS.has(path)) await this.bumpSecurityRevision();
 
     const response = await this.dispatch(path, body, request.method);
-    if (request.method !== "GET" && body && CLEANUP_SCHEDULE_PATHS.has(path)) await this.ensureCleanupAlarm().catch(() => { /* Keep completed auth mutations successful; retry scheduling on the next auth call. */ });
+    if (request.method !== "GET" && body && CLEANUP_SCHEDULE_PATHS.has(path) &&
+        (response.ok || CLEANUP_RATE_PATHS.has(path))) {
+      await this.ensureCleanupAlarm().catch(() => { /* Keep completed auth mutations successful; retry scheduling on the next auth call. */ });
+    }
     return response;
   }
 
@@ -708,22 +723,44 @@ export class Registry extends DurableObject {
 
   // Schedule housekeeping only for auth operations that can create expiring
   // records; normal MCP calls and authorization reads never touch the alarm.
-  private async ensureCleanupAlarm() {
-    const next = Date.now() + 24 * 60 * 60 * 1000;
-    if (this.cleanupAlarmAt !== null && this.cleanupAlarmAt <= next && this.cleanupAlarmAt > Date.now()) return;
-    const existing = await this.ctx.storage.getAlarm();
-    if (existing === null || existing > next) {
-      await this.ctx.storage.setAlarm(next);
-      this.cleanupAlarmAt = next;
-    } else this.cleanupAlarmAt = existing;
+  private serializeCleanup<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.cleanupTail.then(work);
+    this.cleanupTail = result.catch(() => {});
+    return result;
+  }
+
+  private ensureCleanupAlarm() {
+    return this.serializeCleanup(async () => {
+      const now = Date.now();
+      const next = now + CLEANUP_FOLLOWUP_MS;
+      if (this.cleanupAlarmAt !== null && this.cleanupAlarmAt <= next && this.cleanupAlarmAt > now &&
+          (!this.cleanupCursorPending || (this.cleanupRescanAt !== null && this.cleanupRescanAt <= next))) return;
+      const outcome = await this.ctx.storage.transaction(async txn => {
+        const cursor = await txn.get<CleanupCursor>(CLEANUP_CURSOR_KEY);
+        // A new record might sort BEFORE a persisted scan cursor. Remember a
+        // follow-up even if the continuation alarm is already much earlier.
+        const rescanAt = cursor ? Math.min(cursor.rescanAt ?? next, next) : null;
+        if (cursor && cursor.rescanAt !== rescanAt) await txn.put(CLEANUP_CURSOR_KEY, {...cursor, rescanAt});
+        const existing = await txn.getAlarm();
+        const alarmAt = existing === null || existing > next ? next : existing;
+        if (existing !== alarmAt) await txn.setAlarm(alarmAt);
+        return {alarmAt, pending:!!cursor, rescanAt};
+      });
+      this.cleanupAlarmAt = outcome.alarmAt;
+      this.cleanupCursorPending = outcome.pending;
+      this.cleanupRescanAt = outcome.rescanAt;
+    });
   }
 
   async alarm(): Promise<void> {
-    this.cleanupAlarmAt = null;
     await this.cleanupExpiredAuthArtifacts();
   }
 
-  private async cleanupExpiredAuthArtifacts(limitValue: unknown = 250) {
+  private cleanupExpiredAuthArtifacts(limitValue: unknown = 250) {
+    return this.serializeCleanup(() => this.runAuthCleanup(limitValue));
+  }
+
+  private async runAuthCleanup(limitValue: unknown) {
     const maxDeletes = Math.min(1000, Math.max(1, Math.floor(Number(limitValue) || 250)));
     const now = Date.now();
     const sources = [
@@ -735,14 +772,16 @@ export class Registry extends DurableObject {
       { prefix:"device-approve-rate:", device:false, rateMs:DEVICE_APPROVE_WINDOW_MS },
       { prefix:"oauth-register-rate:", device:false, rateMs:OAUTH_REGISTER_WINDOW_MS },
     ];
-    const cursorKey = "ops:cleanup:cursor:v1";
+    const cursorKey = CLEANUP_CURSOR_KEY;
     const outcome = await this.ctx.storage.transaction(async txn => {
       // Continue after the last inspected key, including live rows. This
       // prevents the first page of active sessions starving later expired ones.
-      const cursor = await txn.get<{index:number; after?:string; nextExpiry:number|null}>(cursorKey);
+      const cursor = await txn.get<CleanupCursor>(cursorKey);
       let index = cursor?.index ?? 0;
       let after = cursor?.after;
       let nextExpiry = cursor?.nextExpiry ?? null;
+      // A pre-upgrade cursor did not track writes behind it; do one conservative rescan.
+      const rescanAt = cursor && cursor.rescanAt === undefined ? now + CLEANUP_FOLLOWUP_MS : cursor?.rescanAt ?? null;
       let scanned = 0, deletedRecords = 0;
       const keys: string[] = [];
       const maxScan = 512;
@@ -776,16 +815,19 @@ export class Registry extends DurableObject {
       const unique = [...new Set(keys)];
       for (let i = 0; i < unique.length; i += 128) await txn.delete(unique.slice(i, i + 128));
       const incomplete = index < sources.length;
-      const next = incomplete ? now + 60_000 : nextExpiry === null ? (cursor ? now + 24 * 60 * 60 * 1000 : null) : Math.min(now + 24 * 60 * 60 * 1000, Math.max(now + 60 * 60 * 1000, nextExpiry));
-      if (incomplete) await txn.put(cursorKey, {index, after, nextExpiry});
+      const deadline = nextExpiry === null ? rescanAt : rescanAt === null ? nextExpiry : Math.min(nextExpiry, rescanAt);
+      const next = incomplete ? now + 60_000 : deadline === null ? null : Math.max(now + 60 * 60 * 1000, deadline);
+      if (incomplete) await txn.put(cursorKey, {index, after, nextExpiry, rescanAt});
       else await txn.delete(cursorKey);
       if (next === null) await txn.deleteAlarm();
       else await txn.setAlarm(next);
       const status = {ranAt:new Date(now).toISOString(), scanned, deletedRecords, deletedKeys:unique.length, maxDeletes, bounded:true, incomplete};
       await txn.put("ops:cleanup:last", status);
-      return {status, next};
+      return {status, next, rescanAt};
     });
     this.cleanupAlarmAt = outcome.next;
+    this.cleanupCursorPending = outcome.status.incomplete;
+    this.cleanupRescanAt = outcome.status.incomplete ? outcome.rescanAt : null;
     return outcome.status;
   }
 

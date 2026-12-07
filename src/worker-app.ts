@@ -1376,7 +1376,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
       ...oauthToolSecurity(),
     } as any,
     async (args: any) => instrumentTool(env, user, "full_session", args, async () => {
-      let parsed, invocation;
+      let parsed: ReturnType<typeof parseRemoteFullRequest>, invocation: ReturnType<typeof createAuthorizedFullInvocation>;
       try {
         const input = args.operation === CODING_PREPARE_OPERATION
           ? codingPrepareInput(args.input, toolActivityContexts.get(user)) : args.input;
@@ -1651,7 +1651,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
 
   if (want("get_recent_tool_calls")) register(
     "get_recent_tool_calls",
-    "Recent calls (legacy array, <=100), view=history for cursor pages of 1000 retained in RAM, view=stats for local 1-30 UTC day aggregates, batch sizes and estimated saved reads.",
+    "Recent calls (legacy array, <=100), view=history for cursor pages of 1000 retained in RAM, view=stats for local 1-30 UTC day aggregates, batch sizes, estimated saved reads and terminal wait/empty-poll distributions (newer agents).",
     "read",
     {
       limit: z.number().int().min(1).max(100).optional(),
@@ -2253,7 +2253,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
 
   if (want("terminal_read")) register(
     "terminal_read",
-    "Read output since afterSeq; default is immediate. Optional waitMs (0-15000) waits for NEW output/exit only when none is buffered. Use instead of a separate Start-Sleep + read; do not use by default since an in-flight Durable Object request accrues duration. Older agents may return immediately. Compact outputMode=summary/tail/errors; full + rawAfterSeq replays. Accepts exec rawOutputId.",
+    "Read output since afterSeq; default is immediate. Optional waitMs (0-15000) waits for NEW output/exit only when none is buffered. While a command runs, do independent work first; read once when needed. Use a bounded wait only when blocked on new output or exit, never repeated long waits or a separate sleep. In-flight Durable Object requests can accrue duration. Older agents may return immediately. Compact outputMode=summary/tail/errors; full + rawAfterSeq replays. Accepts exec rawOutputId.",
     "terminal",
     {
       sessionId: terminalSessionIdSchema,
@@ -2386,7 +2386,7 @@ async function handleDirectRelay(request: Request, env: Env, user: AuthUser): Pr
     if (!agentId || hasFullSessionRequest(body) || Object.keys(publicPayload).some(key => !["action", "input"].includes(key))) {
       return error(400, "full_invalid_remote_input");
     }
-    let parsed, invocation;
+    let parsed: ReturnType<typeof parseRemoteFullRequest>, invocation: ReturnType<typeof createAuthorizedFullInvocation>;
     try {
       parsed = parseRemoteFullRequest({ operation: action, input: publicPayload.input });
       invocation = createAuthorizedFullInvocation({ operation: parsed.operation, input: parsed.input }, { accountId: user.id, agentId });

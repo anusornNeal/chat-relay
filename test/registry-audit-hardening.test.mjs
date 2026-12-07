@@ -113,6 +113,55 @@ test("scheduled auth cleanup advances past live pages and preserves unexpired se
   assert.ok(await storage.get("us:non-expiring"));
 });
 
+test("idle registry schedules the actual next expiry, then rate-limited lookup pulls it forward",async()=>{
+  const {storage,call,registry}=makeRegistry();
+  const live=Date.now()+90*86400000;
+  await storage.put("us:live",{expiresAt:new Date(live).toISOString(),userId:"live"});
+  await call("/ops/cleanup",{});
+  assert.equal(await storage.getAlarm(),live);
+  assert.equal((await call("/device/lookup",{userCode:"ZZZZ-ZZZZ",sourceHash:"fixture"})).status,404);
+  assert.ok(await storage.getAlarm()<=Date.now()+86400000);
+  assert.ok(await storage.get("device-approve-rate:fixture"));
+  await storage.delete(["us:live","device-approve-rate:fixture"]);
+  await registry.alarm();
+  assert.equal(await storage.getAlarm(),null);
+});
+
+test("a new auth record behind a scan cursor gets a bounded follow-up even if the continuation is already scheduled",async()=>{
+  const {storage,call,registry}=makeRegistry();
+  const expiry=Date.now()+90*86400000;
+  for(let i=0;i<520;i++)await storage.put("us:z"+String(i).padStart(4,"0"),{expiresAt:new Date(expiry).toISOString(),userId:"live"});
+  const first=await call("/ops/cleanup",{});
+  assert.equal(first.incomplete,true);
+  // device: precedes us: in the scan. A new device must be revisited
+  // even when the existing continuation is already earlier than its expiry.
+  const created=await call("/device/start",{deviceCodeHash:"behind",userCode:"ABCD-EFGH",agentId:"fixture-agent",
+    agentName:"Fixture",expiresAt:new Date(Date.now()+60000).toISOString(),sourceHash:"fixture"});
+  assert.equal(created.status,200);
+  const cursor=await storage.get("ops:cleanup:cursor:v1");
+  assert.equal(cursor.index,1);
+  assert.ok(cursor.rescanAt<=Date.now()+86400000);
+  const device=await storage.get("device:behind");
+  await storage.put("device:behind",{...device,expiresAt:new Date(Date.now()-1).toISOString()});
+  await registry.alarm();
+  assert.ok(await storage.get("device:behind"),"continuation must not silently restart the scan");
+  assert.ok(await storage.getAlarm()<=Date.now()+86400000);
+  assert.equal(await storage.get("ops:cleanup:cursor:v1"),undefined);
+  await registry.alarm();
+  assert.equal(await storage.get("device:behind"),undefined);
+  assert.equal(await storage.get("device-code:ABCD-EFGH"),undefined);
+});
+
+test("pending device exchange does not schedule a cleanup alarm; auth failure still does",async()=>{
+  const {storage,call}=makeRegistry();
+  await storage.put("device:pending",{status:"pending",expiresAt:new Date(Date.now()+60000).toISOString(),userCode:"ABCD-EFGH"});
+  assert.equal((await call("/device/exchange",{deviceCodeHash:"pending"})).status,428);
+  assert.equal(await storage.getAlarm(),null);
+  assert.equal((await call("/admin-session/create",{login:"missing",password:"fixture-password"})).status,401);
+  assert.ok(await storage.getAlarm());
+  assert.ok(await storage.get("login-attempt:missing"));
+});
+
 test("revocation handles more than 128 session keys without touching other users", async () => {
   const { storage,call } = makeRegistry();
   for(let i=0;i<260;i++) await storage.put("us:"+i,{userId:"fixture"});

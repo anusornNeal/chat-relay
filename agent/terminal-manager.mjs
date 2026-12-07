@@ -971,19 +971,24 @@ export class TerminalManager {
     };
   }
 
-  async readWithWait(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS, waitMs = 0, reservation) {
+  async readWithWait(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS, waitMs = 0, reservation, observePage) {
     if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_OUTPUT_WAIT_MS) {
       throw new Error("invalid_wait_ms");
     }
     const initial = this.read(sessionId, afterSeq, maxChars,reservation);
     if (!waitMs || (initial.status !== "running" && !initial.outputDraining) || initial.chunks.length || initial.truncated) {
+      observePage?.(initial, 0);
       return initial;
     }
     const session = this.#get(sessionId);
-    if (!session) return initial;
+    if (!session) {
+      observePage?.(initial, 0);
+      return initial;
+    }
     if (session.waiters.size >= MAX_WAITERS_PER_SESSION) throw new Error("too_many_terminal_waiters");
 
     return new Promise((resolve) => {
+      const waitingSince = observePage ? performance.now() : 0;
       let timer = null;
       const finish = () => {
         if (timer === null) return;
@@ -993,6 +998,7 @@ export class TerminalManager {
         // before cleanup: an old root may reach close after its replay TTL.
         const page = this.#readSession(session, afterSeq, maxChars);
         session.waiters.delete(finish);
+        observePage?.(page, Math.ceil(Math.max(0, performance.now() - waitingSince)));
         resolve(page);
       };
       session.waiters.add(finish);
@@ -1001,10 +1007,10 @@ export class TerminalManager {
   }
 
   async readCompact(sessionId, afterSeq = 0, maxChars = MAX_READ_CHARS, waitMs = 0,
-    outputMode = "summary", outputChars, reservation) {
+    outputMode = "summary", outputChars, reservation, observePage) {
     const mode = validateOutputMode(outputMode);
     const limit = outputLimit(outputChars);
-    const page = await this.readWithWait(sessionId, afterSeq, maxChars, waitMs,reservation);
+    const page = await this.readWithWait(sessionId, afterSeq, maxChars, waitMs,reservation,observePage);
     return compactTerminalPage(page, mode, limit, afterSeq);
   }
 
