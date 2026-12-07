@@ -111,16 +111,16 @@ function kindPriorityForPhase(phase: LearnPhase, tool: string): LearnKind[] {
 }
 
 function tokenize(value: unknown, maxTokens = 40): string[] {
-  const raw = String(value ?? "").toLowerCase();
+  const raw = String(value ?? "").slice(0, 16_000).replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
   const tokens = raw
     .replace(/[\\/_.:\-]+/g, " ")
     .replace(/[^a-z0-9\u0E00-\u0E7F ]+/g, " ")
     .split(/\s+/)
     .map((token) => token.trim())
-    .filter((token) => token.length >= 2 && token.length <= 48);
+    .filter((token) => token.length >= 2 && (token.length <= 48 || /[\u0e00-\u0e7f]/.test(token)));
   const expanded: string[] = [];
   for (const token of tokens) {
-    expanded.push(token);
+    if (token.length <= 48) expanded.push(token);
     // Thai words are not always separated by spaces. Bounded trigrams improve
     // matching without an external tokenizer or another Durable Object read.
     if (/[\u0e00-\u0e7f]/.test(token) && token.length >= 4) {
@@ -130,14 +130,6 @@ function tokenize(value: unknown, maxTokens = 40): string[] {
     }
   }
   return [...new Set(expanded)].slice(0, maxTokens);
-}
-
-function contentTokenSet(record: LearnRecord) {
-  return new Set(tokenize(record.content, 80));
-}
-
-function normalizedKey(record: LearnRecord) {
-  return tokenize(record.key, 20).join("-");
 }
 
 // Compact only effectively identical standalone statements. Related rules may
@@ -196,16 +188,23 @@ function tokenOverlap(a: Set<string>, b: Set<string>) {
   return same;
 }
 
-function jaccard(a: Set<string>, b: Set<string>) {
-  if (!a.size || !b.size) return 0;
-  const same = tokenOverlap(a, b);
-  return same / (a.size + b.size - same);
-}
+// Scope and generic orchestration words are not evidence of task relevance.
+// Reuse this bounded lexical matcher for previews and hydrated records.
+const GENERIC_TERMS = new Set([
+  "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "from",
+  "is", "are", "be", "as", "at", "it", "this", "that", "these", "those", "by",
+  "using", "use", "before", "after", "when", "only", "without", "must", "should",
+  "keep", "existing", "current", "actual", "new", "old", "all", "how", "what",
+  "task", "work", "project", "code", "coding", "implement", "implementation",
+  "review", "fix", "bug", "change", "changes", "feature", "requirements",
+  "rule", "rules", "context", "file", "files", "src", "ts", "js", "mjs", "kt",
+]);
 
 export type LearnRelevanceContext = {
   phase: LearnPhase;
   tool: string;
   terms: string[];
+  hintTerms: string[];
   preferredKinds: LearnKind[];
   projectKey?: string | null;
   agentId?: string | null;
@@ -219,160 +218,208 @@ export function buildLearnRelevanceContext(
   query?: unknown,
 ): LearnRelevanceContext {
   const phase = resolveLearnPhase((args as { phase?: LearnPhase } | null)?.phase, query, tool);
-  const terms = new Set<string>(tokenize(tool, 12));
-  for (const token of tokenize(query, 40)) terms.add(token);
+  const scopeWords = new Set([...tokenize(projectKey, 16), ...tokenize(agentId, 16)]);
+  const meaningful = (token: string) => !GENERIC_TERMS.has(token) && !scopeWords.has(token);
+  const terms = tokenize(query, 96).filter(meaningful).slice(0, 48);
+  const hints = new Set<string>(tool === "learn_prepare" ? [] : tokenize(tool, 12));
   for (const signal of extractRoutingSignals(args, 12)) {
-    for (const token of tokenize(signal, 20)) terms.add(token);
+    const basename = signal.split("/").pop() ?? "";
+    if (basename.includes(".")) for (const token of tokenize(basename, 12)) hints.add(token);
   }
-  if (projectKey) for (const token of tokenize(projectKey, 8)) terms.add(token);
-  if (agentId) for (const token of tokenize(agentId, 8)) terms.add(token);
   return {
-    tool,
-    terms: [...terms].slice(0, 48),
-    preferredKinds: kindPriorityForPhase(phase, tool),
-    phase,
-    projectKey: projectKey || null,
-    agentId: agentId || null,
+    tool, terms, hintTerms: [...hints].filter(meaningful).slice(0, 16),
+    preferredKinds: kindPriorityForPhase(phase, tool), phase,
+    projectKey: projectKey || null, agentId: agentId || null,
   };
 }
 
-function recordScore(
-  record: LearnRecord,
-  ctx: LearnRelevanceContext,
-  nowMs: number,
-  querySet?: Set<string>,
-  precomputedContentTokens?: Set<string>,
-) {
-  let score = Math.max(0, Math.min(100, Number(record.confidence) || 0));
-  if (record.origin === "shared") score += 55;
-  // Usage supports relevance only after enough evaluated reports; new memories
-  // keep equal access to retrieval and never start with a negative penalty.
-  score += usageRoutingAdjustment(record.usage);
-  score += Math.min(24, Math.max(-24, (record.positiveFeedback || 0) * 5 - (record.negativeFeedback || 0) * 7));
+type RetrievalCandidate = {
+  id: string;
+  key: string;
+  kind: string;
+  scope: string;
+  scopeKey: string | null;
+  content: string;
+  updatedAt: string;
+  status?: string;
+  shared?: boolean;
+  quality?: number;
+};
+type Ranked<T> = {
+  value: T;
+  candidate: RetrievalCandidate;
+  required: boolean;
+  topical: number;
+  hints: number;
+  baseline: boolean;
+  specificity: number;
+  kindRank: number;
+};
 
-  if (record.scope === "agent") {
-    score += record.scopeKey && ctx.agentId && record.scopeKey === ctx.agentId ? 34 : 10;
-  } else if (record.scope === "project") {
-    score += record.scopeKey && ctx.projectKey && record.scopeKey === ctx.projectKey ? 28 : 8;
-  } else {
-    score += 6;
-  }
-
-  const kindIndex = ctx.preferredKinds.indexOf(record.kind);
-  if (kindIndex >= 0) score += Math.max(4, 40 - kindIndex * 4);
-
-  const query = querySet ?? new Set(ctx.terms);
-  const keyTokens = new Set(tokenize(record.key, 24));
-  const contentTokens = precomputedContentTokens ?? contentTokenSet(record);
-  score += Math.min(36, tokenOverlap(query, keyTokens) * 12);
-  score += Math.min(16, tokenOverlap(query, contentTokens) * 4);
-
-  const updatedMs = Date.parse(record.updatedAt);
-  if (Number.isFinite(updatedMs)) {
-    const ageDays = Math.max(0, (nowMs - updatedMs) / 86_400_000);
-    score += Math.max(0, 10 - Math.min(10, ageDays / 14));
-  }
-
-  return score;
+function isCodingPhase(ctx: LearnRelevanceContext) {
+  return ctx.phase === "implement" || ctx.phase === "review" || ctx.phase === "test";
 }
 
-type RankedRecord = { record: LearnRecord; score: number; contentTokens: Set<string>; canonicalKey: string };
+function scopeMatches(candidate: RetrievalCandidate, ctx: LearnRelevanceContext) {
+  return candidate.scope === "global" && candidate.scopeKey == null ||
+    candidate.scope === "project" && !!ctx.projectKey && candidate.scopeKey === ctx.projectKey ||
+    candidate.scope === "agent" && !!ctx.agentId && candidate.scopeKey === ctx.agentId;
+}
 
-function scopeCap(scope: LearnRecord["scope"]) {
-  if (scope === "agent") return 4;
-  if (scope === "project") return 8;
-  return 6;
+function phaseMatches(candidate: RetrievalCandidate, ctx: LearnRelevanceContext) {
+  return ctx.phase !== "read" || candidate.kind !== "coding_style";
+}
+
+function isRoutingHint(key: string) {
+  return key === "preferred-agent" || key.startsWith("project-root:");
+}
+
+function baselineCandidate(candidate: RetrievalCandidate, ctx: LearnRelevanceContext) {
+  return !!candidate.shared ||
+    candidate.scope === "global" && (
+      candidate.kind === "work_style" || candidate.kind === "response_style" ||
+      candidate.kind === "coding_style" && isCodingPhase(ctx) ||
+      candidate.kind === "preference" && /^(?:response|work|communication)[-:]/i.test(candidate.key)
+    ) ||
+    candidate.scope === "project" && candidate.kind === "project_context" &&
+      candidate.key.startsWith("project-context:") ||
+    candidate.scope === "agent" && candidate.kind === "agent_context";
+}
+
+function rankCandidates<T>(
+  values: T[], describe: (value: T) => RetrievalCandidate, ctx: LearnRelevanceContext,
+): Ranked<T>[] {
+  const query = new Set(ctx.terms);
+  const hintTerms = new Set(ctx.hintTerms);
+  return values.map(value => ({ value, candidate: describe(value) }))
+    .filter(({ candidate }) => candidate.status !== "deprecated" &&
+      scopeMatches(candidate, ctx) && phaseMatches(candidate, ctx))
+    .map(({ value, candidate }) => {
+      const key = new Set(tokenize(candidate.key, 32));
+      const content = new Set(tokenize(candidate.content, 192));
+      const kindIndex = ctx.preferredKinds.indexOf(candidate.kind as LearnKind);
+      return {
+        value, candidate,
+        required: isRequiredLearnKey(candidate.key),
+        topical: tokenOverlap(query, key) * 4 + tokenOverlap(query, content),
+        hints: tokenOverlap(hintTerms, key) * 4 + tokenOverlap(hintTerms, content),
+        baseline: baselineCandidate(candidate, ctx),
+        specificity: candidate.scope === "global" ? 0 : 1,
+        kindRank: kindIndex < 0 ? ctx.preferredKinds.length : kindIndex,
+      };
+    })
+    .sort((a, b) =>
+      Number(b.required) - Number(a.required) ||
+      b.topical - a.topical ||
+      b.hints - a.hints ||
+      Number(b.baseline) - Number(a.baseline) ||
+      Number(!!b.candidate.shared) - Number(!!a.candidate.shared) ||
+      b.specificity - a.specificity ||
+      a.kindRank - b.kindRank ||
+      Number(a.candidate.status === "needs-review") - Number(b.candidate.status === "needs-review") ||
+      (b.candidate.quality ?? 0) - (a.candidate.quality ?? 0) ||
+      b.candidate.updatedAt.localeCompare(a.candidate.updatedAt) ||
+      a.candidate.id.localeCompare(b.candidate.id)
+    );
+}
+
+// Keep metadata discovery intact for required coverage. Already loaded and
+// retired records must not crowd out new full-content hydration candidates.
+export function selectIndexedLearnCandidates(
+  entries: LearnIndexEntry[], ctx: LearnRelevanceContext, limit: number,
+  loadedMemoryIds: string[] = [], routing = { project: true, agent: true },
+): LearnIndexEntry[] {
+  const loaded = new Set(loadedMemoryIds);
+  const routeNeeded = (key: string) => key === "preferred-agent" ? routing.agent :
+    key.startsWith("project-root:") && routing.project;
+  const ranked = rankCandidates(entries.filter(entry =>
+    !loaded.has(entry.id) || routeNeeded(entry.memory_key)),
+    entry => ({
+      id: entry.id, key: entry.memory_key, kind: entry.kind, scope: entry.scope,
+      scopeKey: entry.scope_key, content: entry.content_preview, updatedAt: entry.updated_at,
+      status: entry.validity_status,
+    }), ctx);
+  const chosen: LearnIndexEntry[] = [];
+  const seen = new Set<string>();
+  const add = (entry: LearnIndexEntry) => {
+    if (chosen.length < limit && !seen.has(entry.id)) {
+      seen.add(entry.id);
+      chosen.push(entry);
+    }
+  };
+  for (const item of ranked) {
+    if (item.value.required_rule && (item.value.phase_mask & learnPhaseMask(ctx.phase))) add(item.value);
+  }
+  for (const item of ranked) if (routeNeeded(item.value.memory_key)) add(item.value);
+  if (isCodingPhase(ctx)) {
+    const coding = ranked.find(item => item.candidate.kind === "coding_style");
+    if (coding) add(coding.value);
+  }
+  for (const item of ranked) add(item.value);
+  return chosen;
+}
+
+type SelectionOptions = { selective?: boolean; codingAlreadyLoaded?: boolean };
+
+function describeRecord(record: LearnRecord): RetrievalCandidate {
+  return {
+    ...record, status: record.validity?.status, shared: record.origin === "shared",
+    // Usage and confidence are tie-breakers, never admission criteria.
+    quality: Math.max(0, Math.min(100, Number(record.confidence) || 0)) +
+      usageRoutingAdjustment(record.usage) +
+      Math.min(24, Math.max(-24, (record.positiveFeedback || 0) * 5 - (record.negativeFeedback || 0) * 7)),
+  };
 }
 
 export function selectRelevantLearnRecords(
-  records: LearnRecord[],
-  ctx: LearnRelevanceContext,
-  limit = DEFAULT_TOP_K,
+  records: LearnRecord[], ctx: LearnRelevanceContext, limit = DEFAULT_TOP_K,
+  options: SelectionOptions = {},
 ): LearnRecord[] {
   const boundedLimit = Math.max(1, Math.min(32, Math.floor(limit) || DEFAULT_TOP_K));
-  // Capture time once so identical timestamps have stable ordering.
-  const nowMs = Date.now();
-  const querySet = new Set(ctx.terms);
-  const ranked: RankedRecord[] = [];
-  for (let i = 0; i < records.length; i++) {
-    const record = records[i];
-    // Card reading does not pre-load coding rules that become relevant in implementation.
-    if (ctx.phase === "read" && record.kind === "coding_style") continue;
-    const contentTokens = contentTokenSet(record);
-    const norm = normalizedKey(record);
-    ranked.push({
-      record,
-      score: recordScore(record, ctx, nowMs, querySet, contentTokens),
-      contentTokens,
-      canonicalKey: norm ? record.kind + "|" + norm : "",
-    });
-  }
-  ranked.sort((a, b) =>
-    b.score - a.score ||
-    b.record.confidence - a.record.confidence ||
-    b.record.updatedAt.localeCompare(a.record.updatedAt) ||
-    a.record.id.localeCompare(b.record.id)
-  );
-
-  const selected: RankedRecord[] = [];
-  const selectedIds = new Set<string>();
-  const selectedByScope = new Map<LearnRecord["scope"], number>();
+  const ranked = rankCandidates(records, describeRecord, ctx);
+  const selected: LearnRecord[] = [];
+  const ids = new Set<string>();
   const canonical = new Set<string>();
-  const deduped = new Set<string>();
-
-  const canAdd = (candidate: RankedRecord, enforceScopeCap: boolean) => {
-    if (candidate.canonicalKey && canonical.has(candidate.canonicalKey)) {
-      deduped.add(candidate.record.id);
-      return false;
-    }
-
-    for (const existing of selected) {
-      if (existing.record.kind !== candidate.record.kind) continue;
-      if (jaccard(existing.contentTokens, candidate.contentTokens) >= 0.88) {
-        deduped.add(candidate.record.id);
-        return false;
-      }
-    }
-
-    if (enforceScopeCap) {
-      const used = selectedByScope.get(candidate.record.scope) || 0;
-      if (used >= scopeCap(candidate.record.scope)) return false;
-    }
-    return true;
+  const exactContents = new Set<string>();
+  const baselineKinds = new Set<string>(options.codingAlreadyLoaded ? ["coding_style"] : []);
+  const topicKey = (record: LearnRecord) => record.kind + "|" + record.key.trim().toLowerCase();
+  const approved = new Set(ranked.filter(item => item.candidate.shared).map(item => topicKey(item.value)));
+  const add = (item: Ranked<LearnRecord>) => {
+    const record = item.value;
+    if (selected.length >= boundedLimit || ids.has(record.id)) return;
+    const key = topicKey(record);
+    // Similar words do not establish identical meaning (allow vs never allow).
+    const content = record.kind + "|" + record.content.trim().replace(/\r\n/g, "\n");
+    if (!item.required && (
+      canonical.has(key) ||
+      !item.candidate.shared && approved.has(key) ||
+      !item.candidate.shared && exactContents.has(content)
+    )) return;
+    selected.push(record);
+    ids.add(record.id);
+    canonical.add(key);
+    exactContents.add(content);
+    if (!item.topical && !item.hints && !item.required) baselineKinds.add(record.kind);
   };
 
-  const add = (candidate: RankedRecord) => {
-    selected.push(candidate);
-    selectedIds.add(candidate.record.id);
-    selectedByScope.set(candidate.record.scope, (selectedByScope.get(candidate.record.scope) || 0) + 1);
-    if (candidate.canonicalKey) canonical.add(candidate.canonicalKey);
-  };
-
-  // Mandatory/core rules always outrank confidence, scope caps and deduplication.
-  // If the count exceeds the caller limit, the envelope reports missing coverage.
-  for (const candidate of ranked) {
-    if (selected.length >= boundedLimit) break;
-    if (isRequiredLearnKey(candidate.record.key)) add(candidate);
+  for (const item of ranked) if (item.required) add(item);
+  // Preserve coding-standard coverage, without forcing another unrelated
+  // standard when one was already delivered in this chat.
+  if (isCodingPhase(ctx) && !options.codingAlreadyLoaded && !selected.some(r => r.kind === "coding_style")) {
+    const coding = ranked.find(item => item.candidate.kind === "coding_style" &&
+      (item.candidate.shared || !approved.has(topicKey(item.value))));
+    if (coding) add(coding);
   }
-
-  // Reserve a slot for coding standards when the same chat moves into code work.
-  if (ctx.phase === "implement" || ctx.phase === "review" || ctx.phase === "test") {
-    const codingStandard = ranked.find((candidate) => candidate.record.kind === "coding_style");
-    if (selected.length < boundedLimit && codingStandard && !selectedIds.has(codingStandard.record.id) && canAdd(codingStandard, true)) add(codingStandard);
+  if (selected.some(record => record.kind === "coding_style")) baselineKinds.add("coding_style");
+  for (const item of ranked) {
+    if (options.selective && !item.required && (
+      isRoutingHint(item.candidate.key) ||
+      !item.topical && !item.hints && (!item.baseline ||
+        !item.candidate.shared && baselineKinds.has(item.candidate.kind))
+    )) continue;
+    add(item);
   }
-
-  for (const candidate of ranked) {
-    if (selected.length >= boundedLimit) break;
-    if (selectedIds.has(candidate.record.id)) continue;
-    if (canAdd(candidate, true)) add(candidate);
-  }
-  for (const candidate of ranked) {
-    if (selected.length >= boundedLimit) break;
-    if (selectedIds.has(candidate.record.id) || deduped.has(candidate.record.id)) continue;
-    if (canAdd(candidate, false)) add(candidate);
-  }
-
-  return selected.map((item) => item.record);
+  return selected;
 }
 
 export function buildRelevantLearnEnvelope(
@@ -381,11 +428,12 @@ export function buildRelevantLearnEnvelope(
   ctx: LearnRelevanceContext,
   limit = DEFAULT_TOP_K,
   optionalContentLimit?: number,
+  options: SelectionOptions = {},
 ): LearnedContextEnvelope | null {
   const boundedLimit = Math.max(1, Math.min(32, Math.floor(limit) || DEFAULT_TOP_K));
   // Allow a few replacements when an optional memory contributes no new statements.
-  // Ranking/hydration remain unchanged; this does not add Learning DO requests.
-  const ranked = selectRelevantLearnRecords(records, ctx, Math.min(32, boundedLimit + 8));
+  // A limit is a ceiling; selective preparation may return fewer useful items.
+  const ranked = selectRelevantLearnRecords(records, ctx, Math.min(32, boundedLimit + 8), options);
   if (!ranked.length) return null;
 
   const items: PreparedLearnContent[] = [];
@@ -494,7 +542,7 @@ export function withRequiredLearnCoverage(
 
   // Shared approved rules originate from the group service rather than the private index.
   for (const record of availableRecords) {
-    if (!isRequiredLearnKey(record.key)) continue;
+    if (!isRequiredLearnKey(record.key) || !scopeMatches(record, ctx) || !phaseMatches(record, ctx)) continue;
     requiredKeys.add(record.key);
     if (record.validity?.status === "needs-review") needsReviewKeys.add(record.key);
     if (record.validity?.status === "deprecated") missingKeys.add(record.key);
@@ -511,7 +559,8 @@ export function withRequiredLearnCoverage(
   if (["implement", "review", "test"].includes(ctx.phase)) {
     const codingIds = indexEntries.filter(entry => entry.kind === "coding_style" &&
       entry.validity_status !== "deprecated").map(entry => entry.id);
-    const sharedCoding = availableRecords.filter(record => record.kind === "coding_style");
+    const sharedCoding = availableRecords.filter(record => record.kind === "coding_style" &&
+      record.validity?.status !== "deprecated" && scopeMatches(record, ctx));
     if (codingIds.length || sharedCoding.length) {
       requiredKeys.add("coding_style");
       if (!base.items.some(item => item.kind === "coding_style") &&

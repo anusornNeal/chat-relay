@@ -241,6 +241,20 @@ try {
   assert.equal(calls.filter((path) => path === "/usage/prepare").length, 2);
   assert.equal(calls.filter((path) => path === "/usage/report").length, 3);
 
+  await post("/put",{key:"unrelated-dashboard-style",kind:"workflow",scope:"global",
+    content:"Prefer CSS colors and sidebar navigation.",confidence:100});
+  const topical=await post("/put",{key:"calendar-resume-refresh",kind:"problem_solving",scope:"global",
+    content:"Calendar resume refresh must preserve cached entries.",confidence:1});
+  for (const limit of [undefined,8]) {
+    const focused=parseTool(await client.callTool({name:"learn_prepare",arguments:{
+      query:"Calendar resume refresh",phase:"read",...(limit===undefined?{}:{limit}),
+    }}));
+    assert.deepEqual(focused.preparedContext.items.map(item=>item.id),[topical.item.id],
+      "actual MCP preparation must not fill spare slots with unrelated Learn");
+    assert.ok(focused.usageReceiptId);
+    await client.callTool({name:"learn_usage_report",arguments:{receiptId:focused.usageReceiptId,appliedMemoryIds:[]}});
+  }
+
   for (const content of ["Keep session status readable", "Show the actual change; password=fixture-sensitive"]) {
     const saved = parseTool(await client.callTool({
       name: "learn_put",

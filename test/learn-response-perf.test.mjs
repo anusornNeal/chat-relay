@@ -67,7 +67,7 @@ for (const user of ["user-perf-alpha","user-perf-bravo"]) {
   for(let n=0;n<15;n++)await post(user,"/put",{
     key:"optional-"+n,scope:n%2?"global":"project",scopeKey:n%2?undefined:"chat-relay",
     kind:n%3===0?"workflow":"tool_pattern",
-    content:unique+" useful but optional "+n+": "+("Prefer bounded tools, evidence driven testing and project scoped data. ".repeat(10)),
+    content:unique+" useful but optional "+n+": "+("Performance: prefer bounded tools, evidence driven testing and project scoped data. ".repeat(10)),
   });
 }
 function parseResult(data) {

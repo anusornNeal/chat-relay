@@ -5,6 +5,8 @@ import { SharedLearnGroups } from "./shared-learn";
 import { calculateLearnUsage, type LearnUsage } from "./learn-usage";
 import { LearnUsageStore } from "./learn-usage-store";
 import { LearnIndexStore } from "./learn-index-store";
+import { buildLearnRelevanceContext, selectIndexedLearnCandidates } from "./learning-relevance";
+import { learnPhaseMask } from "./learn-phase";
 import { LearnLifecycleStore, type LearnValidity } from "./learn-lifecycle";
 
 export type LearnScope = "global" | "project" | "agent";
@@ -919,35 +921,19 @@ export class Learning extends DurableObject {
     if (!selectors.length) {
       return Response.json({ items: [], entries: [], resolvedProjectKey, strategy: "indexed-candidates-v2" });
     }
-    const phase = cleanText(body.phase, 20);
-    const bit = phase === "read" ? 1 : phase === "plan" ? 2 :
-      phase === "implement" ? 4 : phase === "review" ? 8 : phase === "test" ? 16 : 31;
-    const terms = [...new Set(String(body.query || "").toLowerCase()
-      .split(/[^a-z0-9\u0E00-\u0E7F]+/).filter(word => word.length > 2))].slice(0, 32);
+    const relevance = buildLearnRelevanceContext(
+      cleanText(body.toolHint, 80) || "learn_prepare", body, resolvedProjectKey,
+      selectors.find(s => s.scope === "agent")?.scopeKey ?? null, body.query,
+    );
+    const bit = learnPhaseMask(relevance.phase);
     const entries = this.index.discover(selectors, MAX_MEMORIES);
     const cap = boundedInt(body.candidateLimit, 96, 8, 128);
-    const isWorkflowPhase = phase === "plan" || phase === "read";
-    const isCodePhase = phase === "implement" || phase === "review" || phase === "test";
-    const scored = entries.map((entry) => {
-      const text = (entry.memory_key + " " + entry.content_preview).toLowerCase();
-      let matches = 0;
-      for (let i = 0; i < terms.length; i++) {
-        if (text.includes(terms[i])) matches++;
-      }
-      const phaseMatch = (entry.phase_mask & bit) !== 0;
-      const score = entry.required_rule * (phaseMatch ? 10_000 : 0) +
-        (isWorkflowPhase && entry.kind === "workflow" ? 250 : 0) +
-        (isCodePhase && entry.kind === "coding_style" ? 300 : 0) +
-        (entry.memory_key === "preferred-agent" || entry.memory_key.startsWith("project-root:") ? 230 : 0) +
-        (entry.scope === "project" ? 50 : entry.scope === "agent" ? 40 : 0) +
-        Math.min(240, matches * 30);
-      return { entry, score };
+    const loadedMemoryIds = Array.isArray(body.loadedMemoryIds)
+      ? body.loadedMemoryIds.slice(0, 64).filter((id: unknown): id is string => typeof id === "string") : [];
+    const chosen = selectIndexedLearnCandidates(entries, relevance, cap, loadedMemoryIds, {
+      project: body.needsProjectRouting !== false,
+      agent: body.needsAgentRouting !== false,
     });
-    scored.sort((a, b) =>
-      b.score - a.score || b.entry.updated_at.localeCompare(a.entry.updated_at) || a.entry.id.localeCompare(b.entry.id),
-    );
-    const ranked = scored.map((item) => item.entry);
-    const chosen = ranked.slice(0, cap);
     const ids = chosen.map(entry => entry.id);
     const rows = ids.length ? this.ctx.storage.sql.exec<any>(
       `SELECT m.*,l.status AS validity_status,l.revision AS validity_revision
@@ -956,7 +942,7 @@ export class Learning extends DurableObject {
     ).toArray() : [];
     const records = new Map(rows.map(row => [String(row.id), rowToRecord(row)]));
     const items = ids.map(id => records.get(id)).filter((item): item is LearnRecord => Boolean(item));
-    const requiredUnavailable = ranked.filter(entry => entry.required_rule && (entry.phase_mask & bit) !== 0)
+    const requiredUnavailable = entries.filter(entry => entry.required_rule && (entry.phase_mask & bit) !== 0 && !loadedMemoryIds.includes(entry.id))
       .filter(entry => !ids.includes(entry.id)).map(entry => entry.id);
     return Response.json({
       items, entries, candidateTotal: entries.length, hydrated: items.length,
