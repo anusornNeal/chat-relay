@@ -72,6 +72,13 @@ export class AgentConnectionState {
     this.reconnectCount = 0;
     this.nextReconnectAt = null;
     this.nextReconnectDelayMs = null;
+    this.lastDisconnectedMs = null;
+    this.lastRecoveryMs = null;
+    this.disconnectsWithInFlight = 0;
+    this.inFlightAtDisconnectTotal = 0;
+    this.mutatingInFlightAtDisconnect = 0;
+    this.responsesDroppedAfterDisconnect = 0;
+    this.mutatingResponsesDropped = 0;
   }
 
   markConnecting(now = Date.now()) {
@@ -84,8 +91,13 @@ export class AgentConnectionState {
   }
 
   markConnected(now = Date.now()) {
+    const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    if (this.lastDisconnectedMs !== null) {
+      this.lastRecoveryMs = Math.max(0, Math.trunc(nowMs - this.lastDisconnectedMs));
+      this.lastDisconnectedMs = null;
+    }
     this.state = "connected";
-    this.connectedAt = isoTime(now);
+    this.connectedAt = isoTime(nowMs);
     this.socketErrorForConnection = null;
     this.disconnectedAt = null;
     this.serverConnectionGeneration = null;
@@ -100,20 +112,39 @@ export class AgentConnectionState {
 
   markDisconnected(code, reason, now = Date.now()) {
     this.state = "waiting";
-    const disconnectedAt = isoTime(now);
+    const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    const disconnectedAt = isoTime(nowMs);
     const connectedAtMs = this.connectedAt ? Date.parse(this.connectedAt) : NaN;
     this.disconnectedAt = disconnectedAt;
     this.lastDisconnectedAt = disconnectedAt;
+    this.lastDisconnectedMs = nowMs;
     const closeCode = code === null || code === undefined ? NaN : Number(code);
     this.lastCloseCode = Number.isFinite(closeCode) ? closeCode : null;
     this.lastDisconnectReason = safeConnectionReason(reason);
     this.lastDisconnectCategory = classifySocketDisconnect(this.lastCloseCode, this.lastDisconnectReason, this.socketErrorForConnection);
     this.lastConnectionDurationMs = Number.isFinite(connectedAtMs)
-      ? Math.max(0, Math.trunc(Number(now) - connectedAtMs))
+      ? Math.max(0, Math.trunc(nowMs - connectedAtMs))
       : null;
     this.connectedAt = null;
     this.reconnectAttempt += 1;
     this.reconnectCount += 1;
+  }
+
+  recordDisconnectImpact({ inFlightCount = 0, mutatingInFlightCount = 0 } = {}) {
+    const inFlight = boundedInteger(inFlightCount, 0, 0, 10_000);
+    const mutating = boundedInteger(mutatingInFlightCount, 0, 0, inFlight);
+    if (inFlight > 0) {
+      this.disconnectsWithInFlight = Math.min(1_000_000, this.disconnectsWithInFlight + 1);
+      this.inFlightAtDisconnectTotal = Math.min(1_000_000, this.inFlightAtDisconnectTotal + inFlight);
+      this.mutatingInFlightAtDisconnect = Math.min(1_000_000, this.mutatingInFlightAtDisconnect + mutating);
+    }
+  }
+
+  recordDroppedResponse({ mutating = false } = {}) {
+    this.responsesDroppedAfterDisconnect = Math.min(1_000_000, this.responsesDroppedAfterDisconnect + 1);
+    if (mutating) {
+      this.mutatingResponsesDropped = Math.min(1_000_000, this.mutatingResponsesDropped + 1);
+    }
   }
 
   disconnectDelay(code, reason, { now = Date.now(), fastMs = 250, stableMs = 30_000, random = Math.random } = {}) {
@@ -193,6 +224,12 @@ export class AgentConnectionState {
       reconnectCount: this.reconnectCount,
       nextReconnectAt: this.nextReconnectAt,
       nextReconnectDelayMs: this.nextReconnectDelayMs,
+      lastRecoveryMs: this.lastRecoveryMs,
+      disconnectsWithInFlight: this.disconnectsWithInFlight,
+      inFlightAtDisconnectTotal: this.inFlightAtDisconnectTotal,
+      mutatingInFlightAtDisconnect: this.mutatingInFlightAtDisconnect,
+      responsesDroppedAfterDisconnect: this.responsesDroppedAfterDisconnect,
+      mutatingResponsesDropped: this.mutatingResponsesDropped,
       baseReconnectMs: this.baseReconnectMs,
       maxReconnectMs: this.maxReconnectMs,
       heartbeatMs: this.heartbeatMs,

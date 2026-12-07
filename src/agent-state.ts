@@ -33,6 +33,12 @@ export type AgentSocketAttachment = {
     lastSocketError: string | null;
     serverConnectionGeneration?: number | null;
     lastConnectionDurationMs: number | null;
+    lastRecoveryMs?: number | null;
+    disconnectsWithInFlight?: number;
+    inFlightAtDisconnectTotal?: number;
+    mutatingInFlightAtDisconnect?: number;
+    responsesDroppedAfterDisconnect?: number;
+    mutatingResponsesDropped?: number;
     queues: Record<string, { concurrency: number; active: number; queued: number; maxQueued: number; queueTimeoutMs: number }>;
   };
 };
@@ -50,6 +56,7 @@ export type AgentDiagnostics = {
     type: AgentConnectionEventType;
     at: string;
     closeCode?: number;
+    inFlightCount?: number;
   }>;
   processEpochs: Array<{
     processStartedAt: string | null;
@@ -102,14 +109,16 @@ export function normalizeAgentDiagnosticReason(value: unknown): string | null {
 
 export function appendAgentConnectionEvent(
   diagnostics: AgentDiagnostics | null | undefined,
-  event: { type: AgentConnectionEventType; at?: number; closeCode?: unknown },
+  event: { type: AgentConnectionEventType; at?: number; closeCode?: unknown; inFlightCount?: unknown },
 ): AgentDiagnostics {
   const current = diagnostics?.version === 1 ? diagnostics : emptyAgentDiagnostics();
   const closeCode = Number(event.closeCode);
+  const inFlight = Number(event.inFlightCount);
   const entry = {
     type: event.type,
     at: new Date(typeof event.at === "number" && Number.isFinite(event.at) ? event.at : Date.now()).toISOString(),
     ...(Number.isInteger(closeCode) && closeCode >= 0 && closeCode <= 4999 ? { closeCode } : {}),
+    ...(Number.isInteger(inFlight) && inFlight > 0 ? { inFlightCount: Math.min(inFlight, 10_000) } : {}),
   };
   const disconnected = event.type !== "accepted";
   return {
@@ -260,6 +269,7 @@ export function normalizeAgentHealth(value: any) {
     ? NaN
     : Number(value.serverConnectionGeneration);
   const duration = value?.lastConnectionDurationMs === null || value?.lastConnectionDurationMs === undefined ? NaN : Number(value.lastConnectionDurationMs);
+  const recovery = value?.lastRecoveryMs === null || value?.lastRecoveryMs === undefined ? NaN : Number(value.lastRecoveryMs);
   return {
     reconnectCount: bounded(value?.reconnectCount, 1_000_000),
     reconnectAttempt: bounded(value?.reconnectAttempt, 1_000_000),
@@ -271,6 +281,12 @@ export function normalizeAgentHealth(value: any) {
     lastSocketError: normalizeAgentDiagnosticReason(value?.lastSocketError),
     serverConnectionGeneration: Number.isSafeInteger(generation) && generation > 0 ? generation : null,
     lastConnectionDurationMs: Number.isFinite(duration) && duration >= 0 ? Math.min(Math.trunc(duration), 365 * 24 * 60 * 60 * 1000) : null,
+    lastRecoveryMs: Number.isFinite(recovery) && recovery >= 0 ? Math.min(Math.trunc(recovery), 365 * 24 * 60 * 60 * 1000) : null,
+    disconnectsWithInFlight: bounded(value?.disconnectsWithInFlight, 1_000_000),
+    inFlightAtDisconnectTotal: bounded(value?.inFlightAtDisconnectTotal, 1_000_000),
+    mutatingInFlightAtDisconnect: bounded(value?.mutatingInFlightAtDisconnect, 1_000_000),
+    responsesDroppedAfterDisconnect: bounded(value?.responsesDroppedAfterDisconnect, 1_000_000),
+    mutatingResponsesDropped: bounded(value?.mutatingResponsesDropped, 1_000_000),
     queues,
   };
 }

@@ -163,9 +163,15 @@ const heartbeatAckWatchdog = new HeartbeatAckWatchdog({
 // holds agent-wide effects, reject overlapping legacy mutations. Existing
 // legacy terminal sessions/batches must finish before a new owned job starts.
 let legacyEffectsInFlight=0;
+const inFlightRequests = new Map();
 const LEGACY_EFFECTS=new Set(["fs.editMany","fs.write","fs.edit","fs.mkdir","fs.move","fs.delete","git.worktree.cleanup","process.kill",
   "desktop.clipboard.write","desktop.window.focus","desktop.mouse.click_image","desktop.mouse.click","desktop.keyboard.input","desktop.step",
   "terminal.exec","terminal.exec.compact","terminal.batch.start","terminal.batch.cancel","terminal.start","terminal.shell.start","terminal.write","terminal.kill"]);
+const MUTATING_FULL_OPERATIONS = new Set(["full.workspace.edit", "full.job.start", "full.job.cancel", "full.desktop.step", "full.session.delete"]);
+function isMutatingPayload(action, payload) {
+  if (LEGACY_EFFECTS.has(action)) return true;
+  return action === "full.invoke" && MUTATING_FULL_OPERATIONS.has(payload?.operation);
+}
 function legacyBusy(){
   if(legacyEffectsInFlight)return true;
   const observed=terminals.observability();
@@ -456,6 +462,12 @@ function sendHeartbeat(socket) {
         lastConnectionDurationMs: connectionState.lastConnectionDurationMs,
         lastSocketError: connectionState.lastSocketError,
         serverConnectionGeneration: connectionState.serverConnectionGeneration,
+        lastRecoveryMs: connectionState.lastRecoveryMs,
+        disconnectsWithInFlight: connectionState.disconnectsWithInFlight,
+        inFlightAtDisconnectTotal: connectionState.inFlightAtDisconnectTotal,
+        mutatingInFlightAtDisconnect: connectionState.mutatingInFlightAtDisconnect,
+        responsesDroppedAfterDisconnect: connectionState.responsesDroppedAfterDisconnect,
+        mutatingResponsesDropped: connectionState.mutatingResponsesDropped,
         heartbeatAckWatchdog: heartbeatAckWatchdog.snapshot(now),
         queues: scheduler.snapshot(),
       },
@@ -631,6 +643,8 @@ function connect() {
     fullEvents?.publish("tool.accepted", message.requestId, action, message.payload?.observability);
     let scheduleMeta = { lane: "unknown", queueWaitMs: 0, queueDepthAtStart: 0, activeAtStart: 0 };
     let handlerDurationMs = 0;
+    const mutating = isMutatingPayload(action, message.payload);
+    inFlightRequests.set(message.requestId, { socket, action, mutating, startedAt });
     try {
       const schedulingAction = (action === "terminal.read" || action === "terminal.read.compact") && Number(message.payload?.waitMs) > 0
         ? "terminal.read.wait" : action;
@@ -658,8 +672,12 @@ function connect() {
         : result;
       const serialized = serializeResponse(message.requestId, advised, responseMeta);
       // Flush the wire response before local usage, diff capture, and monitor UI bookkeeping.
+      let delivered = false;
       if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
-        try { socket.send(serialized.text); } catch {}
+        try { socket.send(serialized.text); delivered = true; } catch {}
+      }
+      if (!delivered) {
+        connectionState.recordDroppedResponse({ mutating });
       }
       const durationMs = Date.now() - startedAt;
       const timing = recentTiming(result?.timing);
@@ -681,6 +699,7 @@ function connect() {
         ...(timing ? { timing } : {}),
         ...(typeof result?.execMode === "string" ? { execMode: result.execMode } : {}),
         ok: !(result && typeof result === "object" && result.ok === false),
+        ...(result && typeof result === "object" && result.ok === false && result.error ? { error: String(result.error) } : {}),
       };
       const responseBytes = serialized.bytes;
       try { usage.record({ ...recentEntry, requestBytes, responseBytes }, message.payload, result); } catch {}
@@ -719,8 +738,12 @@ function connect() {
       };
       const advisedError = { ...errorPayload, ...toolErrorGuidance(action, errorPayload.error, message.payload) };
       const serializedError = serializeResponse(message.requestId, advisedError);
+      let deliveredError = false;
       if (socket === activeSocket && socket.readyState === WebSocket.OPEN) {
-        try { socket.send(serializedError.text); } catch {}
+        try { socket.send(serializedError.text); deliveredError = true; } catch {}
+      }
+      if (!deliveredError) {
+        connectionState.recordDroppedResponse({ mutating });
       }
       const durationMs = Date.now() - startedAt;
       const recentEntry = {
@@ -746,6 +769,8 @@ function connect() {
         error: errorPayload.error,
       },captured(errorPayload));
       fullEvents?.publish("tool.completed", message.requestId, action, message.payload?.observability, { ok: false, durationMs });
+    } finally {
+      inFlightRequests.delete(message.requestId);
     }
   });
 
@@ -766,6 +791,15 @@ function connect() {
 
   socket.on("close", (code, reason) => {
     if (socket !== activeSocket) return;
+    let inFlightCount = 0;
+    let mutatingInFlightCount = 0;
+    for (const entry of inFlightRequests.values()) {
+      if (entry.socket === socket) {
+        inFlightCount++;
+        if (entry.mutating) mutatingInFlightCount++;
+      }
+    }
+    connectionState.recordDisconnectImpact({ inFlightCount, mutatingInFlightCount });
     activeSocket = null;
     stopHeartbeat();
     const reasonText = reason.toString();
@@ -853,7 +887,7 @@ function exitWithFullDrain(code,delay=0) {
 
 process.once("SIGINT", () => shutdown("SIGINT"));
 process.once("SIGTERM", () => shutdown("SIGTERM"));
-process.once("exit", () => { fullEvents?.close(); usage.close(); terminals.close(); desktop.close(); });
+process.once("exit", () => { fullEvents?.close(); usage.close(); terminals.close(); desktop.close(); void files.close(); });
 
 if(fullBootstrap){
   // Runner IPC is private to the parent/child pair, not the relay socket.

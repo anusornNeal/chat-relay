@@ -35,6 +35,70 @@ const COUNTERS = [
   "calls", "failed", "durationMs", "requestBytes", "responseBytes", "batchRequested", "batchProcessed",
   "batchSucceeded", "readBatches", "requestedReadItems", "readItems", "estimatedSavedReadCalls",
 ];
+export const ERROR_CATEGORIES = [
+  "expected_nonzero",
+  "security_rejected",
+  "edit_mismatch",
+  "invalid_input",
+  "timeout",
+  "internal_error",
+];
+const emptyErrors = () => Object.fromEntries(ERROR_CATEGORIES.map(key => [key, 0]));
+function mergeErrors(target, source) {
+  for (const key of ERROR_CATEGORIES) {
+    target[key] = increment(target[key], boundedCount(source?.[key]));
+  }
+  return target;
+}
+
+export function classifyToolError(action, entry = {}, result = null) {
+  if (entry?.ok !== false) return null;
+  const raw = String(entry?.error || result?.errorCode || result?.error || "").trim();
+  const code = raw.split(":", 1)[0].toLowerCase();
+  const lower = raw.toLowerCase();
+
+  if ([
+    "command_blocked", "path_not_allowed", "path_outside_base", "cannot_delete_root",
+    "terminal_disabled", "desktop_disabled", "full_scoped_effect_active",
+    "agent_draining", "agent_restarting", "agent_upgrading",
+  ].includes(code)) {
+    return "security_rejected";
+  }
+
+  if ([
+    "replacement_count_mismatch", "batch_edit_partial_failure", "target_changed", "duplicate_batch_target",
+  ].includes(code)) {
+    return "edit_mismatch";
+  }
+
+  if (code.includes("timeout") || lower.includes("timed out")) {
+    return "timeout";
+  }
+
+  const normalizedAction = actionKey(action);
+  if (normalizedAction === "terminal.exec" && Number.isInteger(result?.exitCode) && result.exitCode !== 0) {
+    return "expected_nonzero";
+  }
+  if (normalizedAction === "terminal.exec" && /^command failed with exit code -?\d+$/i.test(raw)) {
+    return "expected_nonzero";
+  }
+
+  if (
+    code.startsWith("invalid_")
+    || [
+      "enoent", "eexist", "enotdir", "eisdir", "not_a_file", "not_a_directory",
+      "file_too_large", "line_too_large", "content_too_large", "artifact_too_large",
+      "artifact_empty", "binary_file_not_supported", "relative_path_required",
+      "base_not_directory", "too_many_batch_searches", "too_many_batch_edits",
+      "edit_batch_too_large", "search_not_found", "unknown_action", "session_not_found",
+      "unsupported_search_target",
+    ].includes(code)
+  ) {
+    return "invalid_input";
+  }
+
+  return "internal_error";
+}
 const empty = () => Object.fromEntries(COUNTERS.map(key => [key, 0]));
 const boundedCount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const dayKey = ms => new Date(ms).toISOString().slice(0, 10);
@@ -144,6 +208,7 @@ export class LocalUsageHistory {
     this.retained = 0;
     this.days = new Map();
     this.pollDays = new Map();
+    this.errorDays = new Map();
     this.activeTerminalReads = 0;
     this.lastDay = null;
     this.dirty = false;
@@ -161,6 +226,9 @@ export class LocalUsageHistory {
     }
     for(const key of this.pollDays.keys()) if(key<earliest||key>latest){
       this.pollDays.delete(key);this.dirty=true;
+    }
+    for (const key of this.errorDays.keys()) if (key < earliest || key > latest) {
+      this.errorDays.delete(key); this.dirty = true;
     }
     this.lastDay = latest;
   }
@@ -183,6 +251,11 @@ export class LocalUsageHistory {
       }
       for(const [day,row] of Object.entries(parsed.terminalReads??{})) {
         if(/^\d{4}-\d{2}-\d{2}$/.test(day)&&row&&typeof row==="object") this.pollDays.set(day,mergePoll(emptyPoll(),row));
+      }
+      for (const [day, row] of Object.entries(parsed.errorCategories ?? {})) {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(day) && row && typeof row === "object") {
+          this.errorDays.set(day, mergeErrors(emptyErrors(), row));
+        }
       }
       this.#prune();
     } catch (error) {
@@ -210,6 +283,12 @@ export class LocalUsageHistory {
     let row = rows.get(action);
     if (!row) { row = empty(); rows.set(action, row); }
     add(row, measure(action, entry, payload, result));
+    const errorCategory = classifyToolError(action, entry, result);
+    if (errorCategory) {
+      let errors = this.errorDays.get(day);
+      if (!errors) { errors = emptyErrors(); this.errorDays.set(day, errors); }
+      errors[errorCategory] = increment(errors[errorCategory]);
+    }
     this.dirty = true;
     this.#schedule();
   }
@@ -339,6 +418,10 @@ export class LocalUsageHistory {
       .sort((a, b) => b.calls - a.calls || a.action.localeCompare(b.action));
     const terminalReads=emptyPoll();
     for(const [day,row] of this.pollDays) if(day>=from&&day<=through)mergePoll(terminalReads,row);
+    const errorCategories = emptyErrors();
+    for (const [day, row] of this.errorDays) {
+      if (day >= from && day <= through) mergeErrors(errorCategories, row);
+    }
     const pollStats={...terminalReads,waitBucketUpperBoundsMs:[...WAIT_BUCKETS,null],
       averageRequestedWaitMs:terminalReads.reads?terminalReads.requestedWaitTotalMs/terminalReads.reads:null,
       averageActualWaitMs:terminalReads.reads?terminalReads.actualWaitTotalMs/terminalReads.reads:null,
@@ -349,7 +432,7 @@ export class LocalUsageHistory {
     const batchReadItems = batchReads.reduce((sum, row) => sum + row.readItems, 0);
     return { retentionDays: RETENTION_DAYS, days, from, through, timezone: "UTC",
       persistence: this.persistence, ...(this.loadWarning ? { warning: this.loadWarning } : {}),
-      recentRetained: this.retained, totals, byTool, daily, batchReadItems, terminalReads:pollStats,
+      recentRetained: this.retained, totals, byTool, daily, errorCategories, batchReadItems, terminalReads:pollStats,
       observedBatchReadCallShare: totals.readBatches + (tools.get("fs.read")?.calls || 0) > 0
         ? totals.readBatches / (totals.readBatches + (tools.get("fs.read")?.calls || 0)) : null,
       averageSuccessfulReadsPerBatch: totals.readBatches ? batchReadItems / totals.readBatches : null };
@@ -358,8 +441,12 @@ export class LocalUsageHistory {
   flush() {
     if (!this.file || !this.dirty) return;
     this.#prune();
-    const snapshot = { version: 1, days: Object.fromEntries([...this.days]
-      .map(([day, tools]) => [day, Object.fromEntries(tools)])), terminalReads:Object.fromEntries(this.pollDays) };
+    const snapshot = {
+      version: 1,
+      days: Object.fromEntries([...this.days].map(([day, tools]) => [day, Object.fromEntries(tools)])),
+      terminalReads: Object.fromEntries(this.pollDays),
+      errorCategories: Object.fromEntries(this.errorDays),
+    };
     const text = JSON.stringify(snapshot);
     const temporary = this.file + "." + randomUUID() + ".tmp";
     try {

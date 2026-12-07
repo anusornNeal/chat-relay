@@ -251,8 +251,8 @@ export class Relay extends DurableObject {
     return safeWrite;
   }
 
-  private recordConnectionEvent(type: AgentConnectionEventType, closeCode?: number): Promise<void> {
-    return this.queueDiagnosticsUpdate((current) => appendAgentConnectionEvent(current, { type, closeCode }));
+  private recordConnectionEvent(type: AgentConnectionEventType, closeCode?: number, inFlightCount?: number): Promise<void> {
+    return this.queueDiagnosticsUpdate((current) => appendAgentConnectionEvent(current, { type, closeCode, inFlightCount }));
   }
 
   private async agentStatus(): Promise<Response> {
@@ -692,9 +692,10 @@ export class Relay extends DurableObject {
 
   private disconnect(socket: WebSocket, type: "closed" | "error" = "closed", closeCode?: number): void {
     if (!isAuthoritativeAgentSocket(socket, this.resolveAgent())) return;
+    const inFlightCount = this.pending.size;
     this.agent = null;
     this.failPending(503, "agent_disconnected");
-    this.recordConnectionEvent(type, closeCode);
+    this.recordConnectionEvent(type, closeCode, inFlightCount);
     this.ctx.waitUntil(publishDashboard(this.relayEnv, ["overview", "users", "agents"]));
   }
 
