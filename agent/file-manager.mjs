@@ -27,6 +27,9 @@ const ARTIFACT_MIME_TYPES = new Map([
 
 const MAX_READ_RESPONSE_BYTES = 48 * 1024;
 const MIN_READ_RESPONSE_BYTES = 1024;
+const TAIL_CHUNK_BYTES = 16 * 1024;
+const MAX_TAIL_SCAN_BYTES = 512 * 1024;
+const MAX_TAIL_LINES = 1000;
 const MAX_WRITE_BYTES = 256 * 1024;
 const MAX_SEARCH_FILES = 5000;
 const MAX_SEARCH_FIRST_PAGE_RESULTS = 20;
@@ -75,6 +78,63 @@ async function matchSearchContent(fullPath, needle, captureContent = false) {
     preview: content.slice(index, index + 240),
   };
   return captureContent ? { match, content } : match;
+}
+
+function parseTailLines(value) {
+  const numeric = Number(value);
+  if (!Number.isInteger(numeric) || numeric < 1 || numeric > MAX_TAIL_LINES) {
+    throw new Error("invalid_read_range");
+  }
+  return numeric;
+}
+
+function formatTailLines(loaded, requestedTail, maxBytes = DEFAULT_READ_RESPONSE_BYTES) {
+  const count = parseTailLines(requestedTail);
+  const contentBudget = boundedReadBytes(maxBytes, DEFAULT_READ_RESPONSE_BYTES);
+  const candidateEntries = loaded.entries.slice(-count);
+  const selectedRev = [];
+  let contentBytes = 0;
+  let truncatedByBudget = false;
+
+  for (let index = candidateEntries.length - 1; index >= 0; index--) {
+    const entry = candidateEntries[index];
+    const lineBytes = Buffer.byteLength(entry.text, "utf8");
+    const nextBytes = lineBytes + (selectedRev.length === 0 ? 0 : 1);
+    if (contentBytes + nextBytes > contentBudget) {
+      if (selectedRev.length === 0) {
+        const buf = Buffer.from(entry.text, "utf8");
+        let cut = Math.max(0, buf.length - contentBudget);
+        while (cut < buf.length && (buf[cut] & 0xc0) === 0x80) cut++;
+        const tailSlice = buf.subarray(cut);
+        selectedRev.push({ text: tailSlice.toString("utf8"), byteStart: entry.byteStart + cut });
+        contentBytes = tailSlice.length;
+      }
+      truncatedByBudget = true;
+      break;
+    }
+    selectedRev.push(entry);
+    contentBytes += nextBytes;
+  }
+
+  const selected = selectedRev.reverse();
+  const truncated = truncatedByBudget
+    || loaded.truncatedByScan
+    || (!loaded.reachedStartOfFile && loaded.entries.length < count);
+  const startByte = selected.length > 0 ? selected[0].byteStart : loaded.scannedFromByte;
+
+  return {
+    path: loaded.target,
+    mode: "tail",
+    requestedTail: count,
+    length: selected.length,
+    totalLines: loaded.reachedStartOfFile ? loaded.entries.length : null,
+    content: selected.map((entry) => entry.text).join("\n"),
+    contentBytes,
+    truncated,
+    startByte,
+    snapshotSize: loaded.snapshotSize,
+    nextOffset: null,
+  };
 }
 
 function formatReadLines(target, lines, offset = 0, length = 200, maxBytes = DEFAULT_READ_RESPONSE_BYTES) {
@@ -350,9 +410,116 @@ export class FileManager {
     return { target, lines: text.split(/\r?\n/) };
   }
 
-  async read(input, offset = 0, length = 200, maxBytes = DEFAULT_READ_RESPONSE_BYTES) {
+  async #loadFileTail(input, tail) {
+    const count = parseTailLines(tail);
+    const target = await this.#resolveExisting(input);
+    const handle = await fs.open(target, "r");
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) throw new Error("not_a_file");
+      const snapshotSize = info.size;
+      if (snapshotSize === 0) {
+        return {
+          target,
+          entries: [],
+          reachedStartOfFile: true,
+          snapshotSize: 0,
+          scannedFromByte: 0,
+          truncatedByScan: false,
+        };
+      }
+
+      const scanBudget = Math.min(snapshotSize, MAX_TAIL_SCAN_BYTES);
+      let cursor = snapshotSize;
+      let scannedBytes = 0;
+      const chunks = [];
+      let newlineCount = 0;
+      let atEof = true;
+
+      while (cursor > 0 && scannedBytes < scanBudget) {
+        const toRead = Math.min(TAIL_CHUNK_BYTES, cursor, scanBudget - scannedBytes);
+        const nextCursor = cursor - toRead;
+        const buf = Buffer.allocUnsafe(toRead);
+        const { bytesRead } = await handle.read(buf, 0, toRead, nextCursor);
+        if (bytesRead <= 0) break;
+        const slice = bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+        if (slice.includes(0)) throw new Error("binary_file_not_supported");
+
+        const limit = atEof && slice[slice.length - 1] === 0x0a ? slice.length - 1 : slice.length;
+        atEof = false;
+        for (let i = 0; i < limit; i++) {
+          if (slice[i] === 0x0a) newlineCount++;
+        }
+
+        chunks.push(slice);
+        cursor = nextCursor;
+        scannedBytes += bytesRead;
+        if (newlineCount >= count + 1) break;
+      }
+
+      let combined = Buffer.concat(chunks.reverse());
+      let baseByte = cursor;
+      const reachedStartOfFile = cursor === 0;
+      let truncatedByScan = false;
+
+      if (!reachedStartOfFile) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl >= 0) {
+          combined = combined.subarray(firstNl + 1);
+          baseByte += firstNl + 1;
+        } else {
+          let leadSkip = 0;
+          while (leadSkip < combined.length && leadSkip < 3 && (combined[leadSkip] & 0xc0) === 0x80) {
+            leadSkip++;
+          }
+          combined = combined.subarray(leadSkip);
+          baseByte += leadSkip;
+          truncatedByScan = true;
+        }
+      }
+
+      let endLen = combined.length;
+      if (endLen > 0 && combined[endLen - 1] === 0x0a) {
+        endLen--;
+        if (endLen > 0 && combined[endLen - 1] === 0x0d) endLen--;
+      }
+      const effective = combined.subarray(0, endLen);
+      const entries = [];
+      if (combined.length > 0) {
+        let lineStart = 0;
+        for (let i = 0; i <= effective.length; i++) {
+          if (i === effective.length || effective[i] === 0x0a) {
+            const lineEnd = i > lineStart && effective[i - 1] === 0x0d ? i - 1 : i;
+            entries.push({
+              text: effective.subarray(lineStart, lineEnd).toString("utf8"),
+              byteStart: baseByte + lineStart,
+            });
+            lineStart = i + 1;
+          }
+        }
+      }
+
+      return {
+        target,
+        entries,
+        reachedStartOfFile,
+        snapshotSize,
+        scannedFromByte: baseByte,
+        truncatedByScan,
+      };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async read(input, offset, length = 200, maxBytes = DEFAULT_READ_RESPONSE_BYTES, tail) {
+    if (tail !== undefined && tail !== null) {
+      if (offset !== undefined && offset !== null) throw new Error("invalid_read_range");
+      const loaded = await this.#loadFileTail(input, tail);
+      return formatTailLines(loaded, tail, maxBytes);
+    }
     const { target, lines } = await this.#loadFileLines(input);
-    return formatReadLines(target, lines, offset, length, maxBytes);
+    return formatReadLines(target, lines, offset ?? 0, length, maxBytes);
   }
 
   async readMany(paths, maxTotalBytes = DEFAULT_MULTI_READ_RESPONSE_BYTES, basePath) {
@@ -387,7 +554,11 @@ export class FileManager {
       const loadedWindow = await Promise.all(windowRequests.map(async (request) => {
         try {
           const target = base ? await this.#batchPath(request.path, base) : request.path;
-          return { ok: true, ...(await this.#loadFileLines(target)) };
+          if (request.tail !== undefined && request.tail !== null) {
+            if (request.offset !== undefined && request.offset !== null) throw new Error("invalid_read_range");
+            return { ok: true, mode: "tail", ...(await this.#loadFileTail(target, request.tail)) };
+          }
+          return { ok: true, mode: "range", ...(await this.#loadFileLines(target)) };
         } catch (error) {
           return { ok: false, error };
         }
@@ -417,7 +588,9 @@ export class FileManager {
         } else {
           try {
             for (let attempt = 0; attempt < 8; attempt++) {
-              const result = formatReadLines(loaded.target, loaded.lines, start, length, fileBudget);
+              const result = loaded.mode === "tail"
+                ? formatTailLines(loaded, request.tail, fileBudget)
+                : formatReadLines(loaded.target, loaded.lines, start, length, fileBudget);
               candidate = { ok: true, ...result };
               candidateBytes = byteSize(candidate);
               if (usedBytes + candidateBytes + (files.length > 0 ? 1 : 0) <= totalBudget) break;
@@ -497,7 +670,13 @@ export class FileManager {
       if (typeof operation?.path !== "string" || !operation.path) throw new Error("invalid_path");
       const target = batchBase ? await this.#batchPath(operation.path, batchBase, false, op === "stat" && operation.missingOk === true) : operation.path;
       if (op === "stat") return { kind: "stat", value: await this.stat(target, operation.missingOk) };
-      if (op === "read") return { kind: "read", value: await this.#loadFileLines(target) };
+      if (op === "read") {
+        if (operation.tail !== undefined && operation.tail !== null) {
+          if (operation.offset !== undefined && operation.offset !== null) throw new Error("invalid_read_range");
+          return { kind: "tail", value: await this.#loadFileTail(target, operation.tail) };
+        }
+        return { kind: "read", value: await this.#loadFileLines(target) };
+      }
       if (op === "list") return { kind: "list", value: await this.#loadListEntries(target, operation.depth, operation.offset, operation.limit) };
       if (op === "search") {
         return {
@@ -571,6 +750,7 @@ export class FileManager {
             for (let attempt = 0; attempt < 8; attempt++) {
               let result;
               if (kind === "stat" || kind === "search") result = value;
+              else if (kind === "tail") result = formatTailLines(value, operation.tail, operationBudget);
               else if (kind === "read") result = formatReadLines(value.target, value.lines, operation.offset, operation.length, operationBudget);
               else if (kind === "list") result = formatListEntries(value.target, value.entries, value.start, value.pageLimit, operationBudget);
 

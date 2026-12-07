@@ -55,6 +55,10 @@ function humanBytes(value) {
 }
 
 function lineRange(payload) {
+  if (payload.tail !== undefined && payload.tail !== null) {
+    const tail = Math.max(1, number(payload.tail, 1));
+    return `last ${tail} line${tail === 1 ? "" : "s"}`;
+  }
   const offset = Math.max(0, number(payload.offset));
   const length = Math.max(1, number(payload.length, 200));
   return `lines ${offset + 1}–${offset + length}`;

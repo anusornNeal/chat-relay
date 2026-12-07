@@ -1728,16 +1728,17 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
 
   if (want("read_file")) register(
     "read_file",
-    "Read one UTF-8 file range. For 2+ independent known files prefer read_multiple_files or fs_batch (mixed operations), not repeated read_file or plain shell reads. Continue via nextOffset.",
+    "Read one UTF-8 file range or last N lines via tail (mutually exclusive with offset). For 2+ independent known files prefer read_multiple_files or fs_batch (mixed operations), not repeated read_file or plain shell reads. Continue via nextOffset.",
     "read",
     {
       path: z.string().min(1).max(2048),
       offset: z.number().int().min(0).optional(),
       length: z.number().int().min(1).max(1000).optional(),
+      tail: z.number().int().min(1).max(1000).optional(),
       maxBytes: z.number().int().min(1024).max(49152).optional(),
     },
-    ({ path, offset, length, maxBytes }) => ({
-      action: "fs.read", path, offset, length, maxBytes,
+    ({ path, offset, length, tail, maxBytes }) => ({
+      action: "fs.read", path, offset, length, tail, maxBytes,
     }),
   );
 
@@ -1753,6 +1754,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
           path: z.string().min(1).max(2048),
           offset: z.number().int().min(0).optional(),
           length: z.number().int().min(1).max(1000).optional(),
+          tail: z.number().int().min(1).max(1000).optional(),
           maxBytes: z.number().int().min(1024).max(49152).optional(),
         }),
       ])).min(1).max(20),
@@ -1777,6 +1779,7 @@ export function createMcpServer(env: Env, user: AuthUser, requestedTool?: string
         depth: z.number().int().min(0).max(3).optional(),
         offset: z.number().int().min(0).optional(),
         length: z.number().int().min(1).max(1000).optional(),
+        tail: z.number().int().min(1).max(1000).optional(),
         limit: z.number().int().min(1).max(500).optional(),
         maxBytes: z.number().int().min(1024).max(49152).optional(),
         pattern: z.string().min(1).max(300).optional(),

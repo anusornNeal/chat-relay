@@ -280,7 +280,7 @@ async function handlePayload(payload, metadata) {
     case "fs.list":
       return files.list(payload.path, payload.depth, payload.offset, payload.limit, payload.maxBytes);
     case "fs.read":
-      return files.read(payload.path, payload.offset, payload.length, payload.maxBytes);
+      return files.read(payload.path, payload.offset, payload.length, payload.maxBytes, payload.tail);
     case "fs.readMany":
       return files.readMany(payload.paths, payload.maxTotalBytes);
     case "fs.readMany.relative":

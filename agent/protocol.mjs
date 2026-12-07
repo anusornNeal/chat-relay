@@ -26,6 +26,7 @@ export function getAgentCapabilities(options = {}) {
     "filesystem.stat",
     "filesystem.list",
     "filesystem.read",
+    "filesystem.read.tail",
     "filesystem.readMany",
     "filesystem.batch",
     "filesystem.batch.relative",
