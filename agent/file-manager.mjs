@@ -52,8 +52,9 @@ function skipSearchDirectory(name) {
 }
 
 const SEARCH_CONTENT_CONCURRENCY = 8;
+const READ_BATCH_CONCURRENCY = 6;
 
-async function matchSearchContent(fullPath, needle) {
+async function matchSearchContent(fullPath, needle, captureContent = false) {
   const info = await fs.stat(fullPath).catch(() => null);
   if (!info || info.size > 1024 * 1024) return null;
   const bytes = await fs.readFile(fullPath).catch(() => null);
@@ -66,11 +67,67 @@ async function matchSearchContent(fullPath, needle) {
   while ((pos = content.indexOf("\n", pos + 1)) !== -1 && pos < index) {
     line++;
   }
-  return {
+  const match = {
     path: fullPath,
     line,
     preview: content.slice(index, index + 240),
   };
+  return captureContent ? { match, content } : match;
+}
+
+function formatReadLines(target, lines, offset = 0, length = 200, maxBytes = DEFAULT_READ_RESPONSE_BYTES) {
+  const start = Math.max(Number(offset) || 0, 0);
+  const count = Math.min(Math.max(Number(length) || 200, 1), 1000);
+  const contentBudget = boundedReadBytes(maxBytes, DEFAULT_READ_RESPONSE_BYTES);
+  const end = Math.min(start + count, lines.length);
+  const selected = [];
+  let contentBytes = 0;
+
+  for (let index = start; index < end; index++) {
+    const line = lines[index];
+    const nextBytes = byteSize(line) + (selected.length === 0 ? 0 : 1);
+    if (contentBytes + nextBytes > contentBudget) {
+      if (selected.length === 0) throw new Error("line_too_large");
+      break;
+    }
+    selected.push(line);
+    contentBytes += nextBytes;
+  }
+
+  const nextOffset = start + selected.length;
+  const truncated = nextOffset < lines.length;
+  return {
+    path: target,
+    offset: start,
+    length: selected.length,
+    totalLines: lines.length,
+    content: selected.join("\n"),
+    contentBytes,
+    truncated,
+    nextOffset: truncated ? nextOffset : null,
+  };
+}
+
+function formatListEntries(target, entries, start, pageLimit, maxBytes = DEFAULT_LIST_RESPONSE_BYTES) {
+  const responseBudget = boundedReadBytes(maxBytes, DEFAULT_LIST_RESPONSE_BYTES, 4 * 1024);
+  const selected = entries.slice(start, start + pageLimit);
+  const payloadFor = (items) => {
+    const nextOffset = start + items.length;
+    const hasMore = nextOffset < entries.length;
+    return {
+      path: target,
+      entries: items,
+      offset: start,
+      limit: pageLimit,
+      maxBytes: responseBudget,
+      truncated: hasMore,
+      nextOffset: hasMore ? nextOffset : null,
+    };
+  };
+  while (selected.length > 1 && byteSize(payloadFor(selected)) > responseBudget) selected.pop();
+  if (selected.length === 1 && byteSize(payloadFor(selected)) > responseBudget) throw new Error("list_entry_too_large");
+
+  return payloadFor(selected);
 }
 
 function splitRoots(spec) {
@@ -197,34 +254,20 @@ export class FileManager {
     };
   }
 
-  async list(input, depth = 1, offset = 0, limit = DEFAULT_LIST_LIMIT, maxBytes = DEFAULT_LIST_RESPONSE_BYTES) {
+  async #loadListEntries(input, depth = 1, offset = 0, limit = DEFAULT_LIST_LIMIT) {
     const target = await this.#resolveExisting(input);
     const numericDepth = Number(depth);
     const maxDepth = Number.isFinite(numericDepth) ? Math.min(Math.max(Math.trunc(numericDepth), 0), 3) : 1;
     const start = Math.max(Math.trunc(Number(offset) || 0), 0);
     const pageLimit = Math.min(Math.max(Math.trunc(Number(limit) || DEFAULT_LIST_LIMIT), 1), MAX_LIST_LIMIT);
-    const responseBudget = boundedReadBytes(maxBytes, DEFAULT_LIST_RESPONSE_BYTES, 4 * 1024);
     const entries = [];
     await this.#walkList(target, 0, maxDepth, entries, start + pageLimit + 1);
+    return { target, start, pageLimit, entries };
+  }
 
-    const selected = entries.slice(start, start + pageLimit);
-    const payloadFor = (items) => {
-      const nextOffset = start + items.length;
-      const hasMore = nextOffset < entries.length;
-      return {
-        path: target,
-        entries: items,
-        offset: start,
-        limit: pageLimit,
-        maxBytes: responseBudget,
-        truncated: hasMore,
-        nextOffset: hasMore ? nextOffset : null,
-      };
-    };
-    while (selected.length > 1 && byteSize(payloadFor(selected)) > responseBudget) selected.pop();
-    if (selected.length === 1 && byteSize(payloadFor(selected)) > responseBudget) throw new Error("list_entry_too_large");
-
-    return payloadFor(selected);
+  async list(input, depth = 1, offset = 0, limit = DEFAULT_LIST_LIMIT, maxBytes = DEFAULT_LIST_RESPONSE_BYTES) {
+    const { target, start, pageLimit, entries } = await this.#loadListEntries(input, depth, offset, limit);
+    return formatListEntries(target, entries, start, pageLimit, maxBytes);
   }
 
   async #walkList(current, level, maxDepth, output, stopAfter = 1001) {
@@ -257,44 +300,19 @@ export class FileManager {
     }
   }
 
-  async read(input, offset = 0, length = 200, maxBytes = DEFAULT_READ_RESPONSE_BYTES) {
+  async #loadFileLines(input) {
     const target = await this.#resolveExisting(input);
     const info = await fs.stat(target);
     if (!info.isFile()) throw new Error("not_a_file");
     if (info.size > MAX_READ_BYTES * 8) throw new Error("file_too_large");
 
     const text = await fs.readFile(target, "utf8");
-    const lines = text.split(/\r?\n/);
-    const start = Math.max(Number(offset) || 0, 0);
-    const count = Math.min(Math.max(Number(length) || 200, 1), 1000);
-    const contentBudget = boundedReadBytes(maxBytes, DEFAULT_READ_RESPONSE_BYTES);
-    const end = Math.min(start + count, lines.length);
-    const selected = [];
-    let contentBytes = 0;
+    return { target, lines: text.split(/\r?\n/) };
+  }
 
-    for (let index = start; index < end; index++) {
-      const line = lines[index];
-      const nextBytes = byteSize(line) + (selected.length === 0 ? 0 : 1);
-      if (contentBytes + nextBytes > contentBudget) {
-        if (selected.length === 0) throw new Error("line_too_large");
-        break;
-      }
-      selected.push(line);
-      contentBytes += nextBytes;
-    }
-
-    const nextOffset = start + selected.length;
-    const truncated = nextOffset < lines.length;
-    return {
-      path: target,
-      offset: start,
-      length: selected.length,
-      totalLines: lines.length,
-      content: selected.join("\n"),
-      contentBytes,
-      truncated,
-      nextOffset: truncated ? nextOffset : null,
-    };
+  async read(input, offset = 0, length = 200, maxBytes = DEFAULT_READ_RESPONSE_BYTES) {
+    const { target, lines } = await this.#loadFileLines(input);
+    return formatReadLines(target, lines, offset, length, maxBytes);
   }
 
   async readMany(paths, maxTotalBytes = DEFAULT_MULTI_READ_RESPONSE_BYTES, basePath) {
@@ -324,52 +342,74 @@ export class FileManager {
     });
     let usedBytes = envelopeBaseBytes;
 
-    for (let index = 0; index < requests.length; index++) {
-      const request = requests[index];
-      const start = Math.max(Number(request.offset) || 0, 0);
-      const length = Math.min(Math.max(Number(request.length) || 1000, 1), 1000);
-      const remainingForContent = totalBudget - usedBytes - (files.length > 0 ? 1 : 0);
-      let fileBudget = boundedReadBytes(request.maxBytes, DEFAULT_READ_RESPONSE_BYTES);
-      if (remainingForContent < fileBudget) {
-        fileBudget = Math.max(MIN_READ_RESPONSE_BYTES, remainingForContent);
-      }
-      let candidate;
-      let candidateBytes = 0;
-
-      try {
-        const target = base ? await this.#batchPath(request.path, base) : request.path;
-        for (let attempt = 0; attempt < 8; attempt++) {
-          const result = await this.read(target, start, length, fileBudget);
-          candidate = { ok: true, ...result };
-          candidateBytes = byteSize(candidate);
-          if (usedBytes + candidateBytes + (files.length > 0 ? 1 : 0) <= totalBudget) break;
-          const excess = usedBytes + candidateBytes + (files.length > 0 ? 1 : 0) - totalBudget;
-          const nextBudget = Math.min(Math.floor(fileBudget * 0.65), fileBudget - excess - 128);
-          fileBudget = nextBudget;
-          candidate = undefined;
-          if (fileBudget < MIN_READ_RESPONSE_BYTES) break;
+    for (let windowStart = 0; windowStart < requests.length && nextIndex === null; windowStart += READ_BATCH_CONCURRENCY) {
+      const windowRequests = requests.slice(windowStart, windowStart + READ_BATCH_CONCURRENCY);
+      const loadedWindow = await Promise.all(windowRequests.map(async (request) => {
+        try {
+          const target = base ? await this.#batchPath(request.path, base) : request.path;
+          return { ok: true, ...(await this.#loadFileLines(target)) };
+        } catch (error) {
+          return { ok: false, error };
         }
-      } catch (error) {
-        candidate = {
-          ok: false,
-          path: String(request.path),
-          error: error instanceof Error ? error.message : "read_failed",
-        };
-        candidateBytes = byteSize(candidate);
-      }
+      }));
 
-      if (!candidate) {
-        nextIndex = index;
-        break;
-      }
+      for (let offset = 0; offset < windowRequests.length; offset++) {
+        const index = windowStart + offset;
+        const request = windowRequests[offset];
+        const loaded = loadedWindow[offset];
+        const start = Math.max(Number(request.offset) || 0, 0);
+        const length = Math.min(Math.max(Number(request.length) || 1000, 1), 1000);
+        const remainingForContent = totalBudget - usedBytes - (files.length > 0 ? 1 : 0);
+        let fileBudget = boundedReadBytes(request.maxBytes, DEFAULT_READ_RESPONSE_BYTES);
+        if (remainingForContent < fileBudget) {
+          fileBudget = Math.max(MIN_READ_RESPONSE_BYTES, remainingForContent);
+        }
+        let candidate;
+        let candidateBytes = 0;
 
-      const delta = candidateBytes + (files.length > 0 ? 1 : 0);
-      if (usedBytes + delta > totalBudget) {
-        nextIndex = index;
-        break;
+        if (!loaded.ok) {
+          candidate = {
+            ok: false,
+            path: String(request.path),
+            error: loaded.error instanceof Error ? loaded.error.message : "read_failed",
+          };
+          candidateBytes = byteSize(candidate);
+        } else {
+          try {
+            for (let attempt = 0; attempt < 8; attempt++) {
+              const result = formatReadLines(loaded.target, loaded.lines, start, length, fileBudget);
+              candidate = { ok: true, ...result };
+              candidateBytes = byteSize(candidate);
+              if (usedBytes + candidateBytes + (files.length > 0 ? 1 : 0) <= totalBudget) break;
+              const excess = usedBytes + candidateBytes + (files.length > 0 ? 1 : 0) - totalBudget;
+              const nextBudget = Math.min(Math.floor(fileBudget * 0.65), fileBudget - excess - 128);
+              fileBudget = nextBudget;
+              candidate = undefined;
+              if (fileBudget < MIN_READ_RESPONSE_BYTES) break;
+            }
+          } catch (error) {
+            candidate = {
+              ok: false,
+              path: String(request.path),
+              error: error instanceof Error ? error.message : "read_failed",
+            };
+            candidateBytes = byteSize(candidate);
+          }
+        }
+
+        if (!candidate) {
+          nextIndex = index;
+          break;
+        }
+
+        const delta = candidateBytes + (files.length > 0 ? 1 : 0);
+        if (usedBytes + delta > totalBudget) {
+          nextIndex = index;
+          break;
+        }
+        files.push(candidate);
+        usedBytes += delta;
       }
-      files.push(candidate);
-      usedBytes += delta;
     }
 
     const fileTruncated = files.some((entry) => entry.ok && entry.truncated);
@@ -396,6 +436,7 @@ export class FileManager {
     const results = [];
     let nextIndex = null;
     const useDedup = options.deduplicatePreviews === true;
+    let successfulSearchCount = 0;
     const payloadFor = (rows, next, truncated = false) => ({
       ...(useDedup ? deduplicateSearchPreviews(rows) : { results: rows }),
       totalOperations: operations.length,
@@ -403,71 +444,128 @@ export class FileManager {
       truncated,
       maxTotalBytes: totalBudget,
     });
-    let usedBytes = useDedup ? 0 : byteSize(payloadFor([], operations.length, false));
+    let usedBytes = byteSize({
+      results: [],
+      totalOperations: operations.length,
+      nextIndex: operations.length,
+      truncated: false,
+      maxTotalBytes: totalBudget,
+    });
 
-    for (let index = 0; index < operations.length; index++) {
-      const operation = operations[index] || {};
-      const op = String(operation.op || "");
-      const base = {
-        index,
-        ...(typeof operation.id === "string" && operation.id ? { id: operation.id.slice(0, 128) } : {}),
-        op,
-        ...(typeof operation.path === "string" ? { path: operation.path } : {}),
-      };
-      const next = index + 1 < operations.length ? index + 1 : null;
-      let lastCandidateBytes = 0;
-      const fits = (candidate) => {
-        if (useDedup) return byteSize(payloadFor([...results, candidate], next)) <= totalBudget;
-        lastCandidateBytes = byteSize(candidate);
-        return usedBytes + lastCandidateBytes + (results.length > 0 ? 1 : 0) <= totalBudget;
-      };
-      const minimumBudget = op === "list" ? 4 * 1024 : MIN_READ_RESPONSE_BYTES;
-      const fallbackBudget = op === "list" ? DEFAULT_LIST_RESPONSE_BYTES : DEFAULT_READ_RESPONSE_BYTES;
-      let operationBudget = boundedReadBytes(operation.maxBytes, fallbackBudget, minimumBudget);
-      if (!useDedup && (op === "read" || op === "list")) {
-        const remaining = totalBudget - usedBytes - (results.length > 0 ? 1 : 0);
-        if (remaining < operationBudget) {
-          operationBudget = Math.max(minimumBudget, remaining);
+    const loadBatchOp = async (operation) => {
+      const op = String(operation?.op || "");
+      if (typeof operation?.path !== "string" || !operation.path) throw new Error("invalid_path");
+      const target = batchBase ? await this.#batchPath(operation.path, batchBase) : operation.path;
+      if (op === "stat") return { kind: "stat", value: await this.stat(target) };
+      if (op === "read") return { kind: "read", value: await this.#loadFileLines(target) };
+      if (op === "list") return { kind: "list", value: await this.#loadListEntries(target, operation.depth, operation.offset, operation.limit) };
+      if (op === "search") {
+        return {
+          kind: "search",
+          value: await this.startSearch(target, operation.pattern, operation.searchType, operation.maxResults ?? 10, operation.previewLines),
+        };
+      }
+      throw new Error("invalid_batch_operation");
+    };
+
+    for (let windowStart = 0; windowStart < operations.length && nextIndex === null; ) {
+      const firstOp = String(operations[windowStart]?.op || "");
+      let windowEnd = windowStart + 1;
+      if (firstOp !== "search") {
+        while (
+          windowEnd < operations.length &&
+          windowEnd - windowStart < READ_BATCH_CONCURRENCY &&
+          String(operations[windowEnd]?.op || "") !== "search"
+        ) {
+          windowEnd++;
         }
       }
-      let candidate;
-      try {
-        if (typeof operation.path !== "string" || !operation.path) throw new Error("invalid_path");
-        const target = batchBase ? await this.#batchPath(operation.path, batchBase) : operation.path;
-        for (let attempt = 0; attempt < 8; attempt++) {
-          let result;
-          if (op === "stat") result = await this.stat(target);
-          else if (op === "read") result = await this.read(target, operation.offset, operation.length, operationBudget);
-          else if (op === "list") result = await this.list(target, operation.depth, operation.offset, operation.limit, operationBudget);
-          else if (op === "search") result = await this.startSearch(target, operation.pattern, operation.searchType, operation.maxResults ?? 10, operation.previewLines);
-          else throw new Error("invalid_batch_operation");
 
-          candidate = { ...base, ok: true, result };
-          if (fits(candidate)) break;
-          candidate = undefined;
-          if (op === "search") {
-            // Do not repeat a scan just to fit its initial response page.
-            for (let keep = result.results.length - 1; keep >= 0; keep--) {
-              const page = { ...result, results: result.results.slice(0, keep),
-                nextOffset: keep < result.totalResults ? keep : null };
-              const reduced = { ...base, ok: true, result: page };
-              if (fits(reduced)) { candidate = reduced; break; }
-            }
-            break;
+      const loadedWindow = await Promise.all(
+        operations.slice(windowStart, windowEnd).map(async (operation) => {
+          try {
+            return { ok: true, loaded: await loadBatchOp(operation) };
+          } catch (error) {
+            return { ok: false, error };
           }
-          if (op === "stat") break;
-          const excess = useDedup ? 0 : (usedBytes + lastCandidateBytes + (results.length > 0 ? 1 : 0) - totalBudget);
-          operationBudget = useDedup
-            ? Math.floor(operationBudget * 0.65)
-            : Math.min(Math.floor(operationBudget * 0.65), operationBudget - excess - 128);
-          if (operationBudget < minimumBudget) break;
+        }),
+      );
+
+      for (let offset = 0; offset < loadedWindow.length; offset++) {
+        const index = windowStart + offset;
+        const operation = operations[index] || {};
+        const op = String(operation.op || "");
+        const base = {
+          index,
+          ...(typeof operation.id === "string" && operation.id ? { id: operation.id.slice(0, 128) } : {}),
+          op,
+          ...(typeof operation.path === "string" ? { path: operation.path } : {}),
+        };
+        const next = index + 1 < operations.length ? index + 1 : null;
+        let lastCandidateBytes = 0;
+        const fits = (candidate) => {
+          const nextSearchCount = successfulSearchCount + (candidate.ok && candidate.op === "search" ? 1 : 0);
+          if (useDedup && nextSearchCount >= 2) {
+            return byteSize(payloadFor([...results, candidate], next)) <= totalBudget;
+          }
+          lastCandidateBytes = byteSize(candidate);
+          return usedBytes + lastCandidateBytes + (results.length > 0 ? 1 : 0) <= totalBudget;
+        };
+        const minimumBudget = op === "list" ? 4 * 1024 : MIN_READ_RESPONSE_BYTES;
+        const fallbackBudget = op === "list" ? DEFAULT_LIST_RESPONSE_BYTES : DEFAULT_READ_RESPONSE_BYTES;
+        let operationBudget = boundedReadBytes(operation.maxBytes, fallbackBudget, minimumBudget);
+        const dedupActive = useDedup && (successfulSearchCount + (op === "search" ? 1 : 0)) >= 2;
+        if (!dedupActive && (op === "read" || op === "list")) {
+          const remaining = totalBudget - usedBytes - (results.length > 0 ? 1 : 0);
+          if (remaining < operationBudget) {
+            operationBudget = Math.max(minimumBudget, remaining);
+          }
         }
-      } catch (error) {
-        candidate = { ...base, ok: false, error: error instanceof Error ? error.message : "batch_operation_failed" };
+        let candidate;
+        const entry = loadedWindow[offset];
+        if (!entry.ok) {
+          candidate = { ...base, ok: false, error: entry.error instanceof Error ? entry.error.message : "batch_operation_failed" };
+        } else {
+          try {
+            const { kind, value } = entry.loaded;
+            for (let attempt = 0; attempt < 8; attempt++) {
+              let result;
+              if (kind === "stat" || kind === "search") result = value;
+              else if (kind === "read") result = formatReadLines(value.target, value.lines, operation.offset, operation.length, operationBudget);
+              else if (kind === "list") result = formatListEntries(value.target, value.entries, value.start, value.pageLimit, operationBudget);
+
+              candidate = { ...base, ok: true, result };
+              if (fits(candidate)) break;
+              candidate = undefined;
+              if (kind === "search") {
+                // Do not repeat a scan just to fit its initial response page.
+                for (let keep = result.results.length - 1; keep >= 0; keep--) {
+                  const page = { ...result, results: result.results.slice(0, keep),
+                    nextOffset: keep < result.totalResults ? keep : null };
+                  const reduced = { ...base, ok: true, result: page };
+                  if (fits(reduced)) { candidate = reduced; break; }
+                }
+                break;
+              }
+              if (kind === "stat") break;
+              const excess = dedupActive ? 0 : (usedBytes + lastCandidateBytes + (results.length > 0 ? 1 : 0) - totalBudget);
+              operationBudget = dedupActive
+                ? Math.floor(operationBudget * 0.65)
+                : Math.min(Math.floor(operationBudget * 0.65), operationBudget - excess - 128);
+              if (operationBudget < minimumBudget) break;
+            }
+          } catch (error) {
+            candidate = { ...base, ok: false, error: error instanceof Error ? error.message : "batch_operation_failed" };
+          }
+        }
+        if (!candidate || !fits(candidate)) { nextIndex = index; break; }
+        results.push(candidate);
+        if (candidate.ok && candidate.op === "search") successfulSearchCount++;
+        if (!(useDedup && successfulSearchCount >= 2)) {
+          usedBytes += (lastCandidateBytes || byteSize(candidate)) + (results.length > 1 ? 1 : 0);
+        }
       }
-      if (!candidate || !fits(candidate)) { nextIndex = index; break; }
-      results.push(candidate);
-      if (!useDedup) usedBytes += lastCandidateBytes + (results.length > 1 ? 1 : 0);
+      windowStart = windowEnd;
     }
 
     const nestedTruncated = results.some(entry => entry.ok && (
@@ -711,6 +809,9 @@ export class FileManager {
       error: null,
     };
 
+    const wantsPreview = Math.min(60, Math.max(0, Math.trunc(Number(previewLines) || 0))) > 0;
+    const prefetchedContent = wantsPreview && searchType === "content" ? new Map() : null;
+
     try {
       const limit = Math.min(Math.max(Number(maxResults) || 100, 1), 500);
       const needle = pattern.toLowerCase();
@@ -726,10 +827,11 @@ export class FileManager {
         const windowSize = searchType === "content" ? SEARCH_CONTENT_CONCURRENCY : Math.max(items.length, 1);
         for (let offset = 0; offset < items.length; offset += windowSize) {
           const group = items.slice(offset, offset + windowSize);
+          const captureWindowContent = Boolean(prefetchedContent && prefetchedContent.size < MAX_SEARCH_FIRST_PAGE_RESULTS);
           const contentMatches = searchType === "content"
             ? await Promise.all(group.map((item) =>
               item.isFile() && !SEARCH_BINARY_EXTENSIONS.has(path.extname(item.name).toLowerCase())
-                ? matchSearchContent(path.join(current, item.name), needle)
+                ? matchSearchContent(path.join(current, item.name), needle, captureWindowContent)
                 : null))
             : null;
 
@@ -747,7 +849,11 @@ export class FileManager {
             if (searchType === "files" && item.name.toLowerCase().includes(needle)) {
               session.results.push({ path: fullPath, name: item.name, type: item.isDirectory() ? "directory" : "file" });
             } else if (contentMatches?.[index]) {
-              session.results.push(contentMatches[index]);
+              const matched = captureWindowContent ? contentMatches[index].match : contentMatches[index];
+              session.results.push(matched);
+              if (captureWindowContent && prefetchedContent.size < MAX_SEARCH_FIRST_PAGE_RESULTS) {
+                prefetchedContent.set(matched.path, contentMatches[index].content);
+              }
             }
             if (item.isDirectory()) queue.push(fullPath);
           }
@@ -781,7 +887,7 @@ export class FileManager {
       firstPage.push({ ...item });
       pageBytes += size;
     }
-    await this.#addSearchPreviews(firstPage, previewLines);
+    await this.#addSearchPreviews(firstPage, previewLines, prefetchedContent);
     return {
       sessionId,
       status: session.status,
@@ -805,26 +911,49 @@ export class FileManager {
     return page;
   }
 
-  async #addSearchPreviews(results, requestedLines) {
+  async #addSearchPreviews(results, requestedLines, prefetchedContent = null) {
     const count = Math.min(60, Math.max(0, Math.trunc(Number(requestedLines) || 0)));
     if (count === 0) return;
     let remaining = 16 * 1024;
-    for (const item of results) {
-      if (remaining < 1024) break;
-      if (!item.path || item.type === "directory") continue;
-      const matchSnippet = typeof item.preview === "string" ? item.preview : undefined;
-      const start = Number.isInteger(item.line)
-        ? Math.max(0, item.line - 1 - Math.floor(count / 2)) : 0;
-      try {
-        const read = await this.read(item.path, start, count, Math.min(4096, remaining));
-        const context = { offset: read.offset, length: read.length, totalLines: read.totalLines,
-          content: read.content, truncated: read.truncated, nextOffset: read.nextOffset };
-        if (matchSnippet && read.offset + read.length < item.line) context.matchSnippet = matchSnippet;
-        if (byteSize(context) > remaining) break;
-        item.preview = context;
-        remaining -= byteSize(context);
-      } catch {
-        item.preview = { unavailable: true, ...(matchSnippet ? { matchSnippet } : {}) };
+    for (let windowStart = 0; windowStart < results.length && remaining >= 1024; windowStart += READ_BATCH_CONCURRENCY) {
+      const windowItems = results.slice(windowStart, windowStart + READ_BATCH_CONCURRENCY);
+      const loadedWindow = await Promise.all(windowItems.map(async (item) => {
+        if (!item.path || item.type === "directory") return { skip: true };
+        const cached = prefetchedContent?.get(item.path);
+        if (typeof cached === "string") {
+          return { ok: true, target: item.path, lines: cached.split(/\r?\n/) };
+        }
+        try {
+          return { ok: true, ...(await this.#loadFileLines(item.path)) };
+        } catch {
+          return { ok: false };
+        }
+      }));
+
+      for (let offset = 0; offset < windowItems.length; offset++) {
+        if (remaining < 1024) break;
+        const item = windowItems[offset];
+        const loaded = loadedWindow[offset];
+        if (loaded.skip) continue;
+        const matchSnippet = typeof item.preview === "string" ? item.preview : undefined;
+        if (!loaded.ok) {
+          item.preview = { unavailable: true, ...(matchSnippet ? { matchSnippet } : {}) };
+          continue;
+        }
+        const start = Number.isInteger(item.line)
+          ? Math.max(0, item.line - 1 - Math.floor(count / 2)) : 0;
+        try {
+          const read = formatReadLines(loaded.target, loaded.lines, start, count, Math.min(4096, remaining));
+          const context = { offset: read.offset, length: read.length, totalLines: read.totalLines,
+            content: read.content, truncated: read.truncated, nextOffset: read.nextOffset };
+          if (matchSnippet && read.offset + read.length < item.line) context.matchSnippet = matchSnippet;
+          const contextBytes = byteSize(context);
+          if (contextBytes > remaining) break;
+          item.preview = context;
+          remaining -= contextBytes;
+        } catch {
+          item.preview = { unavailable: true, ...(matchSnippet ? { matchSnippet } : {}) };
+        }
       }
     }
   }
