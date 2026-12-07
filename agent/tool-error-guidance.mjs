@@ -42,7 +42,7 @@ export function toolErrorGuidance(action, message, input = {}) {
       retryable: false,
       reason: "The exact edit text does not match the expected occurrence count in the current file.",
       suggestedTool: "read_file",
-      suggestedAction: "Read the current file contents, then retry edit_block with fresh exact oldText; do not retry the same stale replacement.",
+      suggestedAction: "Inspect mismatch.matchLines or mismatch.candidate if present, or read the current file contents, then retry with fresh exact oldText; never auto-apply fuzzy matches or retry stale oldText.",
     };
   }
   return {};

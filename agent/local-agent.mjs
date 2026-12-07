@@ -711,6 +711,7 @@ function connect() {
       const errorPayload = {
         ok: false,
         error: error instanceof Error ? error.message : "agent_error",
+        ...(error?.mismatch && typeof error.mismatch === "object" ? { mismatch: error.mismatch } : {}),
       };
       const advisedError = { ...errorPayload, ...toolErrorGuidance(action, errorPayload.error, message.payload) };
       const serializedError = serializeResponse(message.requestId, advisedError);

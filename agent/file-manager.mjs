@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { deduplicateSearchPreviews } from "./fs-batch-preview.mjs";
 import {captureActivityBefore,recordActivityEdit} from "./activity-capture.mjs";
+import { EditMismatchError, MAX_BATCH_MISMATCH_BYTES, buildEditMismatchHint } from "./edit-mismatch-hint.mjs";
 
 const MAX_READ_BYTES = 256 * 1024;
 const DEFAULT_READ_RESPONSE_BYTES = 32 * 1024;
@@ -653,6 +654,7 @@ export class FileManager {
     }
 
     const results = [];
+    let batchMismatchBytes = 0;
     for (const entry of resolved) {
       if (!entry.target) { results.push(entry.row); continue; }
       const { row, operation, target, key } = entry;
@@ -669,7 +671,15 @@ export class FileManager {
         recordActivityEdit(row.index,row.path,original,updated,create?"added":"modified",target);
         results.push({ ...row, ok: true, op: operation.op, bytes: updated.length, ...(create ? {} : { replacements }) });
       } catch (error) {
-        results.push({ ...row, ok: false, op: operation.op, error: editError(error) });
+        const failedRow = { ...row, ok: false, op: operation.op, error: editError(error) };
+        if (error?.mismatch && typeof error.mismatch === "object") {
+          const hintBytes = byteSize(error.mismatch);
+          if (batchMismatchBytes + hintBytes <= MAX_BATCH_MISMATCH_BYTES) {
+            failedRow.mismatch = error.mismatch;
+            batchMismatchBytes += hintBytes;
+          }
+        }
+        results.push(failedRow);
       }
     }
     const succeeded = results.filter(row => row.ok).length;
@@ -692,14 +702,24 @@ export class FileManager {
     const crlf = text.includes("\r\n") && !text.replace(/\r\n/g, "").includes("\n");
     const eol = value => crlf ? value.replace(/\r?\n/g, "\r\n") : value;
     let replacements = 0;
-    for (const edit of edits) {
+    for (let editIndex = 0; editIndex < edits.length; editIndex++) {
+      const edit = edits[editIndex];
       if (typeof edit?.oldText !== "string" || !edit.oldText || typeof edit.newText !== "string" ||
           !edit.oldText.isWellFormed() || !edit.newText.isWellFormed()) throw new Error("invalid_edit");
       const expected = edit.expectedReplacements ?? 1;
       if (!Number.isInteger(expected) || expected < 1 || expected > 100) throw new Error("invalid_edit");
-      const parts = text.split(eol(edit.oldText));
+      const normalizedOld = eol(edit.oldText);
+      const parts = text.split(normalizedOld);
       const matches = parts.length - 1;
-      if (matches !== expected) throw new Error("replacement_count_mismatch:" + matches);
+      if (matches !== expected) {
+        throw new EditMismatchError(matches, buildEditMismatchHint({
+          text,
+          oldText: normalizedOld,
+          expected,
+          actual: matches,
+          editIndex,
+        }));
+      }
       text = parts.join(eol(edit.newText));
       replacements += matches;
     }
