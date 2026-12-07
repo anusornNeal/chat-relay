@@ -230,7 +230,7 @@ jobs:
   deploy-worker:
     name: Deploy production Worker
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [integration]
+    needs: [integration, browser-auth]
     runs-on: ubuntu-latest
     concurrency:
       group: production-worker

@@ -1,6 +1,23 @@
 name: Full candidate matrix
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/full-desktop-native/**'
+      - 'packages/full-*/**'
+      - 'cli/mod-*.mjs'
+      - 'cli/full-*.mjs'
+      - 'cli/remote.mjs'
+      - 'agent/**'
+      - 'src/**'
+      - 'tsconfig.json'
+      - 'biome.json'
+      - 'package*.json'
+      - 'scripts/full-packaging/**'
+      - 'test/full-*/**'
+      - 'test/windows-unicode-transport.test.mjs'
+      - '.github/workflows/full-candidate.yml'
   pull_request:
     paths:
       - 'apps/full-desktop-native/**'
